@@ -7,6 +7,7 @@
 </h1>
 
 <p align="center">
+  <a href="https://github.com/huangciallo67-dotcom/freefall-windows/actions/workflows/ci.yml"><img src="https://github.com/huangciallo67-dotcom/freefall-windows/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/Windows-10%2F11-0078D6?logo=windows" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+">
