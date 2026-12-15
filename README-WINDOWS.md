@@ -4,6 +4,10 @@
 
 > **致谢与协议**：本项目基于 [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall) 二次开发，遵循原项目 [MIT License](LICENSE)。
 
+<p align="center">
+  <img src="assets/freefall-windows-demo.gif" alt="Freefall Windows Edition live demo" width="760">
+</p>
+
 ---
 
 ## 核心特性

@@ -21,7 +21,9 @@
 </p>
 
 <p align="center">
-  <img src="assets/freefall-hook-talk-small.gif" alt="Freefall in action" width="420">
+  <img src="assets/freefall-windows-demo.gif" alt="Freefall Windows Edition live demo: hands-free Chinese voice control launching Arknights and clicking Start Game" width="760">
+  <br/>
+  <sub>实机演示：开启「🔁 连续听令」与管理员模式，全程免按热键、纯语音连续操控桌面与启动游戏</sub>
 </p>
 
 ---
