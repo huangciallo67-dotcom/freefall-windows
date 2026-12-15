@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -186,6 +187,7 @@ def test_ocr_click_reports_uipi_instead_of_silent_success(monkeypatch):
         "freefall.capture.ocr_win.find_text_on_image",
         lambda img, q, **kw: OCRMatch(q, "开始游戏", 1.0, 1960.0, 1195.0, 120.0, 32.0),
     )
+    monkeypatch.setattr("freefall._win32.get_active_target_window_rect", lambda: None)
     monkeypatch.setattr(
         "freefall._win32.inspect_window_at",
         lambda x, y: {"hwnd": 100, "pid": 43384, "title": "鹰角启动器", "target_elevated": True, "self_elevated": False, "uipi_blocked": True},
@@ -225,6 +227,7 @@ def test_ocr_click_focuses_and_double_clicks_when_not_uipi_blocked(monkeypatch):
         "freefall.capture.ocr_win.find_text_on_image",
         lambda img, q, **kw: OCRMatch(q, "开始游戏", 1.0, 1960.0, 1195.0, 120.0, 32.0),
     )
+    monkeypatch.setattr("freefall._win32.get_active_target_window_rect", lambda: None)
     monkeypatch.setattr(
         "freefall._win32.inspect_window_at",
         lambda x, y: {"hwnd": 100, "pid": 43384, "title": "鹰角启动器", "target_elevated": True, "self_elevated": True, "uipi_blocked": False},
@@ -269,12 +272,8 @@ def test_rapidocr_box_matcher_and_natural_chinese_click():
     assert instant.match("点一下登录按钮啊") == instant.Intent("click_text", text="登录")
 
 
-def test_multistep_chinese_chain_and_voice_filters(monkeypatch):
-    from PIL import Image
-
+def test_multistep_chinese_chain_parsing_and_voice_filters():
     from freefall import instant
-    from freefall.capture.ocr_win import OCRMatch
-    from freefall.types import DisplayGeometry
     from freefall.voice_win import is_filler_noise, is_stop_voice_command
 
     assert instant.match("等3秒") == instant.Intent("wait", dx=3000)
@@ -294,6 +293,14 @@ def test_multistep_chinese_chain_and_voice_filters(monkeypatch):
     assert is_stop_voice_command("开始游戏") is False
     assert is_filler_noise("嗯。") is True
     assert is_filler_noise("作战") is False
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows OCR chain execution test")
+def test_windows_multistep_chain_execution(monkeypatch):
+    from PIL import Image
+
+    from freefall.capture.ocr_win import OCRMatch
+    from freefall.types import DisplayGeometry
 
     # End-to-end 3-step chain execution (open -> wait -> click_text with delayed OCR appearance)
     opened = []
@@ -321,6 +328,7 @@ def test_multistep_chinese_chain_and_voice_filters(monkeypatch):
     monkeypatch.setattr("freefall.capture.backends.make_backend", lambda prefer="mss": FakeBackend())
     monkeypatch.setattr("freefall.act.backend.make_input_backend", lambda live=True: FakeInput())
     monkeypatch.setattr("freefall.capture.ocr_win.find_text_on_image", fake_ocr)
+    monkeypatch.setattr("freefall._win32.get_active_target_window_rect", lambda: None)
     monkeypatch.setattr(
         "freefall._win32.inspect_window_at",
         lambda x, y: {"hwnd": 100, "pid": 43384, "title": "明日方舟", "target_elevated": True, "self_elevated": True, "uipi_blocked": False},
@@ -350,10 +358,11 @@ def test_rapidocr_row_stitching_and_pinyin_homophones():
     ]
     m_zz = match_rapidocr_boxes(spaced, "作战")
     assert m_zz is not None and m_zz.score == 1.0 and 145 <= m_zz.x <= 156
-    # Homophone voice-recognition typos ('做战' -> '作战', '开始换醒' -> '开始唤醒', '基件' -> '基建')
-    m_homo1 = match_rapidocr_boxes(spaced, "做战")
-    assert m_homo1 is not None and m_homo1.score >= 0.90 and 145 <= m_homo1.x <= 156
-    m_homo2 = match_rapidocr_boxes(spaced, "开始换醒")
-    assert m_homo2 is not None and m_homo2.score >= 0.90 and 500 <= m_homo2.x <= 512
-    m_homo3 = match_rapidocr_boxes(spaced, "基件")
-    assert m_homo3 is not None and m_homo3.score >= 0.90 and 740 <= m_homo3.x <= 750
+    # Homophone voice-recognition typos require optional `pypinyin` (`pip install -e ".[win-voice]"`)
+    if importlib.util.find_spec("pypinyin") is not None:
+        m_homo1 = match_rapidocr_boxes(spaced, "做战")
+        assert m_homo1 is not None and m_homo1.score >= 0.90 and 145 <= m_homo1.x <= 156
+        m_homo2 = match_rapidocr_boxes(spaced, "开始换醒")
+        assert m_homo2 is not None and m_homo2.score >= 0.90 and 500 <= m_homo2.x <= 512
+        m_homo3 = match_rapidocr_boxes(spaced, "基件")
+        assert m_homo3 is not None and m_homo3.score >= 0.90 and 740 <= m_homo3.x <= 750

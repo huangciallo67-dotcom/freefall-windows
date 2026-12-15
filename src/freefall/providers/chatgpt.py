@@ -361,6 +361,9 @@ def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | 
     """Run a Codex CLI command: trimmed environment, home folder as the working
     folder (no project config from wherever the brain was started)."""
     try:
+        extra: dict[str, Any] = {}
+        if sys.platform == "win32":
+            extra["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         return subprocess.run(
             argv,
             capture_output=True,
@@ -371,7 +374,7 @@ def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | 
             stdin=subprocess.DEVNULL,
             env=child_env(argv[0]),
             cwd=str(Path.home()),
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            **extra,
         )
     except (OSError, subprocess.SubprocessError):
         return None
