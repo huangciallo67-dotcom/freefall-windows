@@ -7,12 +7,25 @@
 </h1>
 
 <p align="center">
-  <a href="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml"><img src="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/Windows-10%2F11-0078D6?logo=windows" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14 or later">
+  <img src="https://img.shields.io/badge/Offline%20ASR-SenseVoice-4cd495" alt="SenseVoice Offline ASR">
+  <img src="https://img.shields.io/badge/Game%20OCR-RapidOCR-f2c66d" alt="RapidOCR">
 </p>
 
-<p align="center"><b>The #1 open-source alternative to OpenAI Skydive. Talk, it clicks.</b></p>
+<p align="center"><b>Freefall Windows Edition — Talk, it clicks. Built on <a href="https://github.com/walidboulanouar/freefall">walidboulanouar/freefall</a> (MIT).</b></p>
+
+> [!IMPORTANT]
+> **Windows 版说明（Freefall Windows Edition）**
+> 本仓库基于开源项目 [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall) 深度适配 Windows 10/11，新增：
+> - **本地离线中英语音（SenseVoiceSmall int8 + 0.45s 自动停顿）**：不依赖 `Win+H`，管理员模式与游戏全屏可用，按 `F8` 不抢焦点；
+> - **0.3s 级前台优先游戏中文 OCR（RapidOCR + 宽字距拼接 + 拼音同音字容错）**：专治彩色按钮与二次元/游戏界面；
+> - **连续听令模式（`🔁 连续听令`）+ 一句话多步连发（支持 `等N秒` 与加载自动轮询）+ 非阻塞任务队列**；
+> - **Windows UIPI 管理员权限自动检测与一键提权**（`Freefall-Windows-管理员.bat`）；
+> - **Codex CLI + Antigravity + DeepSeek 三端统一控制悬浮胶囊 + 双向 MCP**。
+>
+> 👉 **完整 Windows 安装与使用文档见：[README-WINDOWS.md](README-WINDOWS.md)**
 
 <p align="center">
   <img src="assets/freefall-hook-talk-small.gif" alt="Freefall in motion: you say what you want, and the Freefall companion flies to the right spot on screen and does it." width="420">

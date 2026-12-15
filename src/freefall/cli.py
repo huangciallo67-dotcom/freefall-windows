@@ -18,6 +18,7 @@ DEFAULT_PING_MODELS = {
     "anthropic": "anthropic:claude-haiku-5-5",
     "gemini": "gemini:gemini-3.1-flash-lite",
     "openrouter": "openrouter:google/gemini-3.1-flash-lite",
+    "deepseek": "deepseek:deepseek-chat",
 }
 
 
@@ -201,7 +202,7 @@ async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
 
 
 KEY_ENV_FOR = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "gemini": "GEMINI_API_KEY",
-               "openrouter": "OPENROUTER_API_KEY"}
+               "openrouter": "OPENROUTER_API_KEY", "deepseek": "DEEPSEEK_API_KEY"}
 
 # Freefall.app: provider names in Settings -> brain vendor. Keys live in the
 # login Keychain (service ai.freefall.app, account = env var name) and reach
@@ -409,7 +410,7 @@ def cmd_doctor(args) -> int:
     except Exception as exc:
         print(f"\nDisplays: error {exc}")
     print("\nProvider keys (env var names only, values never printed):")
-    for vendor in ("openai", "anthropic", "gemini", "openrouter", "openai-compatible", "typesafe", "deepgram"):
+    for vendor in ("openai", "anthropic", "gemini", "openrouter", "deepseek", "openai-compatible", "typesafe", "deepgram"):
         src = cfg.api_key_source(vendor)
         status = f"found in ${src}" if src else "missing (" + " | ".join(cfg.key_envs.get(vendor, [])) + ")"
         print(f"  {vendor:<18} {status}")
@@ -433,6 +434,18 @@ def cmd_doctor(args) -> int:
     print(f"Pointer lane: {point_line}")
     plan_line, plan_fix = chatgpt_plan_check(cfg)
     print(f"ChatGPT plan: {plan_line}")
+    if sys.platform == "win32":
+        from .agents import TriAgentController
+
+        tri = TriAgentController(cfg).status()
+        agy = tri["antigravity"]
+        agy_desc = (
+            f"API connected ({agy['ls_address']})"
+            if agy["api_connected"]
+            else (f"desktop window ready ({agy['desktop_windows'][0]})" if agy["desktop_windows"] else "not running")
+        )
+        print(f"Antigravity:  {agy_desc}")
+        print(f"Windows GUI:  run `freefall win` or double-click Freefall-Windows.bat")
     keys = {v for v in KEY_ENV_FOR if cfg.api_key(v)}
     up = {v for v, s in local if s.startswith("reachable")}
     if "signed in with ChatGPT" in plan_line:
@@ -575,6 +588,9 @@ async def _run_async(args, cfg: Config) -> int:
             monitor.stop()
         if voice_task:
             voice_task.cancel()
+        from .providers import chatgpt as _chatgpt
+
+        await _chatgpt.close_all()
         await aclose_all()
 
     if result.status == "unverified":
@@ -850,6 +866,21 @@ def build_parser() -> argparse.ArgumentParser:
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
     mcp.set_defaults(func=cmd_mcp)
+
+    win = sub.add_parser("win", help="launch the Freefall Windows desktop companion & tri-agent control center")
+    win.add_argument("--cwd", help="default workspace directory for Codex tasks")
+    win.set_defaults(func=cmd_win)
+
+    disp = sub.add_parser("dispatch", help="dispatch a task to codex, antigravity, deepseek, screen, or auto")
+    disp.add_argument("target", choices=["auto", "codex", "antigravity", "deepseek", "screen"])
+    disp.add_argument("prompt", help="task instruction")
+    disp.add_argument("--cwd", help="working directory for Codex")
+    disp.add_argument("--sandbox", choices=["read-only", "workspace-write"], default="read-only")
+    disp.add_argument("--model", default="deepseek-chat", help="DeepSeek model (deepseek-chat | deepseek-reasoner)")
+    disp.add_argument("--live", action="store_true", help="live mode for screen target (default dry-run)")
+    disp.add_argument("--auto-send-ui", action="store_true", help="auto paste+Enter when focusing Antigravity desktop")
+    disp.add_argument("--json", action="store_true", dest="as_json", help="emit JSON output")
+    disp.set_defaults(func=cmd_dispatch)
     return p
 
 
@@ -936,6 +967,38 @@ def cmd_serve(args):
 def cmd_mcp(args):
     from .mcp import run
     run(args.http)
+
+
+def cmd_win(args) -> int:
+    from .win_app import main as win_main
+
+    return win_main(workspace=getattr(args, "cwd", None))
+
+
+def cmd_dispatch(args) -> int:
+    import json
+    from .agents import TriAgentController
+
+    ctrl = TriAgentController(workspace=getattr(args, "cwd", None))
+    res = ctrl.dispatch(
+        args.target,
+        args.prompt,
+        cwd=getattr(args, "cwd", None),
+        sandbox=args.sandbox,
+        deepseek_model=args.model,
+        live=args.live,
+        auto_send_agy_ui=args.auto_send_ui,
+    )
+    if args.as_json:
+        print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        status = "OK" if res.ok else "FAIL"
+        print(f"[{status}] target={res.target} channel={res.channel} model={res.model} ({res.duration_sec:.2f}s)")
+        if res.output:
+            print(res.output)
+        if res.error:
+            print(f"error: {res.error}", file=sys.stderr)
+    return 0 if res.ok else 1
 
 
 def main(argv: list[str] | None = None) -> int:

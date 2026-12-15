@@ -71,6 +71,14 @@ dependencies = [
 [project.optional-dependencies]
 # Live microphone input. Not needed for --voice-file.
 voice = ["sounddevice==0.5.6"]
+win-voice = [
+  "sounddevice>=0.5.0",
+  "numpy>=1.26.0",
+  "sherpa-onnx>=1.10.0",
+  "rapidocr-onnxruntime>=1.4.0",
+  "pypinyin>=0.50.0",
+  "pywin32>=306; sys_platform == 'win32'",
+]
 dev = ["pytest==9.2.0", "iniconfig==2.3.1", "packaging==26.4", "pluggy==1.7.0", "pygments==2.21.0"]
 
 [project.scripts]

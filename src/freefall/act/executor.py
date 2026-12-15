@@ -39,7 +39,20 @@ class Executor:
             res.error = "element commands need a client with an element table"
             return res
         if cmd.verb == "open" and self.live:
-            # Opening apps and folders is done by the Freefall app client.
+            import sys
+
+            if sys.platform == "win32":
+                from ..agents.controller import open_windows_target
+
+                target_name = str(cmd.args.get("target") or cmd.args.get("name") or "").strip()
+                ok, detail = open_windows_target(target_name)
+                if not ok:
+                    res.error = detail
+                else:
+                    res.posted_t = self.clock.now()
+                    res.injected = True
+                return res
+            # Opening apps and folders on macOS is done by the Freefall app client.
             res.error = "open needs the Freefall app client"
             return res
         if cmd.verb not in INPUT_VERBS:

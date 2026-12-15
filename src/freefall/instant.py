@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 from dataclasses import dataclass
 
 from .act.keys import parse_combo
@@ -36,7 +37,22 @@ MAX_OPEN_CHARS = 60
 _TASKY = re.compile(r"\b(and|then|in|into|on|onto|to|with|for|from|at|about|after|before|until|so|that|which|if)\b|[,;:!?]", re.I)
 _ARTICLE = re.compile(r"^(a|an|the|my|some|this|that|new)\b", re.I)
 _OPEN_NAME = re.compile(r"^[\w .'&+~/-]+$")
-_POLITE = re.compile(r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you\s+|could you\s+)+", re.I)
+_POLITE = re.compile(
+    r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you\s+|could you\s+|"
+    r"(?:你|请|麻烦|能不能|可以|帮我|帮忙|帮|给我|快|立刻|马上|现在|先|直接|把|去)[，,\s]*)+",
+    re.I,
+)
+_CN_MULTI_STEP = re.compile(r"(然后|并且|并|再|接着|搜索|查找|输入|点击|点一下|发给|发送|告诉|看看|里面|里的|里的那个)")
+_CN_OPEN = re.compile(r"^(?:打开|启动|开启|运行|切到|切换到|呼出)\s*(.+)$")
+_CN_CLICK_TEXT = re.compile(
+    r"^(?:(双击|右键|右击)\s*(?:点击|点一下|点开(?!始)|点)?|(?:点击|点一下|点开(?!始)|点|按下|按一下|选择|选一下|进入))\s*(.+)$"
+)
+_CN_SCROLL = re.compile(r"^(?:向|往)?(上|下)(?:滚|滚动|滑|滑动|翻|翻页)(?:一下|一点|一点点|多一点|很多|(\d{1,2})\s*(?:次|下|格|行))?$")
+_CN_WAIT = re.compile(r"^(?:等待|等一下|等|停顿|暂停|隔)\s*(\d+(?:\.\d+)?|[一二两三四五六七八九十])\s*(?:秒钟|秒|s|sec)?$", re.I)
+_CN_CHAIN_SEP = re.compile(r"(?:[，,；;。]\s*(?:然后|接着|之后|再|并且|并|顺便)?\s*|\s*(?:然后|接着|之后|并且|顺便)\s*|\s+再\s*|(?<=[\u4e00-\u9fff0-9a-zA-Z])再(?=(?:点击|点一下|点开|点|双击|右键|打开|启动|等|向|往|输入|按|返回|确认|确定)))")
+_CN_NUM = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+_CN_TYPE = re.compile(r"^(?:输入|打字|键入|帮我写|写一下)\s*[:：]?\s*(.+)$")
+_CN_REPEAT = re.compile(r"^(?:再来一次|再滚一次|继续滚|继续|再滑一下|多滚一点|再多一点|再往下一点|再往上一点)$")
 _SCROLL = re.compile(
     r"^scroll\s+(up|down)(?:\s+(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?|\s+(a\s+(?:little\s+)?bit|a\s+little|a\s+lot|more))?$",
     re.I,
@@ -71,7 +87,9 @@ def _clean(text: str) -> str:
     s = text.strip().replace("’", "'")
     s = _POLITE.sub("", s)
     s = re.sub(r"\s+please$", "", s, flags=re.I)
-    return s.rstrip(" .!").strip()
+    s = s.rstrip(" .!。！？，,")
+    s = re.sub(r"(?:吧|啊|呀|哦|哈|呢)$", "", s)
+    return s.rstrip(" .!。！？，,").strip()
 
 
 def _quoted(s: str) -> str | None:
@@ -176,6 +194,185 @@ def match(text: str, *, last_scroll: tuple[float, int, int] | None = None, now: 
         t, dx, dy = last_scroll
         if 0 <= now - t <= REPEAT_WINDOW_S and (dx or dy):
             return Intent("repeat", dx=dx, dy=dy, scale=0.5 if m.group(2) else 1.0)
+
+    # ---- Chinese instant commands (zero-latency local execution on Windows/macOS) ----
+    mod = "control" if sys.platform == "win32" else "cmd"
+    alt = "option"
+    cn_shortcuts: dict[str, tuple[str, ...]] = {
+        # 标签页 & 浏览器导航
+        "新建标签页": (mod, "t"),
+        "新标签页": (mod, "t"),
+        "开新标签": (mod, "t"),
+        "开一个新标签": (mod, "t"),
+        "关闭标签页": (mod, "w"),
+        "关掉标签页": (mod, "w"),
+        "关掉这个标签": (mod, "w"),
+        "恢复标签页": (mod, "shift", "t"),
+        "撤销关闭标签": (mod, "shift", "t"),
+        "下一个标签页": ("control", "tab"),
+        "下一个标签": ("control", "tab"),
+        "切到下一个标签": ("control", "tab"),
+        "切换下一个标签": ("control", "tab"),
+        "上一个标签页": ("control", "shift", "tab"),
+        "上一个标签": ("control", "shift", "tab"),
+        "切到上一个标签": ("control", "shift", "tab"),
+        "地址栏": (mod, "l"),
+        "聚焦地址栏": (mod, "l"),
+        "刷新": ("f5",) if sys.platform == "win32" else ("cmd", "r"),
+        "刷新页面": ("f5",) if sys.platform == "win32" else ("cmd", "r"),
+        "强制刷新": ("control", "f5") if sys.platform == "win32" else ("cmd", "shift", "r"),
+        "后退": (alt, "left") if sys.platform == "win32" else ("cmd", "["),
+        "返回上一页": (alt, "left") if sys.platform == "win32" else ("cmd", "["),
+        "前进": (alt, "right") if sys.platform == "win32" else ("cmd", "]"),
+        "放大": (mod, "="),
+        "放大一点": (mod, "="),
+        "缩小": (mod, "-"),
+        "缩小一点": (mod, "-"),
+        "重置缩放": (mod, "0"),
+        "恢复默认大小": (mod, "0"),
+        # 翻页与顶底
+        "下一页": ("pagedown",),
+        "翻下一页": ("pagedown",),
+        "向下翻页": ("pagedown",),
+        "上一页": ("pageup",),
+        "翻上一页": ("pageup",),
+        "向上翻页": ("pageup",),
+        "回到顶部": ("home",),
+        "滚到顶部": ("home",),
+        "最上面": ("home",),
+        "滚到底部": ("end",),
+        "到底部": ("end",),
+        "最下面": ("end",),
+        # 窗口与桌面
+        "回到桌面": ("cmd", "d") if sys.platform == "win32" else ("cmd", "f3"),
+        "返回桌面": ("cmd", "d") if sys.platform == "win32" else ("cmd", "f3"),
+        "显示桌面": ("cmd", "d") if sys.platform == "win32" else ("cmd", "f3"),
+        "切换窗口": (alt, "tab") if sys.platform == "win32" else ("cmd", "tab"),
+        "切窗口": (alt, "tab") if sys.platform == "win32" else ("cmd", "tab"),
+        "切换应用": (alt, "tab") if sys.platform == "win32" else ("cmd", "tab"),
+        "任务视图": ("cmd", "tab") if sys.platform == "win32" else ("control", "up"),
+        "全屏": ("f11",),
+        "退出全屏": ("f11",),
+        "最大化": ("cmd", "up") if sys.platform == "win32" else ("control", "cmd", "f"),
+        "最大化窗口": ("cmd", "up") if sys.platform == "win32" else ("control", "cmd", "f"),
+        "最小化": ("cmd", "down") if sys.platform == "win32" else ("cmd", "m"),
+        "最小化窗口": ("cmd", "down") if sys.platform == "win32" else ("cmd", "m"),
+        "返回": ("escape",),
+        "取消": ("escape",),
+        "退出": ("escape",),
+        "按返回": ("escape",),
+        # 编辑、剪贴板、确认与媒体
+        "复制": (mod, "c"),
+        "拷贝": (mod, "c"),
+        "粘贴": (mod, "v"),
+        "剪切": (mod, "x"),
+        "撤销": (mod, "z"),
+        "撤回": (mod, "z"),
+        "重做": (mod, "y") if sys.platform == "win32" else ("cmd", "shift", "z"),
+        "全选": (mod, "a"),
+        "保存": (mod, "s"),
+        "查找": (mod, "f"),
+        "页面查找": (mod, "f"),
+        "搜索框": (mod, "f"),
+        "退格": ("delete",),
+        "删一个字": ("delete",),
+        "回车": ("return",),
+        "确认": ("return",),
+        "确定": ("return",),
+        "空格": ("space",),
+        "暂停": ("space",),
+        "播放": ("space",),
+        "播放暂停": ("space",),
+        "下一项": ("tab",),
+        # 方向键（游戏/菜单/PPT）
+        "向上": ("up",),
+        "往上": ("up",),
+        "上方向键": ("up",),
+        "向下": ("down",),
+        "往下": ("down",),
+        "下方向键": ("down",),
+        "向左": ("left",),
+        "往左": ("left",),
+        "左方向键": ("left",),
+        "向右": ("right",),
+        "往右": ("right",),
+        "右方向键": ("right",),
+        # 音量
+        "静音": ("mute",),
+        "取消静音": ("mute",),
+        "音量大一点": ("volumeup",),
+        "调大音量": ("volumeup",),
+        "大声一点": ("volumeup",),
+        "声音大一点": ("volumeup",),
+        "音量小一点": ("volumedown",),
+        "调小音量": ("volumedown",),
+        "小声一点": ("volumedown",),
+        "声音小一点": ("volumedown",),
+    }
+    if s in cn_shortcuts:
+        return Intent("press", keys=cn_shortcuts[s])
+    if s in {"点击", "点一下", "左键", "按一下"}:
+        return Intent("click")
+    if s in {"双击", "双击一下", "点两下"}:
+        return Intent("click", count=2)
+    if s in {"右键", "右击", "点右键"}:
+        return Intent("click", button="right")
+    if _CN_REPEAT.match(s) and last_scroll is not None and now is not None:
+        t, dx, dy = last_scroll
+        if 0 <= now - t <= REPEAT_WINDOW_S and (dx or dy):
+            half = "一点" in s
+            return Intent("repeat", dx=dx, dy=dy, scale=0.5 if half else 1.0)
+
+    mc = _CN_SCROLL.match(s)
+    if mc:
+        sign = 1 if mc.group(1) == "下" else -1
+        notches = DEFAULT_NOTCHES
+        if mc.group(2):
+            notches = max(1, min(MAX_NOTCHES, int(mc.group(2))))
+        elif "一点" in s:
+            notches = 2
+        elif "多" in s or "很多" in s:
+            notches = 7
+        return Intent("scroll", dy=sign * notches * NOTCH_PX)
+
+    mw = _CN_WAIT.match(s)
+    if mw:
+        raw_num = mw.group(1)
+        sec = float(_CN_NUM[raw_num]) if raw_num in _CN_NUM else float(raw_num)
+        ms = int(max(200, min(60000, round(sec * 1000))))
+        return Intent("wait", dx=ms)
+
+    mt = _CN_TYPE.match(s)
+    if mt:
+        body = (_quoted(mt.group(1)) or mt.group(1)).strip()
+        if body and len(body) <= MAX_TYPE_CHARS and "\n" not in body and body.isprintable():
+            return Intent("type", text=body)
+
+    mo = _CN_OPEN.match(s)
+    if mo and not _CN_MULTI_STEP.search(s):
+        name = mo.group(1).strip().strip("《》「」『』\"'")
+        name = re.sub(r"^(?:一下|一个|那个|这个|我的)\s*", "", name).strip()
+        name = re.sub(r"(?:软件|应用|程序|游戏|文件夹|窗口|网页|网站)$", "", name).strip()
+        if name and len(name) <= MAX_OPEN_CHARS and name not in {"它", "这个", "那个", "新标签页", "标签页"}:
+            return Intent("open", text=name)
+
+    mct = _CN_CLICK_TEXT.match(s)
+    if mct and not re.search(r"(然后|并且|并|再|接着|搜索|输入|发给|告诉)", s):
+        mod_click = mct.group(1) or ""
+        label = mct.group(2).strip().strip("《》「」『』\"'")
+        label = re.sub(
+            r"^(?:一下|一个|那个|这个|右下角|左下角|右上角|左上角|中间|蓝色|黄色|红色|白色|黑色|屏幕上的|画面上的|界面上的|上面的|下面的|的|\s)+",
+            "",
+            label,
+        ).strip()
+        label = re.sub(r"(?:按钮|图标|选项|菜单|键|字|一下)$", "", label).strip()
+        if label and 1 <= len(label) <= 20 and label not in {"这里", "那里", "它", "这个", "那个", "一下"}:
+            return Intent(
+                "click_text",
+                text=label,
+                button="right" if "右" in mod_click else "left",
+                count=2 if "双" in mod_click else 1,
+            )
     return None
 
 
@@ -217,7 +414,42 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
         if intent.count == 2:
             return [f"double {x} {y}"]
         return [f"click {x} {y}" + (" right" if intent.button == "right" else "")]
+    if k == "wait":
+        return [f"wait {max(100, intent.dx)}"]
     raise InstantError(f"unknown instant command {k!r}")
+
+
+_CHAIN_BLOCK_RE = re.compile(r"[？?]|(什么|怎么|为什么|多少|哪里|帮我查|帮我看|搜索|查一下|解释|总结|翻译|写代码|重构|发送给|发给)")
+
+
+def split_chinese_chain(text: str) -> list[str] | None:
+    """Split a multi-step Chinese voice command into sequential local screen steps.
+
+    Example:
+        "打开明日方舟，等5秒，点击开始游戏，然后点开始唤醒"
+        -> ["打开明日方舟", "等5秒", "点击开始游戏", "点开始唤醒"]
+
+    Returns None unless 2..6 clauses are found AND every clause maps to a safe
+    local instant command (open / click_text / scroll / press / wait / short button label),
+    so complex open-ended tasks still flow intact to the vision planner.
+    """
+    if not isinstance(text, str) or "\n" in text.strip():
+        return None
+    raw = text.strip()
+    if len(raw) < 4 or len(raw) > 120 or _CHAIN_BLOCK_RE.search(raw):
+        return None
+    parts = [p.strip(" ，,；;。！!、") for p in _CN_CHAIN_SEP.split(raw)]
+    parts = [p for p in parts if p]
+    if not (2 <= len(parts) <= 6):
+        return None
+    for part in parts:
+        if match(part) is not None:
+            continue
+        cleaned = _clean(part).strip("《》「」『』\"'")
+        if 2 <= len(cleaned) <= 8 and not _CHAIN_BLOCK_RE.search(cleaned):
+            continue
+        return None
+    return parts
 
 
 def pointer_in_frame(gx: float, gy: float, frame, displays: dict) -> tuple[int, int] | None:

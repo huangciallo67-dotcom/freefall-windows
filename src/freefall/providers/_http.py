@@ -27,16 +27,28 @@ def _origin(url: str) -> str:
     return f"{target.scheme}://{target.netloc.decode('ascii')}"
 
 
+def _bypass_proxy(url: str) -> bool:
+    """Loopback servers and official CN DeepSeek endpoint default to direct (no local overseas proxy)."""
+    host = (httpx.URL(url).host or "").lower()
+    if _is_loopback(host):
+        return True
+    if host == "api.deepseek.com":
+        import os
+
+        return os.environ.get("FREEFALL_DEEPSEEK_USE_PROXY", "").strip() not in ("1", "true", "yes")
+    return False
+
+
 def client(base_url: str = "") -> httpx.AsyncClient:
     """One pooled client per base URL and event loop so TLS sessions are reused."""
     loop = asyncio.get_running_loop()
     entry = _clients.get(base_url)
     if entry is None or entry[0] is not loop or entry[1].is_closed:
-        # Match doctor: a local model should not require NO_PROXY to be reachable.
+        # Match doctor: local servers and official api.deepseek.com connect directly.
         c = httpx.AsyncClient(
             timeout=DEFAULT_TIMEOUT,
             headers={"user-agent": USER_AGENT},
-            trust_env=not _is_loopback(httpx.URL(base_url).host),
+            trust_env=not _bypass_proxy(base_url),
         )
         _clients[base_url] = (loop, c)
     else:

@@ -26,6 +26,7 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "anthropic": ["ANTHROPIC_API_KEY", "CLAUDE_API_KEY"],
     "gemini": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
     "openrouter": ["OPENROUTER_API_KEY"],
+    "deepseek": ["DEEPSEEK_API_KEY"],
     "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
     "deepgram": ["DEEPGRAM_API_KEY"],
     "typesafe": ["TYPESAFE_API_KEY"],
@@ -39,6 +40,7 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "anthropic": "https://api.anthropic.com/v1",
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
     "openrouter": "https://openrouter.ai/api/v1",
+    "deepseek": "https://api.deepseek.com/v1",
     "ollama": "http://localhost:11434/v1",
     "lmstudio": "http://localhost:1234/v1",
     "vllm": "http://localhost:8000/v1",
@@ -177,9 +179,48 @@ class Config:
     base_urls: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_BASE_URLS))
 
     # ---- secrets (never stored, read from env at call time) ----
+    @staticmethod
+    def _env_lookup(name: str) -> tuple[str | None, str | None]:
+        value = os.environ.get(name)
+        if value:
+            return value, name
+        if sys.platform == "win32":
+            try:
+                import winreg
+
+                for root, subkey in (
+                    (winreg.HKEY_CURRENT_USER, r"Environment"),
+                    (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                ):
+                    try:
+                        with winreg.OpenKey(root, subkey) as key:
+                            reg_val, _ = winreg.QueryValueEx(key, name)
+                            if isinstance(reg_val, str) and reg_val.strip():
+                                return reg_val.strip(), name
+                    except OSError:
+                        continue
+            except ImportError:
+                pass
+        if name == "DEEPSEEK_API_KEY":
+            for env_file in (Path.home() / ".gemini" / "config" / "deepseek.env", Path.home() / ".deepseek.env"):
+                if env_file.is_file():
+                    try:
+                        for raw in env_file.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                            line = raw.strip()
+                            if line.startswith("#") or "=" not in line:
+                                continue
+                            k, v = line.split("=", 1)
+                            if k.strip().removeprefix("export ").strip() == name:
+                                v = v.strip().strip("\"'")
+                                if v:
+                                    return v, f"{name} ({env_file.name})"
+                    except OSError:
+                        continue
+        return None, None
+
     def api_key(self, vendor: str) -> str | None:
         for name in self.key_envs.get(vendor, []):
-            value = os.environ.get(name)
+            value, _ = self._env_lookup(name)
             if value:
                 return value
         return None
@@ -187,8 +228,9 @@ class Config:
     def api_key_source(self, vendor: str) -> str | None:
         """Name of the env var that supplies the key (never the value)."""
         for name in self.key_envs.get(vendor, []):
-            if os.environ.get(name):
-                return name
+            value, src = self._env_lookup(name)
+            if value:
+                return src
         return None
 
     def base_url(self, vendor: str) -> str:

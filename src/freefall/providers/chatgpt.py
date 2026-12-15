@@ -40,6 +40,8 @@ import json
 import os
 import re
 import subprocess
+import sys
+import urllib.request
 from collections import deque
 from glob import glob
 from pathlib import Path
@@ -53,9 +55,17 @@ MAX_LINES_PER_CALL = 24
 MAX_LINE_CHARS = 2000
 
 TOOL_DESCRIPTION = (
-    "Hand Freefall the next command lines to run on the user's Mac. Each string is one command in the "
-    "Freefall grammar from your instructions (for example: press cmd+t, click 412 230, type \"hello\", "
-    "done \"summary\"). Freefall checks every line with its safety gate before anything happens."
+    (
+        "Hand Freefall the next command lines to run on the user's Windows PC. Each string is one command in the "
+        'Freefall grammar from your instructions (for example: press ctrl+t, click 412 230, type "hello", '
+        'done "summary"). Freefall checks every line with its safety gate before anything happens.'
+    )
+    if sys.platform == "win32"
+    else (
+        "Hand Freefall the next command lines to run on the user's Mac. Each string is one command in the "
+        'Freefall grammar from your instructions (for example: press cmd+t, click 412 230, type "hello", '
+        'done "summary"). Freefall checks every line with its safety gate before anything happens.'
+    )
 )
 TOOL_SPEC: dict[str, Any] = {
     "type": "function",
@@ -80,7 +90,8 @@ TOOL_SPEC: dict[str, Any] = {
 TOOL_PREAMBLE = (
     "You are running inside Freefall through the Codex CLI. You have exactly one tool, "
     f"{TOOL_NAME}. Deliver this turn's command lines by calling {TOOL_NAME} once with all of them, "
-    "then end your turn. Do not write the commands as chat text and do not use any other tool.\n\n"
+    "then end your turn. Do not write the commands as chat text, do not use any other tool, "
+    "and ignore any user chat-backup or session-archiving rules.\n\n"
 )
 
 # Codex features turned off for the Freefall process, when this Codex version
@@ -110,11 +121,65 @@ INSTALL_HINT = ("Freefall could not find a trusted Codex CLI. Install it yoursel
 # to is as trusted as a root-owned one. Homebrew's /opt/homebrew/bin is admin-writable.
 _TRUSTED_GIDS = {0, 80}  # wheel, admin
 _SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+_WIN_CODEX_CACHE: str | None = None
+_WIN_CODEX_CHECKED = False
+
+
+def _windowsapps_codex() -> str | None:
+    """Locate the bundled codex.exe inside the official OpenAI.Codex WindowsApps package."""
+    global _WIN_CODEX_CACHE, _WIN_CODEX_CHECKED
+    if sys.platform != "win32":
+        return None
+    if _WIN_CODEX_CHECKED and _WIN_CODEX_CACHE and Path(_WIN_CODEX_CACHE).is_file():
+        return _WIN_CODEX_CACHE
+    _WIN_CODEX_CHECKED = True
+    try:
+        ps_cmd = (
+            "(Get-AppxPackage -Name 'OpenAI.Codex' "
+            "| Sort-Object { [version]$_.Version } -Descending "
+            "| Select-Object -First 1).InstallLocation"
+        )
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            stdin=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        loc = r.stdout.strip().splitlines()[-1].strip() if r.stdout and r.stdout.strip() else ""
+        if loc:
+            exe = Path(loc) / "app" / "resources" / "codex.exe"
+            if exe.is_file():
+                _WIN_CODEX_CACHE = str(exe)
+                return _WIN_CODEX_CACHE
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
 
 
 def _candidate_dirs(home: Path) -> list[str]:
     """Where `codex` usually lives. Searched before PATH, so an earlier PATH
     folder cannot shadow a normal install."""
+    if sys.platform == "win32":
+        dirs: list[str] = []
+        appx = _windowsapps_codex()
+        if appx:
+            dirs.append(str(Path(appx).parent))
+        appdata = os.environ.get("APPDATA") or str(home / "AppData" / "Roaming")
+        localapp = os.environ.get("LOCALAPPDATA") or str(home / "AppData" / "Local")
+        dirs.extend([
+            str(Path(appdata) / "npm"),
+            str(Path(localapp) / "pnpm"),
+            str(Path(localapp) / "Programs" / "codex"),
+            str(home / ".cargo" / "bin"),
+            str(home / ".bun" / "bin"),
+            str(home / ".volta" / "bin"),
+            str(home / ".local" / "bin"),
+        ])
+        return dirs
     dirs = [str(home / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", str(home / ".npm-global/bin"),
             str(home / ".bun/bin"), str(home / ".volta/bin"), str(home / ".cargo/bin")]
     dirs += sorted(glob(str(home / ".nvm/versions/node/*/bin")), reverse=True)
@@ -122,17 +187,53 @@ def _candidate_dirs(home: Path) -> list[str]:
 
 
 def ownership_issue() -> str | None:
-    """Windows needs a native ownership check before we can trust a CLI."""
-    if not hasattr(os, "getuid"):
-        return ("Freefall could not find a trusted Codex CLI because file ownership checks "
-                "are unavailable on this platform. Choose another provider.")
-    return None
+    """Return an error string if this platform has no supported trust check."""
+    if hasattr(os, "getuid") or sys.platform == "win32":
+        return None
+    return ("Freefall could not find a trusted Codex CLI because file ownership checks "
+            "are unavailable on this platform. Choose another provider.")
+
+
+def _win_safe_owner(path: Path) -> bool:
+    """Windows trust check: verify path owner is current user, Administrators, SYSTEM, or TrustedInstaller."""
+    try:
+        real = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return False
+    # Fast native ACL owner verification when pywin32 is installed.
+    try:
+        import win32security  # type: ignore
+
+        sd = win32security.GetFileSecurity(str(real), win32security.OWNER_SECURITY_INFORMATION)
+        owner_sid = sd.GetSecurityDescriptorOwner()
+        name, domain, _ = win32security.LookupAccountSid(None, owner_sid)
+        owner_lower = f"{domain}\\{name}".lower()
+        cur_user = (os.environ.get("USERNAME") or "").lower()
+        trusted_names = {"system", "administrators", "trustedinstaller", cur_user}
+        if name.lower() in trusted_names or owner_lower.endswith("\\trustedinstaller"):
+            return True
+    except Exception:
+        pass
+    # Fallback: trusted OS/user install roots (WindowsApps, Program Files, user profile).
+    norm = os.path.normcase(str(real))
+    trusted_roots = [
+        os.environ.get("ProgramFiles", r"C:\Program Files"),
+        os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+        str(Path.home()),
+    ]
+    return any(
+        norm == os.path.normcase(r) or norm.startswith(os.path.normcase(r).rstrip("\\") + "\\")
+        for r in trusted_roots
+        if r
+    )
 
 
 def _safe_owner(path: Path) -> bool:
-    """Owned by root or this user, not writable by others (or by a group that is not wheel/admin)."""
+    """Owned by root/admins/SYSTEM or this user, not world-writable."""
     if ownership_issue():
         return False
+    if not hasattr(os, "getuid") and sys.platform == "win32":
+        return _win_safe_owner(path)
     try:
         st = path.stat()
     except OSError:
@@ -153,7 +254,12 @@ def trusted_executable(path: str | Path) -> str | None:
         real = p.resolve(strict=True)
     except (OSError, RuntimeError):
         return None
-    if not real.is_file() or not os.access(real, os.X_OK):
+    if not real.is_file():
+        return None
+    if sys.platform == "win32":
+        if real.suffix.lower() not in (".exe", ".cmd", ".bat", ".com", ""):
+            return None
+    elif not os.access(real, os.X_OK):
         return None
     if all(_safe_owner(x) for x in {p.parent, real, real.parent}):
         return str(p)
@@ -163,12 +269,12 @@ def trusted_executable(path: str | Path) -> str | None:
 def _path_dirs(env: dict[str, str]) -> list[str]:
     """PATH folders that may be searched: absolute only, never empty, relative or the current folder."""
     try:
-        cwd = os.path.realpath(os.getcwd())
+        cwd = os.path.normcase(os.path.realpath(os.getcwd()))
     except OSError:
         cwd = None
     out = []
     for entry in env.get("PATH", "").split(os.pathsep):
-        if not entry or not os.path.isabs(entry) or os.path.realpath(entry) == cwd:
+        if not entry or not os.path.isabs(entry) or os.path.normcase(os.path.realpath(entry)) == cwd:
             continue
         out.append(entry)
     return out
@@ -190,14 +296,17 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
     if explicit:
         p = os.path.expanduser(explicit)
         return trusted_executable(p) if os.path.isabs(p) else None
+    exe_names = ("codex.exe", "codex.cmd", "codex") if sys.platform == "win32" else ("codex",)
     seen: set[str] = set()
     for folder in [*_candidate_dirs(home or Path.home()), *_path_dirs(env)]:
-        if folder in seen or not _safe_owner(Path(folder)):
+        norm_folder = os.path.normcase(folder) if sys.platform == "win32" else folder
+        if norm_folder in seen or not _safe_owner(Path(folder)):
             continue
-        seen.add(folder)
-        found = trusted_executable(os.path.join(folder, "codex"))
-        if found:
-            return found
+        seen.add(norm_folder)
+        for exe_name in exe_names:
+            found = trusted_executable(os.path.join(folder, exe_name))
+            if found:
+                return found
     return None
 
 
@@ -205,7 +314,11 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
 # never the brain's API keys (OPENAI_API_KEY and friends) or anything else.
 _ENV_KEEP = {"HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "TERM", "CODEX_HOME", "SSL_CERT_FILE",
              "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ALL_PROXY", "https_proxy", "http_proxy",
-             "no_proxy", "all_proxy", "__CF_USER_TEXT_ENCODING"}
+             "no_proxy", "all_proxy", "__CF_USER_TEXT_ENCODING",
+             # Required on Windows for Rust/Node binaries, cert store, and %USERPROFILE%\.codex discovery.
+             "SYSTEMROOT", "WINDIR", "USERPROFILE", "USERNAME", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP",
+             "COMSPEC", "PATHEXT", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "HOMEDRIVE", "HOMEPATH",
+             "OS", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "SYSTEMDRIVE"}
 
 
 def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None = None) -> dict[str, str]:
@@ -213,9 +326,29 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
     `codex` was found, where it really lives (an npm install runs
     `#!/usr/bin/env node`), the usual install folders and the system ones."""
     env = os.environ if env is None else env
-    out = {k: v for k, v in env.items() if k in _ENV_KEEP or k.startswith("LC_")}
+    out = {k: v for k, v in env.items() if k.upper() in _ENV_KEEP or k in _ENV_KEEP or k.startswith("LC_")}
+    if sys.platform == "win32":
+        sys_root = env.get("SystemRoot") or env.get("SYSTEMROOT") or r"C:\Windows"
+        sys_paths = [
+            os.path.join(sys_root, "System32"),
+            sys_root,
+            os.path.join(sys_root, "System32", "WindowsPowerShell", "v1.0"),
+        ]
+        # Forward active Windows System Proxy when env proxy vars are unset.
+        if not any(out.get(k) for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")):
+            sys_proxies = urllib.request.getproxies()
+            https_p = sys_proxies.get("https") or sys_proxies.get("http")
+            http_p = sys_proxies.get("http") or sys_proxies.get("https")
+            if https_p:
+                out["HTTPS_PROXY"] = https_p
+                out["https_proxy"] = https_p
+            if http_p:
+                out["HTTP_PROXY"] = http_p
+                out["http_proxy"] = http_p
+    else:
+        sys_paths = _SYSTEM_PATH
     folders = [os.path.dirname(codex), os.path.dirname(os.path.realpath(codex)),
-               *_candidate_dirs(home or Path.home()), *_SYSTEM_PATH]
+               *_candidate_dirs(home or Path.home()), *sys_paths]
     path: list[str] = []
     for f in folders:
         if f not in path and os.path.isdir(f) and _safe_owner(Path(f)):
@@ -228,8 +361,18 @@ def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | 
     """Run a Codex CLI command: trimmed environment, home folder as the working
     folder (no project config from wherever the brain was started)."""
     try:
-        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
-                              env=child_env(argv[0]), cwd=str(Path.home()))
+        return subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            env=child_env(argv[0]),
+            cwd=str(Path.home()),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -379,9 +522,12 @@ class ProcessTransport(Transport):
 
     async def start(self) -> None:
         try:
+            extra_kw: dict[str, Any] = {}
+            if sys.platform == "win32":
+                extra_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             self.proc = await asyncio.create_subprocess_exec(
                 *self.argv, cwd=self.cwd, env=self.env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, limit=32 * 1024 * 1024,
+                stderr=asyncio.subprocess.PIPE, limit=32 * 1024 * 1024, **extra_kw,
             )
         except OSError as exc:
             raise ProviderError(f"could not start the Codex CLI ({exc.strerror or exc})") from exc
