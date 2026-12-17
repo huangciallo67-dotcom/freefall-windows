@@ -21,6 +21,7 @@ def offline(monkeypatch):
 
 
 def test_ocr_tier_order_winrt_before_rapidocr():
+    pytest.importorskip("numpy")
     image = Image.new("RGB", (320, 180))
     factory = sys.modules["rapidocr_onnxruntime"].RapidOCR
     factory.return_value.return_value = ([([[0, 0], [40, 0], [40, 20], [0, 20]], "确定", 0.99)], None)

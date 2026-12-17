@@ -170,14 +170,12 @@ python -m venv .venv
 - **命令行启动与自检**：
 
 ```powershell
-# 启动悬浮胶囊
+# 启动悬浮胶囊（也可使用 python -m freefall.win_app 或 freefall win）
 .\.venv\Scripts\python.exe -m freefall.cli win
 
 # 环境与依赖自检（屏幕、麦克风、Codex、DeepSeek、Antigravity）
 .\.venv\Scripts\python.exe -m freefall.cli doctor
 ```
-
-> 提示：`src/freefall/win_app.py` 仅导出 `main()` 函数、无 `__main__` 入口块，命令行请使用 `python -m freefall.cli win`（或 `freefall win`）。
 
 ---
 

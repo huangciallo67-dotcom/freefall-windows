@@ -1085,3 +1085,7 @@ def main(workspace: str | None = None) -> int:
         return 2
     app = FreefallWindowsApp(workspace=workspace)
     return app.run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

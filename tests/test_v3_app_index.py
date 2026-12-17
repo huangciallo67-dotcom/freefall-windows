@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from freefall.app_index import AppIndex
+from freefall.app_index import AppIndex, lazy_pinyin
 from freefall.agents import controller as ctrl
 from freefall.config import Config
 
@@ -28,7 +28,13 @@ def test_defaults_and_bad_json(index, caplog):
     assert "WARNING" in caplog.text
 
 
-@pytest.mark.parametrize("query", ["Lemon Bus Company", "边狱巴士", "边语巴士", "监狱巴士", "每日放舟"])
+@pytest.mark.parametrize("query", [
+    "Lemon Bus Company",
+    "边狱巴士",
+    pytest.param("边语巴士", marks=pytest.mark.skipif(lazy_pinyin is None, reason="pypinyin not installed")),
+    pytest.param("监狱巴士", marks=pytest.mark.skipif(lazy_pinyin is None, reason="pypinyin not installed")),
+    "每日放舟",
+])
 def test_alias(index, query):
     result = index.resolve(query)
     assert Path(result.path).name == ("明日方舟.lnk" if query == "每日放舟" else "Limbus Company.url")
@@ -39,10 +45,10 @@ def test_reload_and_fuzzy(index):
     stamp = index.aliases_path.stat().st_mtime_ns + 1000000000
     index.aliases_path.write_text("{}", encoding="utf8")
     os.utime(index.aliases_path, ns=(stamp, stamp))
-    for term, kind, minimum, name in [
-        ("Lemon Bus Company", "fuzzy_latin", 0.85, "Limbus Company"),
-        ("每日放舟", "fuzzy_pinyin", 0.78, "明日方舟"),
-    ]:
+    cases = [("Lemon Bus Company", "fuzzy_latin", 0.85, "Limbus Company")]
+    if lazy_pinyin is not None:
+        cases.append(("每日放舟", "fuzzy_pinyin", 0.78, "明日方舟"))
+    for term, kind, minimum, name in cases:
         match = index.resolve(term)
         assert match.match_type == kind and match.score >= minimum
         assert match.canonical_name == name
