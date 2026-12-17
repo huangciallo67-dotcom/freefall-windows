@@ -20,6 +20,8 @@ needed for a match.
 from __future__ import annotations
 
 import math
+import os
+import unicodedata
 import re
 import sys
 from dataclasses import dataclass
@@ -45,7 +47,7 @@ _POLITE = re.compile(
 _CN_MULTI_STEP = re.compile(r"(然后|并且|并|再|接着|搜索|查找|输入|点击|点一下|发给|发送|告诉|看看|里面|里的|里的那个)")
 _CN_OPEN = re.compile(r"^(?:打开|启动|开启|运行|切到|切换到|呼出)\s*(.+)$")
 _CN_CLICK_TEXT = re.compile(
-    r"^(?:(双击|右键|右击)\s*(?:点击|点一下|点开(?!始)|点)?|(?:点击|点一下|点开(?!始)|点|按下|按一下|选择|选一下|进入))\s*(.+)$"
+    r"^(?:(双击|右键|右击)\s*(?:点击|点一下|点开(?!始)|点)?|(?:点击|点一下|点开(?!始)|点|按下|按一下|选择|选一下|选中|进入))\s*(.+)$"
 )
 _CN_SCROLL = re.compile(r"^(?:向|往)?(上|下)(?:滚|滚动|滑|滑动|翻|翻页)(?:一下|一点|一点点|多一点|很多|(\d{1,2})\s*(?:次|下|格|行))?$")
 _CN_WAIT = re.compile(r"^(?:等待|等一下|等|停顿|暂停|隔)\s*(\d+(?:\.\d+)?|[一二两三四五六七八九十])\s*(?:秒钟|秒|s|sec)?$", re.I)
@@ -81,6 +83,28 @@ class Intent:
     button: str = "left"
     count: int = 1
     scale: float = 1.0  # repeat: 1 = again, 0.5 = a little more
+    smart_double: bool = False
+
+
+_WINDOW_ACTIONS = {
+    phrase: action
+    for action, phrases in {
+        "close_window": "关闭窗口 关闭这个窗口 关闭当前窗口 关掉窗口 关掉这个窗口 关掉当前窗口 退出当前窗口",
+        "close_tab": "关闭标签页 关掉标签页 关闭这个标签 关闭当前标签 关闭这个标签页 关闭当前标签页 关掉这个网页 关闭网页 关掉网页 关掉这个标签",
+        "minimize": "最小化 最小化窗口 缩小窗口 最小化这个窗口 最小化当前窗口",
+        "maximize": "最大化 最大化窗口 放大窗口 最大化这个窗口 最大化当前窗口",
+    }.items()
+    for phrase in phrases.split()
+}
+
+
+def extract_drive_letter(target: str) -> str | None:
+    value = re.sub(r"\s+", "", unicodedata.normalize("NFKC", target))
+    if value == "系统盘":
+        value = os.environ.get("SystemDrive") or "C:"
+        value = value[0] + "盘"
+    m = re.fullmatch(r"([a-zA-Z])(?:盘|:[\\/]?)|(?:新加卷|本地磁盘)(?:\(([a-zA-Z]):?\)|([a-zA-Z]):?)盘?", value)
+    return next(filter(None, m.groups())).upper() if m else None
 
 
 def _clean(text: str) -> str:
@@ -112,6 +136,8 @@ def match(text: str, *, last_scroll: tuple[float, int, int] | None = None, now: 
     s = _clean(text)
     if not s:
         return None
+    if s in _WINDOW_ACTIONS:
+        return Intent("window_action", text=_WINDOW_ACTIONS[s])
     low = s.lower()
     verb, _, rest = s.partition(" ")
     verb = verb.lower()
@@ -204,9 +230,6 @@ def match(text: str, *, last_scroll: tuple[float, int, int] | None = None, now: 
         "新标签页": (mod, "t"),
         "开新标签": (mod, "t"),
         "开一个新标签": (mod, "t"),
-        "关闭标签页": (mod, "w"),
-        "关掉标签页": (mod, "w"),
-        "关掉这个标签": (mod, "w"),
         "恢复标签页": (mod, "shift", "t"),
         "撤销关闭标签": (mod, "shift", "t"),
         "下一个标签页": ("control", "tab"),
@@ -253,10 +276,6 @@ def match(text: str, *, last_scroll: tuple[float, int, int] | None = None, now: 
         "任务视图": ("cmd", "tab") if sys.platform == "win32" else ("control", "up"),
         "全屏": ("f11",),
         "退出全屏": ("f11",),
-        "最大化": ("cmd", "up") if sys.platform == "win32" else ("control", "cmd", "f"),
-        "最大化窗口": ("cmd", "up") if sys.platform == "win32" else ("control", "cmd", "f"),
-        "最小化": ("cmd", "down") if sys.platform == "win32" else ("cmd", "m"),
-        "最小化窗口": ("cmd", "down") if sys.platform == "win32" else ("cmd", "m"),
         "返回": ("escape",),
         "取消": ("escape",),
         "退出": ("escape",),
@@ -352,6 +371,8 @@ def match(text: str, *, last_scroll: tuple[float, int, int] | None = None, now: 
     if mo and not _CN_MULTI_STEP.search(s):
         name = mo.group(1).strip().strip("《》「」『』\"'")
         name = re.sub(r"^(?:一下|一个|那个|这个|我的)\s*", "", name).strip()
+        if drive := extract_drive_letter(name):
+            return Intent("open_drive", text=drive)
         name = re.sub(r"(?:软件|应用|程序|游戏|文件夹|窗口|网页|网站)$", "", name).strip()
         if name and len(name) <= MAX_OPEN_CHARS and name not in {"它", "这个", "那个", "新标签页", "标签页"}:
             return Intent("open", text=name)
@@ -365,15 +386,60 @@ def match(text: str, *, last_scroll: tuple[float, int, int] | None = None, now: 
             "",
             label,
         ).strip()
+        if s.startswith("进入") and (drive := extract_drive_letter(label)):
+            return Intent("open_drive", text=drive)
         label = re.sub(r"(?:按钮|图标|选项|菜单|键|字|一下)$", "", label).strip()
         if label and 1 <= len(label) <= 20 and label not in {"这里", "那里", "它", "这个", "那个", "一下"}:
             return Intent(
                 "click_text",
                 text=label,
                 button="right" if "右" in mod_click else "left",
+                smart_double=s.startswith("进入"),
                 count=2 if "双" in mod_click else 1,
             )
     return None
+
+
+INCOMPLETE_PREFIXES: frozenset[str] = frozenset({
+    "进入", "退出", "运行", "查找", "关闭", "关掉", "切换", "切换到",
+    "点", "点击", "点一下", "点开", "双击", "右击", "右键", "按一下", "右键点击",
+    "双击点击", "打开", "启动", "开启", "输入", "打字", "搜索", "帮我", "请", "然后",
+})
+_INCOMPLETE_PREFIXES = INCOMPLETE_PREFIXES
+_BARE_FILLER_TARGETS = frozenset({"一下", "下", "一个", "个", "这个", "那个"})
+_COMMAND_SEPARATORS = re.compile(r"[\s。！？，,；;：:、.!?\"'《》「」『』()（）\[\]【】]+")
+
+
+def is_pending_verb_prefix(text: str) -> bool:
+    """Check both forms because cleaning can remove a standalone polite prefix."""
+    if not isinstance(text, str):
+        return False
+    compact_raw = _COMMAND_SEPARATORS.sub("", text)
+    if not compact_raw:
+        return False
+    cleaned_compact = _COMMAND_SEPARATORS.sub("", _clean(text))
+    return any(
+        phrase in INCOMPLETE_PREFIXES or any(
+            phrase.endswith(filler) and phrase.removesuffix(filler) in INCOMPLETE_PREFIXES
+            for filler in _BARE_FILLER_TARGETS
+        )
+        for phrase in (compact_raw, cleaned_compact)
+    )
+
+
+def is_complete_fast_command(text: str) -> bool:
+    """Conservative endpoint gate for speculative recognition."""
+    if not isinstance(text, str) or len(text) > MAX_OPEN_CHARS + 32:
+        return False
+    if is_pending_verb_prefix(text) or len(_COMMAND_SEPARATORS.sub("", text)) < 2:
+        return False
+    intent = match(text)
+    if intent is None or intent.kind == "click":
+        return False
+    if intent.kind in {"click_text", "open", "type"}:
+        target = re.sub(r"[\s。！？，,；;：:、.!?]+", "", intent.text)
+        return len(target) >= 2 and target not in INCOMPLETE_PREFIXES and target not in _BARE_FILLER_TARGETS
+    return intent.kind in {"press", "scroll", "wait", "open_drive", "window_action"}
 
 
 def _scaled(v: int, k: float) -> int:

@@ -185,7 +185,7 @@ class WindowsBackend:
             inputs: list[INPUT] = []
             # Mouse down/up and scroll act at the cursor: position it first when
             # the event carries coordinates, matching QuartzBackend's placement.
-            if e.x is not None and e.y is not None:
+            if e.reposition and e.x is not None and e.y is not None:
                 inputs += self._move_inputs(e.x, e.y)
             if e.kind == "mouse_down":
                 if e.button not in BUTTON_DOWN:

@@ -109,23 +109,55 @@ class SCKBackend:
 
 class MSSBackend:
     name = "mss"
+    # Controllers can construct a new backend on every step. GDI handles
+    # belong to the capturing thread and survive those short-lived backends.
+    _local = threading.local()
 
     def __init__(self) -> None:
-        import mss
+        self._mss = None
 
-        # mss objects are thread-affine on Windows (capture runs on the
-        # Capturer thread), so create one per grab instead of sharing it.
-        self._mss = mss.MSS
+    @classmethod
+    def close_current_thread_handle(cls) -> None:
+        sct = getattr(cls._local, "handle", None)
+        cls._local.handle = None
+        cls._local.factory = None
+        if sct is not None:
+            try:
+                sct.close()
+            except Exception:
+                pass
 
     def grab(self, display: DisplayGeometry, max_edge: int) -> Image.Image:
-        region = {
-            "left": int(display.x),
-            "top": int(display.y),
-            "width": int(display.width_pt),
-            "height": int(display.height_pt),
-        }
-        with self._mss() as sct:
-            shot = sct.grab(region)
+        return self.grab_region(int(display.x), int(display.y), int(display.width_pt),
+                                int(display.height_pt), max_edge)
+
+    def grab_region(self, left: int, top: int, width: int, height: int, max_edge: int) -> Image.Image:
+        import mss
+
+        factory = self._mss or mss.MSS
+        region = dict(left=left, top=top, width=width, height=height)
+        for attempt in range(2):
+            sct = getattr(self._local, "handle", None)
+            cached_factory = getattr(self._local, "factory", None)
+            if sct is not None and cached_factory is not factory:
+                self.close_current_thread_handle()
+                sct = None
+            try:
+                if sct is None:
+                    sct = factory()
+                    if not hasattr(sct, "grab"):
+                        # A context-only factory owns its handle's lifetime.
+                        with sct as session:
+                            shot = session.grab(region)
+                        break
+                    self._local.handle = sct
+                    self._local.factory = factory
+                shot = sct.grab(region)
+                break
+            except Exception:
+                self.close_current_thread_handle()
+                if attempt:
+                    raise
         img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
         return downscale(img, max_edge)
 

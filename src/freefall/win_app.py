@@ -30,8 +30,11 @@ from .agents.controller import (
     set_windows_clipboard,
 )
 from .config import load_config
+from .instant import is_complete_fast_command
 from .safety.killswitch import KillSwitch
 from .voice_win import (
+    DEFAULT_EARLY_STOP_SILENCE_S, DEFAULT_END_SILENCE_S,
+    VoiceMetrics,
     VoiceResult,
     beep_cue,
     get_voice_engine,
@@ -176,6 +179,9 @@ class FreefallWindowsApp:
 
         self._voice_listening = False
         self._voice_last_level_t = 0.0
+        self._interim_active = False
+        self._last_voice_metrics: VoiceMetrics | None = None
+        self._last_toast_state: tuple[str, str] = ("", "")
         self._continuous_rearm_id: str | None = None
         self.task_queue: collections.deque[tuple[str, str]] = collections.deque()
         self.voice_engine = get_voice_engine()
@@ -183,14 +189,27 @@ class FreefallWindowsApp:
         self._build_ui()
         self._select_target("screen")
         self._refresh_status_async()
-        # Pre-warm local Windows zh-CN OCR + SenseVoice ASR workers in background for instant response
+        # Pre-warm local Windows zh-CN OCR (WinRT first) + SenseVoice ASR + WarmMicStream in background
         from .capture.ocr_win import warm_up_ocr
 
         threading.Thread(target=warm_up_ocr, name="freefall-ocr-warmup", daemon=True).start()
 
+        try:
+            from .app_index import warm_up_app_index_async
+
+            warm_up_app_index_async()
+        except Exception:
+            pass
+
         def _warm_voice() -> None:
             ok = warm_up_voice()
-            self.ui_queue.put(("voice_ready", (ok, self.voice_engine.backend_name())))
+            backend = self.voice_engine.backend_name()
+            if ok and backend == "sensevoice-local":
+                try:
+                    self.voice_engine.ensure_warm_mic()
+                except Exception:
+                    pass
+            self.ui_queue.put(("voice_ready", (ok, backend)))
 
         threading.Thread(target=_warm_voice, name="freefall-voice-warmup", daemon=True).start()
 
@@ -198,12 +217,12 @@ class FreefallWindowsApp:
         if enable_hotkey:
             self.hotkey.start()
             if not self.hotkey.active:
-                self.toast_label.configure(
-                    text="⚠ F8 热键被旧窗口占用：请先关掉旧 Freefall 窗口，或点左侧【🎤 F8 开说】",
-                    fg=WARN,
+                self._set_toast(
+                    "⚠ F8 热键被旧窗口占用：请先关掉旧 Freefall 窗口，或点左侧【🎤 F8 开说】",
+                    WARN,
                 )
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.root.after(80, self._poll_queue)
+        self.root.after(16, self._poll_queue)
 
     def _build_ui(self) -> None:
         tk = self.tk
@@ -544,15 +563,80 @@ class FreefallWindowsApp:
         self.root.attributes("-topmost", self.topmost)
         self.pin_btn.configure(bg=BTN_ACTIVE if self.topmost else BTN_BG, fg=ACCENT if self.topmost else MUTED)
 
+    def _set_toast(self, text: str, fg: str) -> None:
+        state = (text, fg)
+        if state == self._last_toast_state:
+            return
+        self._last_toast_state = state
+        self.toast_label.configure(text=text, fg=fg)
+
+    def _set_interim_preview(self, text: str, is_final: bool) -> None:
+        clean = (text or "").strip()
+        if is_final:
+            self._interim_active = False
+            self.prompt_entry.configure(fg=FG, font=("Microsoft YaHei UI", 11))
+            if clean:
+                self.prompt_entry.delete(0, "end")
+                self.prompt_entry.insert(0, clean)
+            return
+        if not self._voice_listening or not clean:
+            return
+        display = f"…{clean[-18:]}" if len(clean) > 18 else clean
+        self._interim_active = True
+        self.prompt_entry.configure(fg=MUTED, font=("Microsoft YaHei UI", 11, "italic"))
+        self.prompt_entry.delete(0, "end")
+        self.prompt_entry.insert(0, display)
+        self._set_toast(f"🎤 实时识别：{display}", OK)
+
+    def _clear_interim_preview(self) -> None:
+        if self._interim_active:
+            self._interim_active = False
+            self.prompt_entry.delete(0, "end")
+        self.prompt_entry.configure(fg=FG, font=("Microsoft YaHei UI", 11))
+
+    @staticmethod
+    def _format_metrics_badge(
+        voice_metrics: VoiceMetrics | None,
+        res: AgentResult,
+    ) -> str:
+        parts: list[str] = []
+        exec_ms = res.duration_sec * 1000.0
+        asr_ms = voice_metrics.asr_ms if voice_metrics is not None else 0.0
+        if asr_ms > 0:
+            parts.append(f"ASR {asr_ms:.0f}")
+        ocr_ms = float(res.meta.get("ocr_ms") or 0.0)
+        if ocr_ms > 0 or res.meta.get("ocr"):
+            tier_raw = str(res.meta.get("tier") or "")
+            if res.meta.get("cache_hit"):
+                parts.append(f"OCR {ocr_ms:.0f}·Cache")
+            elif tier_raw.startswith("winrt"):
+                parts.append(f"OCR {ocr_ms:.0f}·WinRT")
+            elif tier_raw.startswith("rapid"):
+                parts.append(f"OCR {ocr_ms:.0f}·Rapid")
+            else:
+                parts.append(f"OCR {ocr_ms:.0f}")
+        elif res.meta.get("instant"):
+            parts.append("快车道")
+        click_ms = float(res.meta.get("click_ms") or 0.0)
+        if click_ms > 0:
+            parts.append(f"点 {click_ms:.0f}")
+        if voice_metrics is not None and voice_metrics.early_stopped:
+            parts.append("Early")
+        total_ms = exec_ms + asr_ms
+        if not parts:
+            return f"{res.duration_sec:.2f}s"
+        return f"⚡ {total_ms:.0f}ms ({' · '.join(parts)})"
+
     def _restart_as_admin(self) -> None:
-        self.toast_label.configure(text="🛡️ 正在请求 Windows 管理员权限（请在 UAC 弹窗点「是」）...", fg=ACCENT)
+        self._set_toast("🛡️ 正在请求 Windows 管理员权限（请在 UAC 弹窗点「是」）...", ACCENT)
         self.hotkey.stop()
+        self.voice_engine.stop_warm_mic()
         if relaunch_as_admin(self.workspace):
             self._on_close()
         else:
             if not self.hotkey.active:
                 self.hotkey.start()
-            self.toast_label.configure(text="已取消管理员授权 · 控制游戏启动器需要管理员模式", fg=WARN)
+            self._set_toast("已取消管理员授权 · 控制游戏启动器需要管理员模式", WARN)
 
     def _toggle_expand(self) -> None:
         self.expanded = not self.expanded
@@ -579,7 +663,7 @@ class FreefallWindowsApp:
                 pass
             self._continuous_rearm_id = None
 
-    def _schedule_continuous_rearm(self, delay_ms: int = 350) -> None:
+    def _schedule_continuous_rearm(self, delay_ms: int = 90) -> None:
         self._cancel_rearm()
         if not self.continuous_voice_var.get():
             return
@@ -587,6 +671,7 @@ class FreefallWindowsApp:
         def _fire() -> None:
             self._continuous_rearm_id = None
             if self.continuous_voice_var.get() and not self._voice_listening and not self.running:
+                self.voice_engine.flush_warm_mic(mute_ms=60)
                 self._start_voice_listen(continuous=True, silent_cue=True)
 
         self._continuous_rearm_id = self.root.after(delay_ms, _fire)
@@ -595,21 +680,22 @@ class FreefallWindowsApp:
         self._cancel_rearm()
         if self.continuous_voice_var.get():
             self.voice_autosend_var.set(True)
-            self._append_log("[语音] 已开启「连续听令」模式：无需再按 F8，说完一句自动执行并继续听下一句；说「停止监听」可退出。\n", "accent")
-            self.toast_label.configure(text="🔁 连续听令已开启 · 直接说话即可连跑（说「停止监听」退出）", fg=OK)
+            self._append_log("[语音] 已开启「连续听令」模式（常驻热麦 + 90ms 零聋窗）：说完一句自动执行并立刻听下一句；说「停止监听」退出。\n", "accent")
+            self._set_toast("🔁 连续听令已开启 · 热麦待命，直接说话即可连跑（说「停止监听」退出）", OK)
             if not self._voice_listening and not self.running:
                 self._start_voice_listen(continuous=True, silent_cue=False)
         else:
             if self._voice_listening:
                 self.voice_engine.stop_listening()
+            self._clear_interim_preview()
             self.mic_btn.configure(text="🎤 F8 开说", bg="#1d4438", fg=OK, activebackground="#265949")
-            self.toast_label.configure(text="已退出连续听令 · 按 F8 单次语音", fg=MUTED)
+            self._set_toast("已退出连续听令 · 按 F8 单次语音", MUTED)
 
     def _voice_input(self) -> None:
         # Toggle: pressing F8 while already listening finishes current utterance immediately and transcribes!
         if self._voice_listening:
             self.voice_engine.stop_listening()
-            self.toast_label.configure(text="⏳ 正在本地识别语音...", fg=ACCENT)
+            self._set_toast("⏳ 正在本地识别语音...", ACCENT)
             return
         self._cancel_rearm()
         self._start_voice_listen(continuous=self.continuous_voice_var.get(), silent_cue=False)
@@ -617,35 +703,45 @@ class FreefallWindowsApp:
     def _start_voice_listen(self, *, continuous: bool = False, silent_cue: bool = False) -> None:
         if self._voice_listening:
             return
-        # Direct in-app microphone capture (SenseVoice local ONNX / offline SAPI fallback):
+        # Direct in-app microphone capture (WarmMicStream + SenseVoice local ONNX / offline SAPI fallback):
         # works in Administrator mode and never steals focus from games!
         self._voice_listening = True
         self._voice_last_level_t = 0.0
+        self._last_voice_metrics = None
         if continuous:
             self.mic_btn.configure(text="🔁 连续聆听中", bg="#7a2c1c", fg="#ffe5b4", activebackground="#993824")
-            self.toast_label.configure(text="🔁 连续听令中 · 直接说话（支持多步连发，说「停止监听」退出）", fg=OK)
+            self._set_toast("🔁 连续听令中 · 直接说话（支持实时预览与短口令早停）", OK)
         else:
             self.mic_btn.configure(text="🔴 聆听中(再按F8)", bg="#6c2230", fg="#ffffff", activebackground="#8a2b3d")
-            self.toast_label.configure(
-                text="🎤 请说话...（可边执行边排队，说完停顿自动执行）" if self.running else "🎤 请说话...（不抢游戏焦点，说完停顿自动执行）",
-                fg=OK,
+            self._set_toast(
+                "🎤 请说话...（可边执行边排队，说完自动执行）" if self.running else "🎤 请说话...（热麦秒开·不抢游戏焦点）",
+                OK,
             )
         if not silent_cue:
             beep_cue(True)
 
         def _on_level(level: float, speaking: bool) -> None:
             now = time.monotonic()
-            if now - self._voice_last_level_t >= 0.12:
+            if now - self._voice_last_level_t >= 0.08:
                 self._voice_last_level_t = now
                 self.ui_queue.put(("voice_level", (level, speaking)))
 
+        def _on_interim(text: str, is_final: bool, elapsed_ms: float) -> None:
+            self.ui_queue.put(("interim", (text, is_final, elapsed_ms)))
+
         def _listen_worker() -> None:
             try:
+                warm = self.voice_engine.ensure_warm_mic()
                 vres = self.voice_engine.listen_once(
                     initial_silence_s=45.0 if continuous else 6.5,
-                    end_silence_s=0.45 if continuous else 0.50,
+                    end_silence_s=DEFAULT_END_SILENCE_S,
+                    early_stop_silence_s=DEFAULT_EARLY_STOP_SILENCE_S,
                     max_record_s=16.0,
                     on_level=_on_level,
+                    on_interim=_on_interim,
+                    fast_command_matcher=is_complete_fast_command,
+                    warm_stream=warm,
+                    replay_pre_roll=(not continuous),
                 )
             except Exception as exc:
                 vres = VoiceResult(ok=False, engine="error", error=f"语音识别异常：{exc}")
@@ -657,6 +753,7 @@ class FreefallWindowsApp:
 
     def _on_voice_done(self, vres: VoiceResult) -> None:
         self._voice_listening = False
+        self._clear_interim_preview()
         in_cont = self.continuous_voice_var.get()
         if in_cont:
             self.mic_btn.configure(text="🔁 连续待命", bg="#3d3518", fg=ACCENT, activebackground="#524720")
@@ -668,36 +765,40 @@ class FreefallWindowsApp:
                 self.continuous_voice_var.set(False)
                 self._cancel_rearm()
                 self.mic_btn.configure(text="🎤 F8 开说", bg="#1d4438", fg=OK, activebackground="#265949")
-                self.toast_label.configure(text=f"🛑 收到「{vres.text}」，已关闭连续听令", fg=WARN)
+                self._set_toast(f"🛑 收到「{vres.text}」，已关闭连续听令", WARN)
                 self._append_log(f"[语音] 收到停止口令「{vres.text}」，已退出连续听令模式。\n", "warn")
                 beep_cue(False)
                 return
             if in_cont and is_filler_noise(vres.text):
-                self._schedule_continuous_rearm(200)
+                self._schedule_continuous_rearm(90)
                 return
+            self._last_voice_metrics = vres.metrics
             self.prompt_entry.delete(0, "end")
             self.prompt_entry.insert(0, vres.text)
+            m = vres.metrics
+            early_tag = " · Early早停" if (m and m.early_stopped) else ""
+            cold_tag = f" · 冷启{m.cold_start_ms:.0f}ms" if (m and m.cold_start_ms > 0) else ""
             self._append_log(
-                f"[语音 | {vres.engine} | 录音{vres.audio_sec:.1f}s · 识别{vres.infer_sec:.2f}s] {vres.text}\n",
+                f"[语音 | {vres.engine} | 录音{vres.audio_sec:.1f}s · ASR {vres.infer_sec * 1000:.0f}ms{early_tag}{cold_tag}] {vres.text}\n",
                 "ok",
             )
             if self.voice_autosend_var.get() or in_cont:
                 self._submit()
             else:
-                self.toast_label.configure(text=f"🎤 识别到：{vres.text[:28]}（按回车执行）", fg=OK)
+                self._set_toast(f"🎤 识别到：{vres.text[:28]}（按回车执行）", OK)
         else:
             err = vres.error or "未识别到语音"
             if in_cont:
                 if "麦克风录音失败" in err or "异常" in err:
                     self.continuous_voice_var.set(False)
                     self.mic_btn.configure(text="🎤 F8 开说", bg="#1d4438", fg=OK, activebackground="#265949")
-                    self.toast_label.configure(text=f"🎤 {err[:46]}", fg=ERR)
+                    self._set_toast(f"🎤 {err[:46]}", ERR)
                     self._append_log(f"[语音错误] {err}\n", "err")
                 else:
                     # Normal silence timeout in continuous loop -> quietly stay armed
-                    self._schedule_continuous_rearm(150)
+                    self._schedule_continuous_rearm(90)
             else:
-                self.toast_label.configure(text=f"🎤 {err[:46]}", fg=WARN)
+                self._set_toast(f"🎤 {err[:46]}", WARN)
                 self._append_log(f"[语音] {err}\n", "warn")
 
     def _emergency_stop(self) -> None:
@@ -708,14 +809,16 @@ class FreefallWindowsApp:
         if self._voice_listening:
             self.voice_engine.stop_listening()
         self._voice_listening = False
+        self._clear_interim_preview()
+        self.voice_engine.flush_warm_mic()
         self.mic_btn.configure(text="🎤 F8 开说", bg="#1d4438", fg=OK, activebackground="#265949")
         if self.killswitch is not None:
             self.killswitch.trigger("点击急停按钮")
             extra = f"（已清空 {dropped} 条排队任务）" if dropped else ""
-            self.toast_label.configure(text=f"🛑 已急停，正在释放键鼠...{extra}", fg=ERR)
+            self._set_toast(f"🛑 已急停，正在释放键鼠...{extra}", ERR)
             self._append_log(f"[急停] 已触发安全急停{extra}。\n", "err")
         else:
-            self.toast_label.configure(text="🛑 已停止语音监听并清空队列", fg=MUTED)
+            self._set_toast("🛑 已停止语音监听并清空队列", MUTED)
 
     def _submit(self) -> None:
         prompt = self.prompt_entry.get().strip()
@@ -794,46 +897,72 @@ class FreefallWindowsApp:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _poll_queue(self) -> None:
+        latest_level: tuple[float, bool] | None = None
+        latest_interim: tuple[str, bool, float] | None = None
+        processed = 0
         try:
-            while True:
-                kind, payload = self.ui_queue.get_nowait()
+            while processed < 20:
+                item = self.ui_queue.get_nowait()
+                processed += 1
+                kind = item[0]
+                if kind == "voice_level":
+                    latest_level = item[1]
+                    continue
+                if kind == "interim":
+                    payload = item[1] if len(item) == 2 and isinstance(item[1], tuple) else item[1:]
+                    latest_interim = (str(payload[0]), bool(payload[1]), float(payload[2]))
+                    continue
+                payload = item[1] if len(item) >= 2 else None
                 if kind == "hotkey_voice":
                     self._voice_input()
                 elif kind == "voice_ready":
                     ok, backend = payload
                     if not self._voice_listening and not self.running:
                         if ok and backend == "sensevoice-local":
-                            self.toast_label.configure(
-                                text="就绪 · 本地语音(SenseVoice)已就绪 · 按 F8 直接说「开始游戏 / 开始唤醒 / 作战」",
-                                fg=OK,
+                            self._set_toast(
+                                "就绪 · 热麦 + 本地语音(SenseVoice 12线程)已就绪 · 按 F8 秒开说",
+                                OK,
                             )
                         else:
-                            self.toast_label.configure(
-                                text=f"就绪 · 语音引擎({backend}) · 按 F8 直接开说",
-                                fg=ACCENT,
+                            self._set_toast(
+                                f"就绪 · 语音引擎({backend}) · 按 F8 直接开说",
+                                ACCENT,
                             )
-                elif kind == "voice_level":
-                    if self._voice_listening:
-                        level, speaking = payload
-                        bars = max(1, min(6, int(round(level * 6))))
-                        meter = "█" * bars + "░" * (6 - bars)
-                        prefix = "🎤 已听到声音(说完自动执行)" if speaking else "🎤 等待说话(不抢游戏焦点)"
-                        self.toast_label.configure(text=f"{prefix}  {meter}", fg=OK if speaking else ACCENT)
                 elif kind == "voice_done":
+                    latest_level = None
+                    latest_interim = None
                     self._on_voice_done(payload)
+                elif kind == "metrics":
+                    if isinstance(payload, dict) and not self._voice_listening:
+                        tot = float(payload.get("total_ms") or 0.0)
+                        asr = float(payload.get("asr_ms") or 0.0)
+                        ocr = float(payload.get("ocr_ms") or 0.0)
+                        tier = str(payload.get("tier") or "")
+                        early = " · Early" if payload.get("early_stopped") else ""
+                        self._set_toast(f"⚡ {tot:.0f}ms (ASR {asr:.0f} · OCR {ocr:.0f} {tier}{early})", OK)
                 elif kind == "log":
                     text, tag = payload
                     self._append_log(text, tag)
                     clean = text.strip().lstrip("| ").strip()
                     if clean:
-                        self.toast_label.configure(text=clean[:48], fg=MUTED)
+                        self._set_toast(clean[:48], MUTED)
                 elif kind == "status":
                     self._apply_status(payload)
                 elif kind == "done":
                     self._on_done(payload)
         except queue.Empty:
             pass
-        self.root.after(80, self._poll_queue)
+
+        if latest_interim is not None:
+            self._set_interim_preview(latest_interim[0], latest_interim[1])
+        elif latest_level is not None and self._voice_listening and not self._interim_active:
+            level, speaking = latest_level
+            bars = max(1, min(6, int(round(level * 6))))
+            meter = "█" * bars + "░" * (6 - bars)
+            prefix = "🎤 已听到声音(说完自动执行)" if speaking else "🎤 等待说话(热麦秒响应)"
+            self._set_toast(f"{prefix}  {meter}", OK if speaking else ACCENT)
+
+        self.root.after(16, self._poll_queue)
 
     def _apply_status(self, st: dict[str, Any]) -> None:
         c = st["codex"]
@@ -858,13 +987,16 @@ class FreefallWindowsApp:
         self.running = False
         self.killswitch = None
         self.send_btn.configure(state="normal", text="▶ 执行")
-        brief = (res.output or res.error or "").splitlines()[0][:44]
+        voice_metrics = self._last_voice_metrics
+        self._last_voice_metrics = None
+        badge = self._format_metrics_badge(voice_metrics, res)
+        brief = (res.output or res.error or "").splitlines()[0][:34]
         prefix = "✅" if res.ok else "❌"
-        self.toast_label.configure(
-            text=f"{prefix} {res.duration_sec:.2f}s · {brief}",
-            fg=OK if res.ok else ERR,
+        self._set_toast(
+            f"{prefix} {badge} · {brief}",
+            OK if res.ok else ERR,
         )
-        header = f"[{'成功' if res.ok else '失败'} | {res.target} | {res.model or res.channel} | {res.duration_sec:.2f}s]\n"
+        header = f"[{'成功' if res.ok else '失败'} | {res.target} | {res.model or res.channel} | {badge}]\n"
         self._append_log(header, "ok" if res.ok else "err")
         if res.output:
             self._append_log(res.output.rstrip() + "\n", "")
@@ -879,9 +1011,9 @@ class FreefallWindowsApp:
             self.task_queue.clear()
             self.continuous_voice_var.set(False)
             win_title = res.meta.get("target_window") or "目标游戏窗口"
-            self.toast_label.configure(
-                text=f"🛡️ 「{win_title}」需要管理员权限，请点右上角【管理员重启】",
-                fg=WARN,
+            self._set_toast(
+                f"🛡️ 「{win_title}」需要管理员权限，请点右上角【管理员重启】",
+                WARN,
             )
             if self.messagebox.askyesno(
                 "需要管理员权限才能点击游戏窗口",
@@ -897,9 +1029,10 @@ class FreefallWindowsApp:
             next_target, next_prompt = self.task_queue.popleft()
             self._start_task(next_target, next_prompt)
             return
-        # Re-arm continuous hands-free voice loop once idle
+        # Flush any click/beep echo frames (with 80ms acoustic mute gate) and re-arm continuous loop quickly
         if not was_stopped and self.continuous_voice_var.get() and not self._voice_listening:
-            self._schedule_continuous_rearm(350)
+            self.voice_engine.flush_warm_mic(mute_ms=80)
+            self._schedule_continuous_rearm(90)
 
     def _append_log(self, text: str, tag: str = "") -> None:
         self.log_box.configure(state="normal")
@@ -935,6 +1068,7 @@ class FreefallWindowsApp:
         self.continuous_voice_var.set(False)
         self.task_queue.clear()
         self.voice_engine.stop_listening()
+        self.voice_engine.stop_warm_mic()
         self.hotkey.stop()
         if self.killswitch is not None:
             self.killswitch.trigger("window closed")

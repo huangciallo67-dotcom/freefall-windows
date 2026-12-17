@@ -23,6 +23,7 @@ class OSEvent:
     dx: int = 0
     dy: int = 0
     ms: int = 0
+    reposition: bool = True  # False when a preceding mouse_move already positioned the cursor.
 
     def describe(self) -> str:
         if self.kind in {"mouse_move", "mouse_down", "mouse_up", "mouse_drag"}:

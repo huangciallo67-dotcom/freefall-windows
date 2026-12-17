@@ -1,25 +1,25 @@
-"""Fast offline OCR for <0.5s Windows screen & game-UI text clicking.
-
-Engine priority:
-1. `RapidOCR` (PaddleOCR PP-OCRv4 ONNX): excels at colored game buttons, stylized
-   Chinese fonts, and illustrated backgrounds (e.g. Arknights launcher / in-game UI),
-   runs 100% in-process in RAM with zero temp files or console windows.
-2. Fallback: warm background PowerShell WinRT `Windows.Media.Ocr` (`zh-Hans-CN`) worker
-   with CJK single-character word stitching.
-"""
+"""Offline Windows OCR with a resident WinRT worker and RapidOCR fallback."""
 from __future__ import annotations
 
 import atexit
 import difflib
+import hashlib
 import json
+import re
 import os
 import subprocess
 import sys
 import tempfile
 import threading
-from dataclasses import dataclass
+import time
+from collections import OrderedDict
+from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import numpy as np
 
 from PIL import Image, ImageEnhance, ImageOps
 
@@ -31,8 +31,7 @@ Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
 $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType=WindowsRuntime]
 $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Foundation, ContentType=WindowsRuntime]
-$null = [Windows.Storage.StorageFile, Windows.Foundation, ContentType=WindowsRuntime]
-$null = [Windows.Storage.FileAccessMode, Windows.Foundation, ContentType=WindowsRuntime]
+$null = [Windows.Storage.Streams.IRandomAccessStream, Windows.Foundation, ContentType=WindowsRuntime]
 $null = [Windows.Globalization.Language, Windows.Foundation, ContentType=WindowsRuntime]
 
 $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
@@ -65,8 +64,9 @@ while ($true) {
     try {
         $req = $line | ConvertFrom-Json
         $path = [string]$req.path
-        $file = Await-WinRT ([Windows.Storage.StorageFile]::GetFileFromPathAsync($path)) ([Windows.Storage.StorageFile])
-        $stream = Await-WinRT ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+        # ReadAllBytes closes the BMP before any async work can retain it.
+        $memory = [System.IO.MemoryStream]::new([System.IO.File]::ReadAllBytes($path))
+        $stream = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($memory)
         try {
             $decoder = Await-WinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
             $bitmap = Await-WinRT ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
@@ -96,6 +96,7 @@ while ($true) {
             }
         } finally {
             $stream.Dispose()
+            $memory.Dispose()
         }
     } catch {
         $resp = @{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress
@@ -104,6 +105,18 @@ while ($true) {
     [Console]::Out.Flush()
 }
 '''
+
+
+Rect = tuple[int, int, int, int]
+
+
+@dataclass(slots=True)
+class OCRBox:
+    text: str
+    bbox: Rect
+    confidence: float = 1.0
+    tier: str = ""
+    sub_spans: tuple[tuple[int, int, Rect], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -115,10 +128,247 @@ class OCRMatch:
     y: float  # center Y in image pixels
     width: float
     height: float
+    match_type: str = "exact"
+    tier: str = ""
+    elapsed_ms: float = 0.0
+    cache_hit: bool = False
+
+    @property
+    def center(self) -> tuple[int, int]:
+        return round(self.x), round(self.y)
+
+    @property
+    def bbox(self) -> Rect:
+        return (round(self.x - self.width / 2), round(self.y - self.height / 2),
+                round(self.x + self.width / 2), round(self.y + self.height / 2))
+
+
+def compute_frame_hash(img: Image.Image | np.ndarray) -> str:
+    if not isinstance(img, Image.Image):
+        h, w = img.shape[:2]
+        img = Image.fromarray(img[::max(1, h // 180), ::max(1, w // 320)])
+    # Preserve RGB channels at 160x90 so subtle color/highlight/popup shifts invalidate cache.
+    rgb = img.convert("RGB") if img.mode != "RGB" else img
+    mini = rgb.resize((160, 90), Image.Resampling.BILINEAR)
+    return hashlib.blake2b(mini.tobytes(), digest_size=16).hexdigest()
+
+
+class OCRFrameCache:
+    def __init__(self, ttl_s: float = 2.5, max_entries: int = 8):
+        self.ttl_s = ttl_s
+        self.max_entries = max_entries
+        self._lock = threading.RLock()
+        self._entries = OrderedDict()
+
+    def get(self, roi_key, tier, frame_hash) -> list[OCRBox] | None:
+        key = (roi_key, tier, frame_hash)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            expires, boxes = entry
+            if time.monotonic() >= expires:
+                del self._entries[key]
+                return None
+            self._entries.move_to_end(key)
+            return list(boxes)
+
+    def put(self, roi_key, tier, frame_hash, boxes) -> None:
+        key = (roi_key, tier, frame_hash)
+        with self._lock:
+            self._entries[key] = (time.monotonic() + self.ttl_s, tuple(boxes))
+            self._entries.move_to_end(key)
+            while len(self._entries) > self.max_entries:
+                self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+
+_OCR_CACHE = OCRFrameCache()
+
+
+def clear_ocr_cache() -> None:
+    _OCR_CACHE.clear()
+
 
 
 def _normalize(text: str) -> str:
     return "".join(ch.lower() for ch in text if not ch.isspace() and ch not in "·•.,!?;:()[]{}《》「」『』\"'。！？，；：（）【】-_")
+
+
+def _win_boxes(lines) -> list[OCRBox]:
+    boxes = []
+    for line in [lines] if isinstance(lines, dict) else lines:
+        if not isinstance(line, dict):
+            continue
+        words = line.get("words") or []
+        for word in [words] if isinstance(words, dict) else words:
+            x, y = word.get("x", 0), word.get("y", 0)
+            boxes.append(OCRBox(str(word.get("t") or ""), (
+                round(x), round(y), round(x + word.get("w", 0)), round(y + word.get("h", 0)),
+            )))
+    return boxes
+
+
+def _rapid_boxes(results) -> list[OCRBox]:
+    boxes = []
+    for item in results or []:
+        if not item or len(item) < 2:
+            continue
+        xs, ys = zip(*item[0])
+        boxes.append(OCRBox(str(item[1] or "").strip(),
+                            (round(min(xs)), round(min(ys)), round(max(xs)), round(max(ys))),
+                            float(item[2]) if len(item) > 2 else 1.0))
+    return boxes
+
+
+def _union(rects: list[Rect]) -> Rect:
+    left, top, right, bottom = zip(*rects)
+    return min(left), min(top), max(right), max(bottom)
+
+
+def _neighbors(a: OCRBox, b: OCRBox) -> bool:
+    x1, y1, x2, y2 = a.bbox
+    u1, v1, u2, v2 = b.bbox
+    ha, hb = max(1, y2 - y1), max(1, v2 - v1)
+    if abs((y1 + y2 - v1 - v2) / 2) > 0.55 * min(ha, hb):
+        return False
+    height = (ha + hb) / 2
+    na, nb = max(1, len(_normalize(a.text))), max(1, len(_normalize(b.text)))
+    char_width = ((x2 - x1) / na + (u2 - u1) / nb) / 2
+    # Conservative gap cap: stitches spaced game text ("作   战") without merging separate buttons ("[取消]   [确定]").
+    return -0.4 * height <= u1 - x2 <= max(1.6 * char_width, 1.3 * height)
+
+
+def stitch_wide_kerning_lines(boxes: list[OCRBox]) -> list[OCRBox]:
+    """Return originals and contiguous horizontal runs with normalized word offsets."""
+    rows: list[list[OCRBox]] = []
+    for box in sorted(boxes, key=lambda b: b.bbox[0]):
+        if box.sub_spans or not _normalize(box.text):
+            continue
+        neighbors = (row for row in rows if _neighbors(row[-1], box))
+        closest = max(neighbors, key=lambda row: row[-1].bbox[2], default=None)
+        if closest is None:
+            rows.append([box])
+        else:
+            closest.append(box)
+    candidates = list(boxes)
+    for row in rows:
+        if len(row) < 2:
+            continue
+        spans = []
+        offset = 0
+        for word in row:
+            end = offset + len(_normalize(word.text))
+            spans.append((offset, end, word.bbox))
+            offset = end
+        candidates.append(OCRBox("".join(w.text for w in row), _union([w.bbox for w in row]),
+                                 min(w.confidence for w in row), row[0].tier, tuple(spans)))
+    return candidates
+
+
+def _substring_bbox(box: OCRBox, start: int, end: int, length: int) -> Rect:
+    if box.sub_spans:
+        parts = [rect for lo, hi, rect in box.sub_spans if lo < end and hi > start]
+        if parts:
+            return _union(parts)
+    x, y, right, bottom = box.bbox
+    unit = (right - x) / length
+    return round(x + start * unit), y, round(x + end * unit), bottom
+
+
+@lru_cache(maxsize=2048)
+def _pinyin_keys(text: str) -> tuple[str, str]:
+    try:
+        from pypinyin import lazy_pinyin
+    except ImportError:
+        return "", ""
+    syllables = lazy_pinyin(text)
+    fuzzy = []
+    for word in syllables:
+        word = re.sub(r"^([zcs])h", r"\1", word)
+        word = re.sub("^l", "n", word)
+        fuzzy.append(re.sub(r"([iea]n)g$", r"\1", word))
+    return "".join(syllables).lower(), "".join(fuzzy).lower()
+
+
+def match_ocr_boxes(target: str, boxes: list[OCRBox], *, min_score: float = 0.72,
+                    exclude_rect=None, allow_pinyin: bool = True, allow_stitch: bool = True,
+                    tier: str = "", elapsed_ms: float = 0.0) -> OCRMatch | None:
+    q = _normalize(target)
+    if not q or not boxes:
+        return None
+    best = None
+
+    def consider(box, rect, kind, score):
+        nonlocal best
+        if score < min_score or (best and score <= best.score):
+            return
+        x1, y1, x2, y2 = rect
+        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+        if exclude_rect:
+            left, top, right, bottom = exclude_rect
+            if left <= cx <= right and top <= cy <= bottom:
+                return
+        best = OCRMatch(target, box.text, round(score, 3), cx, cy, max(1, x2 - x1),
+                        max(1, y2 - y1), kind, tier or box.tier, elapsed_ms)
+
+    candidates = stitch_wide_kerning_lines(boxes) if allow_stitch else boxes
+    for box in candidates:
+        norm = _normalize(box.text)
+        if norm == q:
+            if box.sub_spans:
+                consider(box, box.bbox, "stitched_exact", 0.95)
+            else:
+                consider(box, box.bbox, "exact", 1.0)
+                if best and best.score == 1.0:
+                    return best
+        elif q in norm:
+            start = norm.index(q)
+            rect = _substring_bbox(box, start, start + len(q), len(norm))
+            consider(box, rect, "substring", max(0.88, 0.96 - 0.02 * (len(norm) - len(q))))
+    if best or len(q) < 2:
+        return best
+
+    py, fuzzy = _pinyin_keys(q) if allow_pinyin and re.search("[一-鿿]", q) else ("", "")
+    for box in candidates:
+        norm = _normalize(box.text)
+        if not norm or abs(len(norm) - len(q)) > 2:
+            continue
+        if py:
+            key, approx = _pinyin_keys(norm)
+            if key == py:
+                consider(box, box.bbox, "pinyin_exact", 0.93)
+            elif approx == fuzzy:
+                consider(box, box.bbox, "pinyin_fuzzy", 0.88)
+            elif py in key:
+                consider(box, box.bbox, "pinyin_exact", 0.89)
+            elif (ratio := difflib.SequenceMatcher(None, py, key).ratio()) >= 0.84:
+                consider(box, box.bbox, "pinyin_fuzzy", ratio * 0.90)
+        ratio = difflib.SequenceMatcher(None, q, norm).ratio()
+        consider(box, box.bbox, "fuzzy", min(0.87, ratio))
+    return best
+
+
+def _legacy_match(query, boxes, min_score, exclude_rect):
+    # Legacy callers count exact multi-word labels as 1.0, even at min_score=1.
+    q = _normalize(query)
+    candidates = stitch_wide_kerning_lines(boxes)
+    # The old WinRT parser also tested contiguous word spans within each line.
+    for box in candidates[len(boxes):]:
+        start = _normalize(box.text).find(q)
+        end = start + len(q)
+        spans = tuple((lo - start, hi - start, rect) for lo, hi, rect in box.sub_spans
+                      if start <= lo and hi <= end)
+        if len(spans) > 1 and spans[0][0] == 0 and spans[-1][1] == len(q):
+            candidates.append(OCRBox(q, _union([r for _, _, r in spans]), sub_spans=spans))
+    hit = match_ocr_boxes(query, candidates, min_score=min(min_score, 0.95),
+                          exclude_rect=exclude_rect, allow_stitch=False)
+    if hit and hit.match_type == "stitched_exact":
+        hit = replace(hit, score=1.0)
+    return hit if hit and hit.score >= min_score else None
 
 
 def match_ocr_lines(
@@ -127,90 +377,16 @@ def match_ocr_lines(
     min_score: float = 0.72,
     exclude_rect: tuple[float, float, float, float] | None = None,
 ) -> OCRMatch | None:
-    """Find best matching bounding box for `query` across WinRT OCR lines (supports CJK word stitching).
+    return _legacy_match(query, _win_boxes(lines), min_score, exclude_rect)
 
-    `exclude_rect` is (x1, y1, x2, y2) in image pixel coordinates (e.g. Freefall's own floating
-    capsule) so OCR never matches text inside Freefall's own UI.
-    """
-    q = _normalize(query)
-    if not q:
-        return None
-    if isinstance(lines, dict):
-        lines = [lines]
 
-    best: OCRMatch | None = None
-
-    for line in lines:
-        if not isinstance(line, dict):
-            continue
-        words = line.get("words") or []
-        if isinstance(words, dict):
-            words = [words]
-        if not words:
-            continue
-        # Build normalized character-to-word mapping for exact substring slicing
-        norm_words: list[tuple[str, dict[str, Any]]] = []
-        for w in words:
-            nw = _normalize(str(w.get("t") or ""))
-            if nw:
-                norm_words.append((nw, w))
-        if not norm_words:
-            continue
-
-        n = len(norm_words)
-        # Try contiguous word spans (covers single-word English and multi-char CJK buttons)
-        for i in range(n):
-            joined = ""
-            min_x = float("inf")
-            min_y = float("inf")
-            max_x = float("-inf")
-            max_y = float("-inf")
-            raw_parts: list[str] = []
-            for j in range(i, min(n, i + 12)):
-                nw, wd = norm_words[j]
-                joined += nw
-                raw_parts.append(str(wd.get("t") or ""))
-                wx = float(wd.get("x", 0.0))
-                wy = float(wd.get("y", 0.0))
-                ww = float(wd.get("w", 0.0))
-                wh = float(wd.get("h", 0.0))
-                min_x = min(min_x, wx)
-                min_y = min(min_y, wy)
-                max_x = max(max_x, wx + ww)
-                max_y = max(max_y, wy + wh)
-
-                if len(joined) > len(q) + 6:
-                    break
-                if joined == q:
-                    score = 1.0
-                elif q in joined and len(joined) <= len(q) + 2:
-                    score = 0.94 - 0.03 * (len(joined) - len(q))
-                elif len(q) >= 2 and abs(len(joined) - len(q)) <= 2:
-                    score = difflib.SequenceMatcher(None, q, joined).ratio()
-                else:
-                    score = 0.0
-
-                if score >= min_score and (best is None or score > best.score):
-                    bw = max(1.0, max_x - min_x)
-                    bh = max(1.0, max_y - min_y)
-                    cx = min_x + bw / 2.0
-                    cy = min_y + bh / 2.0
-                    if exclude_rect is not None:
-                        ex1, ey1, ex2, ey2 = exclude_rect
-                        if ex1 <= cx <= ex2 and ey1 <= cy <= ey2:
-                            continue
-                    best = OCRMatch(
-                        text=query,
-                        matched_text="".join(raw_parts),
-                        score=round(score, 3),
-                        x=cx,
-                        y=cy,
-                        width=bw,
-                        height=bh,
-                    )
-                    if score >= 1.0:
-                        return best
-    return best
+def match_rapidocr_boxes(
+    results: list[Any],
+    query: str,
+    min_score: float = 0.72,
+    exclude_rect: tuple[float, float, float, float] | None = None,
+) -> OCRMatch | None:
+    return _legacy_match(query, _rapid_boxes(results), min_score, exclude_rect)
 
 
 class _WindowsOCRWorker:
@@ -289,16 +465,6 @@ _RAPID_HI = None
 _RAPID_UNAVAILABLE = False
 
 
-def _to_pinyin_key(text: str) -> str:
-    """Convert Chinese text to tone-less pinyin for homophone resilience (e.g. 开始换醒 == 开始唤醒)."""
-    try:
-        from pypinyin import lazy_pinyin
-
-        return "".join(lazy_pinyin(text)).lower()
-    except Exception:
-        return ""
-
-
 def _get_rapid_ocr(high_res: bool = False):
     global _RAPID_FAST, _RAPID_HI, _RAPID_UNAVAILABLE
     if _RAPID_UNAVAILABLE:
@@ -315,12 +481,12 @@ def _get_rapid_ocr(high_res: bool = False):
         try:
             from rapidocr_onnxruntime import RapidOCR
 
-            threads = max(4, min(8, (os.cpu_count() or 8) // 2 or 4))
+            threads = min(12, max(4, (os.cpu_count() or 8) // 2 or 4))
             engine = RapidOCR(
                 use_cls=False,
                 det_limit_side_len=1152 if high_res else 736,
                 intra_op_num_threads=threads,
-                rec_batch_num=16,
+                rec_batch_num=6,
             )
             if high_res:
                 _RAPID_HI = engine
@@ -332,178 +498,61 @@ def _get_rapid_ocr(high_res: bool = False):
             return None
 
 
-def _stitch_same_row_boxes(results: list[Any]) -> list[tuple[float, float, float, float, str]]:
-    """Build single + horizontally stitched candidate boxes (handles spaced game fonts like '作   战')."""
-    parsed: list[tuple[float, float, float, float, str]] = []
-    for item in results:
-        if not item or len(item) < 2:
-            continue
-        box, raw_text = item[0], str(item[1] or "").strip()
-        if not raw_text:
-            continue
-        xs = [float(pt[0]) for pt in box]
-        ys = [float(pt[1]) for pt in box]
-        parsed.append((min(xs), min(ys), max(xs), max(ys), raw_text))
-
-    candidates = list(parsed)
-    # Sort top-to-bottom then left-to-right and stitch nearby boxes on the same visual row
-    ordered = sorted(parsed, key=lambda b: (round((b[1] + b[3]) / 2.0 / 16.0), b[0]))
-    n = len(ordered)
-    for i in range(n):
-        x1, y1, x2, y2, txt = ordered[i]
-        h = max(8.0, y2 - y1)
-        cy = (y1 + y2) / 2.0
-        merged_txt = txt
-        mx1, my1, mx2, my2 = x1, y1, x2, y2
-        for j in range(i + 1, min(n, i + 5)):
-            nx1, ny1, nx2, ny2, ntxt = ordered[j]
-            ncy = (ny1 + ny2) / 2.0
-            nh = max(8.0, ny2 - ny1)
-            gap = nx1 - mx2
-            if abs(ncy - cy) <= max(h, nh) * 0.65 and -h * 0.4 <= gap <= max(h, nh) * 2.8:
-                merged_txt += ntxt
-                mx1 = min(mx1, nx1)
-                my1 = min(my1, ny1)
-                mx2 = max(mx2, nx2)
-                my2 = max(my2, ny2)
-                candidates.append((mx1, my1, mx2, my2, merged_txt))
-            else:
-                break
-    return candidates
-
-
-def match_rapidocr_boxes(
-    results: list[Any],
-    query: str,
-    min_score: float = 0.72,
-    exclude_rect: tuple[float, float, float, float] | None = None,
-) -> OCRMatch | None:
-    """Find best matching box from RapidOCR `[(quad, text, conf), ...]` results.
-
-    Supports exact match, same-row spaced-font stitching, icon-prefixed buttons ('品登录'),
-    character fuzzy similarity, and Mandarin pinyin homophone matching ('做战' == '作战').
-    """
-    q = _normalize(query)
-    if not q or not results:
-        return None
-    q_has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in q)
-    q_py = _to_pinyin_key(q) if q_has_cjk else ""
-    best: OCRMatch | None = None
-
-    for min_x, min_y, max_x, max_y, raw_text in _stitch_same_row_boxes(results):
-        norm = _normalize(raw_text)
-        if not norm:
-            continue
-        bw = max(1.0, max_x - min_x)
-        bh = max(1.0, max_y - min_y)
-
-        cx = min_x + bw / 2.0
-        cy = min_y + bh / 2.0
-        if norm == q:
-            score = 1.0
-        elif q in norm and len(norm) <= len(q) + 6:
-            # Handle icon-prefixed or padded buttons like "品登录" or "▶ 开始游戏"
-            idx = norm.find(q)
-            cx = min_x + ((idx + len(q) / 2.0) / max(1, len(norm))) * bw
-            score = max(0.84, 0.96 - 0.02 * (len(norm) - len(q)))
-        else:
-            score = 0.0
-            if len(q) >= 2 and abs(len(norm) - len(q)) <= 2:
-                score = difflib.SequenceMatcher(None, q, norm).ratio()
-            # Mandarin pinyin homophone matching for ASR / stylized game-font resilience
-            if q_py and len(norm) >= 2 and abs(len(norm) - len(q)) <= 2:
-                n_py = _to_pinyin_key(norm)
-                if n_py:
-                    if n_py == q_py:
-                        score = max(score, 0.93)
-                    elif q_py in n_py and len(norm) <= len(q) + 2:
-                        score = max(score, 0.86)
-                    else:
-                        py_sim = difflib.SequenceMatcher(None, q_py, n_py).ratio()
-                        if py_sim >= 0.84:
-                            score = max(score, round(py_sim * 0.92, 3))
-
-        if score < min_score:
-            continue
-        if exclude_rect is not None:
-            ex1, ey1, ex2, ey2 = exclude_rect
-            if ex1 <= cx <= ex2 and ey1 <= cy <= ey2:
-                continue
-        if best is None or score > best.score:
-            best = OCRMatch(
-                text=query,
-                matched_text=raw_text.strip(),
-                score=round(score, 3),
-                x=cx,
-                y=cy,
-                width=bw,
-                height=bh,
-            )
-            if score >= 1.0:
-                return best
-    return best
-
-
 def warm_up_ocr() -> None:
-    """Pre-warm fast RapidOCR (preferred) or WinRT OCR worker in background."""
+    """Called on the application's background warm-up thread."""
     if sys.platform != "win32":
-        return
-    if _get_rapid_ocr(high_res=False) is not None:
         return
     try:
         with _WORKER._lock:
             _WORKER._ensure_started()
     except Exception:
         pass
+    _get_rapid_ocr(high_res=False)
 
 
-def _run_rapid_pass(
-    img: Image.Image,
-    query: str,
-    *,
-    max_edge: int,
-    high_res: bool,
-    min_score: float,
-    exclude_rect: tuple[float, float, float, float] | None,
-    enhance: bool = False,
-) -> OCRMatch | None:
+def _run_winrt_pass(img: Image.Image) -> list[OCRBox]:
+    fd, name = tempfile.mkstemp(prefix="ff_ocr_frame_", suffix=".bmp")
+    path = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            img.save(out, format="BMP")
+        return _win_boxes(_WORKER.recognize_file(path))
+    finally:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _run_rapid_pass(img: Image.Image, *, high_res: bool) -> list[OCRBox]:
     rapid = _get_rapid_ocr(high_res=high_res)
     if rapid is None:
-        return None
+        return []
     import numpy as np
 
-    orig_w, orig_h = img.size
-    work_img = img.convert("RGB")
-    if max(orig_w, orig_h) > max_edge:
-        scale = max_edge / float(max(orig_w, orig_h))
-        work_img = work_img.resize(
-            (max(1, int(round(orig_w * scale))), max(1, int(round(orig_h * scale)))),
-            Image.Resampling.BILINEAR,
-        )
-    else:
-        scale = 1.0
-    if enhance:
-        work_img = ImageOps.autocontrast(work_img, cutoff=1)
-        work_img = ImageEnhance.Sharpness(work_img).enhance(1.6)
-    scaled_exclude = (
-        (exclude_rect[0] * scale, exclude_rect[1] * scale, exclude_rect[2] * scale, exclude_rect[3] * scale)
-        if exclude_rect is not None
-        else None
-    )
-    res, _ = rapid(np.asarray(work_img), use_cls=False)
-    hit = match_rapidocr_boxes(res or [], query, min_score=min_score, exclude_rect=scaled_exclude)
-    if hit is None:
-        return None
-    inv = 1.0 / scale
-    return OCRMatch(
-        text=hit.text,
-        matched_text=hit.matched_text,
-        score=hit.score,
-        x=hit.x * inv,
-        y=hit.y * inv,
-        width=hit.width * inv,
-        height=hit.height * inv,
-    )
+    if high_res:
+        img = ImageEnhance.Sharpness(ImageOps.autocontrast(img, cutoff=1)).enhance(1.6)
+    results, _ = rapid(np.asarray(img), use_cls=False)
+    return _rapid_boxes(results)
+
+
+def _read_region(image: Image.Image, roi: Rect, tier: str, limit: int) -> list[OCRBox]:
+    winrt = tier.startswith("winrt")
+    scale = min(1.0, limit / max(1, max(image.size)))
+    work = image
+    if scale < 1:
+        work = image.resize(tuple(max(1, round(n * scale)) for n in image.size), Image.Resampling.BILINEAR)
+    if work.mode != "RGB":
+        work = work.convert("RGB")
+    boxes = _run_winrt_pass(work) if winrt else _run_rapid_pass(work, high_res=tier == "rapid_high")
+    # Store original image coordinates, using the actual rounded width and height.
+    sx, sy = image.width / work.width, image.height / work.height
+    for box in boxes:
+        x1, y1, x2, y2 = box.bbox
+        box.bbox = (roi[0] + round(x1 * sx), roi[1] + round(y1 * sy),
+                    roi[0] + round(x2 * sx), roi[1] + round(y2 * sy))
+        box.tier = tier
+    return boxes
 
 
 def find_text_on_image(
@@ -513,103 +562,41 @@ def find_text_on_image(
     min_score: float = 0.72,
     exclude_rect: tuple[float, float, float, float] | None = None,
     focus_rect: tuple[float, float, float, float] | None = None,
+    bypass_cache: bool = False,
 ) -> OCRMatch | None:
-    """Fast tiered offline OCR locating `query` in `img` pixel coordinates.
-
-    Tier 1 (~0.30s): RapidOCR on active foreground window crop (`focus_rect`, 1024px, det736).
-    Tier 2 (~0.37s): RapidOCR on full screen (1024px, det736) for taskbar/desktop/other apps.
-    Tier 3 (~0.85s): High-res contrast-enhanced RapidOCR on `focus_rect` (hard stylized game text).
-    Tier 4: Windows built-in WinRT OCR (`zh-Hans-CN`) fallback.
-    """
-    if sys.platform != "win32":
+    """Search active WinRT, full WinRT, fast RapidOCR, then enhanced RapidOCR."""
+    if sys.platform != "win32" or not _normalize(query):
         return None
-
-    orig_w, orig_h = img.size
-    crop_box: tuple[int, int, int, int] | None = None
+    started = time.perf_counter()
+    full = (0, 0, img.width, img.height)
+    focus = full
     if focus_rect is not None:
-        fx1 = max(0, min(orig_w, int(round(focus_rect[0]))))
-        fy1 = max(0, min(orig_h, int(round(focus_rect[1]))))
-        fx2 = max(0, min(orig_w, int(round(focus_rect[2]))))
-        fy2 = max(0, min(orig_h, int(round(focus_rect[3]))))
-        if (fx2 - fx1) >= 200 and (fy2 - fy1) >= 120 and ((fx2 - fx1) * (fy2 - fy1)) < orig_w * orig_h * 0.92:
-            crop_box = (fx1, fy1, fx2, fy2)
+        x1, y1, x2, y2 = map(round, focus_rect)
+        rect = max(0, x1), max(0, y1), min(img.width, x2), min(img.height, y2)
+        if rect[2] > rect[0] and rect[3] > rect[1]:
+            focus = rect
 
-    def _shift(hit: OCRMatch, ox: int, oy: int) -> OCRMatch:
-        return OCRMatch(
-            text=hit.text,
-            matched_text=hit.matched_text,
-            score=hit.score,
-            x=hit.x + ox,
-            y=hit.y + oy,
-            width=hit.width,
-            height=hit.height,
-        )
-
-    def _rel_exclude(ox: int, oy: int) -> tuple[float, float, float, float] | None:
-        if exclude_rect is None:
-            return None
-        return (exclude_rect[0] - ox, exclude_rect[1] - oy, exclude_rect[2] - ox, exclude_rect[3] - oy)
-
-    # Tier 1: Fast foreground-window crop (~0.30s)
-    if crop_box is not None:
-        try:
-            cropped = img.crop(crop_box)
-            hit = _run_rapid_pass(
-                cropped,
-                query,
-                max_edge=1024,
-                high_res=False,
-                min_score=min_score,
-                exclude_rect=_rel_exclude(crop_box[0], crop_box[1]),
-            )
-            if hit is not None:
-                return _shift(hit, crop_box[0], crop_box[1])
-        except Exception:
-            pass
-
-    # Tier 2: Fast full-screen pass (~0.37s)
-    try:
-        hit = _run_rapid_pass(
-            img,
-            query,
-            max_edge=1024,
-            high_res=False,
-            min_score=min_score,
-            exclude_rect=exclude_rect,
-        )
-        if hit is not None:
-            return hit
-    except Exception:
-        pass
-
-    # Tier 3: High-res contrast-enhanced pass on active window (or full screen) for stylized/translucent game fonts
-    try:
-        target_im = img.crop(crop_box) if crop_box is not None else img
-        ox, oy = (crop_box[0], crop_box[1]) if crop_box is not None else (0, 0)
-        hit = _run_rapid_pass(
-            target_im,
-            query,
-            max_edge=1600,
-            high_res=True,
-            min_score=min_score,
-            exclude_rect=_rel_exclude(ox, oy),
-            enhance=True,
-        )
-        if hit is not None:
-            return _shift(hit, ox, oy) if crop_box is not None else hit
-    except Exception:
-        pass
-
-    # Tier 4: Fallback to Windows built-in WinRT OCR (zh-Hans-CN)
-    fd, tmp_name = tempfile.mkstemp(prefix="ff_ocr_frame_", suffix=".bmp")
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        img.convert("RGB").save(tmp_path, format="BMP")
-        lines = _WORKER.recognize_file(tmp_path)
-        return match_ocr_lines(lines, query, min_score=min_score, exclude_rect=exclude_rect)
-    finally:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+    passes = []
+    if focus != full:
+        passes.append(("winrt_roi", focus, 1600))
+    passes.extend([("winrt_full", full, 1600),
+                   ("rapid_fast", focus, 1024 if focus != full else 1280),
+                   ("rapid_high", focus, 1600)])
+    regions = {}
+    for tier, roi, limit in passes:
+        if roi not in regions:
+            region = img if roi == full else img.crop(roi)
+            regions[roi] = region, compute_frame_hash(region)
+        region, digest = regions[roi]
+        boxes = None if bypass_cache else _OCR_CACHE.get(roi, tier, digest)
+        cached = boxes is not None
+        if not cached:
+            try:
+                boxes = _read_region(region, roi, tier, limit)
+            except Exception:
+                continue  # A missing language pack or runtime need not disable other tiers.
+            _OCR_CACHE.put(roi, tier, digest, boxes)
+        hit = match_ocr_boxes(query, boxes, min_score=min_score, exclude_rect=exclude_rect, tier=tier)
+        if hit:
+            return replace(hit, elapsed_ms=(time.perf_counter() - started) * 1000, cache_hit=cached)
+    return None

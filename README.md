@@ -12,71 +12,136 @@
   <img src="https://img.shields.io/badge/Windows-10%2F11-0078D6?logo=windows" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/Offline%20ASR-SenseVoice-4cd495" alt="SenseVoice Offline ASR">
-  <img src="https://img.shields.io/badge/Fast%20OCR-RapidOCR-f2c66d" alt="RapidOCR">
+  <img src="https://img.shields.io/badge/Fast%20OCR-WinRT%20%2B%20RapidOCR-f2c66d" alt="WinRT OCR + RapidOCR">
 </p>
 
 <p align="center">
-  <b>一句话语音操控你的 Windows 桌面、游戏界面与多 AI 编程助手</b><br/>
+  <b>Windows 桌面端毫秒级离线语音交互 · 常驻热麦 · 流式斜体预览 · 极速本地路由 · 安全护栏</b><br/>
   <sub>Open-source Windows voice & screen computer-use agent built on <a href="https://github.com/walidboulanouar/freefall">walidboulanouar/freefall</a> (MIT)</sub>
 </p>
 
 <p align="center">
   <img src="assets/freefall-windows-demo.gif" alt="Freefall Windows Edition live demo: hands-free Chinese voice control launching Arknights and clicking Start Game" width="760">
   <br/>
-  <sub>实机演示：开启「🔁 连续听令」与管理员模式，全程免按热键、纯语音连续操控桌面与启动游戏</sub>
+  <sub>实机演示：开启「连续听令」与管理员模式，全程免按热键、纯语音连续操控桌面与启动游戏</sub>
 </p>
 
 ---
 
-## 项目简介 / Overview
+## 项目简介
 
-**Freefall Windows Edition** 是基于开源项目 [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall) 深度改造的 **Windows 桌面语音控屏与多端 AI 调度伴侣**。
+**Freefall Windows Edition** 是基于 [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall) 深度改造的 **Windows 桌面端毫秒级语音控屏与多端 AI 调度工具**。
 
-原版 Freefall 主要面向 macOS 打造；本项目在完整保留原版 **屏幕流 + 安全门禁 + 双按 `Esc` 急停** 架构的基础上，针对 Windows 桌面与中文日常/游戏场景做了全链路重构：
+在完整保留原版 **屏幕流 + 安全门禁 + 双按 `Esc` 急停** 架构的基础上，项目历经三轮核心重构（V1 极速响应与语音识别增强、V2 悬空动词防抢跑与 VAD 滞回、V3 盘符直达/智能双击/快捷方式拼音纠偏/系统级窗口控制），围绕以下定位打造低延迟本地闭环：
 
-- 🎤 **本地离线中英语音（SenseVoiceSmall int8）**：彻底摆脱 Windows `Win+H` 在管理员窗口和游戏全屏下失灵的限制，单句识别约 `40–55ms`，按 **`F8`** 不抢游戏焦点。
-- ⚡ **0.3s 级前台优先游戏 OCR（RapidOCR PP-OCRv4）**：专为彩色游戏按钮和中文界面优化，内置**宽字距同排拼接**（如 `作   战`、`开 始  唤 醒`）、**图标前缀裁剪**和**普通话拼音同音字容错**（语音听错同音字也能命中）。
-- 🔁 **连续听令 + 一句话多步连发 + 非阻塞队列**：支持免按 `F8` 连续语音控制、串联多步动作（含 `等 N 秒` 和加载画面自动轮询等待），以及边执行边排队。
-- 🛡️ **Windows UIPI 管理员权限自动识别**：自动检测目标游戏/启动器是否以管理员运行，防止系统静默吞点击，并提供一键管理员提权启动。
-- 🤖 **三端 AI 悬浮中枢 + 双向 MCP**：同一悬浮胶囊无缝调度 **本地 Codex CLI**（视觉看屏/写代码）、**Antigravity（反重力）** 与 **DeepSeek API**，支持国内直连与系统代理自动协同。
+- **常驻热麦 + 流式斜体预览**：`WarmMicStream` 常驻 WASAPI 麦克风消除冷启动，配合 `sherpa-onnx` **SenseVoiceSmall (`int8`)** 本地离线中英识别（不抢游戏焦点、管理员窗口可用），胶囊内实时显示斜体预览与毫秒分解徽章。
+- **极速本地三级路由**：**盘符系统直达 → 本地快捷方式索引 + 别名/拼音模糊纠偏 → WinRT OCR Tier 1 + RapidOCR 兜底（含帧哈希缓存与智能双击）**，绝大多数高频动作无需等待云端视觉模型。
+- **系统级窗口控制与安全护栏**：内置窗口最小化/最大化/关闭标签页/关闭窗口快指令与桌面/任务栏/自身进程防误关保护；全程支持 `Esc×2` 切片打断急停、`mouse_down` 必释、UIPI 管理员权限提示与 `CREATE_NO_WINDOW` 无黑框运行。
+- **三端 AI 悬浮中枢 + 双向 MCP**：同一悬浮胶囊还可将复杂开放任务调度至本地 **Codex CLI**（视觉看屏/写代码）、**Antigravity** 与 **DeepSeek API**，并提供 `freefall mcp` 服务。
 
 ---
 
-## 工作原理 / Architecture
+## 实测性能对比
+
+> 测试环境：**Windows 11 / 32 逻辑核 / 2560×1600 分辨率**（V1–V3 宿主机实测结果）
+
+| 性能指标 | 优化前基线 | 优化后实测 | 提升幅度 / 说明 |
+| :--- | :--- | :--- | :--- |
+| **麦克风启动延迟** | `~250–400 ms` | **`0.17 ms`** | 常驻 WASAPI 热麦消除冷启动与校准阻塞 |
+| **SenseVoice 1s 语音推理** | `46.8 ms`（8 线程） | **`32.2 ms`**（12 线程） | **-31%**（默认 `min(12, max(4, cpu_count))`） |
+| **2560×1600 整屏截屏（`mss`）** | `96.7 ms` | **`46.8 ms`** | **-52%**（线程本地句柄复用） |
+| **2560×1600 首次整屏找字** | `4,979–8,673 ms` | **`292.2 ms`** | **快 17–29 倍**（WinRT OCR 提权为 Tier 1） |
+| **同屏二次找字（缓存命中）** | `4,979–8,673 ms` | **`16.32 ms`** | **快 300–530 倍**（`OCRFrameCache` 命中） |
+| **单次点击内置等待** | `160 ms` | **`48 ms`** | **-70%**（移动/按压/后置 `15+18+15 ms`，可调） |
+| **UI 队列轮询延迟** | `80 ms` | **`16 ms`** | **-80%**（单 tick 最多批量处理 20 条并合并重绘） |
+| **连续听令两句间空窗** | `~700 ms` | **`~90 ms`** | **-87%**（含 `80 ms` 声学回声静音门） |
+
+> 补充基准（V3 本地索引）：在 **148 个快捷方式** 的真实桌面/开始菜单集合上连测 100 次 `resolve()`，平均单次耗时 **`1.111 ms`**（目标 `< 5 ms`）。
+
+---
+
+## 核心技术架构
 
 ```mermaid
 flowchart LR
-    V["🎤 本地离线语音<br/>SenseVoiceSmall (int8)"] --> R{"指令极速路由"}
-    R -->|"打开应用 / 滚屏 / 快捷键"| I["⚡ 毫秒快车道<br/>(< 50ms 本地执行)"]
-    R -->|"点击中文/游戏按钮"| O["🔍 三层本地 OCR<br/>RapidOCR 前台裁剪 + 拼音容错"]
-    R -->|"多步连发 (然后/等N秒)"| C["⛓️ 连发引擎<br/>自动轮询加载画面"]
-    R -->|"复杂开放视觉任务"| B["👁️ Codex 视觉大脑<br/>(chatgpt: app-server)"]
-    R -->|"写代码 / 深度推理 / 协调"| A["🤖 三端调度<br/>Codex · Antigravity · DeepSeek"]
-    I --> G["🛡️ 安全门禁 + UIPI检测<br/>(双按 Esc / 急停按钮)"]
-    O --> G
-    C --> G
-    B --> G
-    G --> W["🖥️ Windows SendInput"]
+    MIC["WASAPI 常驻热麦 WarmMicStream"] --> VAD["频带门控 VAD + 滞回状态机"]
+    VAD --> ASR["SenseVoiceSmall int8 (12线程)"]
+    ASR --> GUARD{"防抢跑闸门 instant.py"}
+    GUARD -->|"悬空动词前缀"| EXT["动态延长尾静音至 0.75s"]
+    GUARD -->|"裸悬空词"| SKIP["直接拦截 零触发 OCR"]
+    GUARD -->|"完整指令"| ROUTE{"三级极速路由"}
+    ROUTE -->|"盘符/窗口/快捷键"| FAST["Tier 1: os.startfile / Win32 / SendInput"]
+    ROUTE -->|"应用名/别名/拼音"| IDX["Tier 2: AppIndex 快捷方式索引 (<5ms)"]
+    IDX -->|"无本地快捷方式"| OCR["Tier 3: WinRT OCR + RapidOCR + 智能双击"]
+    ROUTE -->|"按钮/文字"| OCR
+    OCR -->|"未命中/复杂任务"| VISION["Codex 视觉大脑 (chatgpt:)"]
+    FAST --> SAFE["安全护栏: 前台名单 / Esc×2 / UIPI"]
+    OCR --> SAFE
+    VISION --> SAFE
 ```
 
----
+### 1. 极速语音引擎与防抢跑机制（`voice_win.py` · `instant.py` · `win_app.py`）
 
-## 核心功能亮点
+- **WASAPI 常驻热麦（`WarmMicStream`）**：20 ms 分块、300 ms 预滚动缓冲；PortAudio 回调内使用 CPython 原子无锁 `deque.append()` 与 `threading.Event`，避免互斥锁竞争。连续听令模式下，每轮任务结束执行 `flush_warm_mic(mute_ms=80)` 声学回声静音门与 `replay_pre_roll=False` 防止自激回声。
+- **多特征抗误触 VAD**：
+  - **起音确认**：300–3400 Hz 语音频带能量比 `>= 0.50`（`VAD_ONSET_BAND_RATIO`）且连续 60 ms 起音确认，过滤低频风扇噪声与瞬态敲击。
+  - **SPEAKING 态冻结底噪与滞回维持**：进入说话态后冻结底噪更新，维持门限放宽至 `max(locked_noise_floor * 1.60, locked_onset_rms * 0.80)` 且频带比 `>= 0.40`，配合 `200 ms` 弱帧滞回预算（`VAD_WEAK_HANGOVER_MS`），防止中间气音误断句与持续背景噪声粘死。
+  - **尾静音裁剪与短音频过滤**：保留最后有效能量块后 `80 ms`（`keep_tail_ms`）；`< 80 ms` 音频直接短路，`< 300 ms` 碎音仅在静音超过 `max(effective_end_s * 1000, 800)` ms 时截断丢弃。
+- **流式斜体预览与单调状态机**：SenseVoice 默认使用 `min(12, max(4, os.cpu_count() or 8))` 线程与 `_infer_lock` 串行推理；每 `180 ms` 新语音增量或 `140 ms` 停顿触发单槽异步预览，并通过 `voice_rev` / `preview_seq` / `last_applied_seq` 防止乱序回写；胶囊输入框内实时斜体展示中间结果。
+- **悬空动词防抢跑**：
+  - `instant.INCOMPLETE_PREFIXES` 共收录 **27 项**（完整覆盖 `打开`、`启动`、`运行`、`点击`、`点`、`点一下`、`双击`、`右键`、`输入`、`打字`、`搜索`、`查找`、`关闭`、`关掉`、`切换`、`切换到` 这 16 个核心悬空动词，并兼容 `进入`、`退出`、`开启`、`点开`、`右击`、`按一下`、`双击点击`、`右键点击`、`帮我`、`请`、`然后` 等前缀及“动词 + 一下/这个/那个”占位宾语）。
+  - **动态尾静音**：常规 `end_silence_s = 0.42s`，完整短口令早停 `early_stop_silence_s = 0.26s`；当 `is_pending_verb_prefix(partial)` 为真时，自动放宽本句有效尾静音至 **`0.75s`**，并在到达常规静音线时预留最多 `0.12s` 在途预览让步（`PREVIEW_INFLIGHT_GRACE_S`）。
+  - **双轨解耦与零 OCR 护栏**：`"查找"` 与 `"退出"` 在流式阶段禁止早停以等待潜在宾语（如“查找配置文件”），完整提交后仍保留 `match("查找") -> Ctrl+F` 与 `match("退出") -> Esc`；若最终仍为裸悬空词，进入 `controller.py` 时在 OCR 之前直接拦截并返回 `meta={"incomplete": True, "ocr": False}`，避免误触发全屏找字卡顿。
 
-| 模块 | 能力说明 |
-| :--- | :--- |
-| **本地离线语音** | `sherpa-onnx` + SenseVoiceSmall (`int8`)，自适应环境底噪、防首字截断、`0.45s` 停顿自动触发，支持实时音量条 |
-| **连续不停顿控屏** | 勾选 **`🔁 连续听令(免按F8)`** 自动循环待命；支持「停止监听」语音退出与单字杂音过滤 |
-| **一句话多步连发** | 例如：`打开明日方舟，等5秒，点击开始游戏，然后点开始唤醒`，后续步骤自动轮询等待界面加载（最多 12 秒） |
-| **中文游戏按钮 OCR** | 前台活动窗口优先裁剪（`~0.3–0.9s`）→ 全屏快扫 → 对比度增强复扫 → WinRT OCR 兜底 |
-| **UIPI 管理员支持** | 自动检测高权限游戏启动器并提示一键提权，配套 `Freefall-Windows-管理员.bat`（标准 UAC 确认） |
-| **三端 AI 与 MCP** | 复用本地 `OpenAI.Codex` ChatGPT 登录态、直连 `api.deepseek.com`、支持 Antigravity API/窗口联动与 `freefall mcp` |
+### 2. 三级极速指令路由（`instant.py` · `app_index.py` · `capture/ocr_win.py` · `_win32.py`）
+
+对于“打开 / 启动 / 进入 X”口令，严格按以下顺序路由：
+
+1. **Tier 1 — 盘符系统直达**：`extract_drive_letter()` 归一化解析 `打开C盘`、`打开D盘`、`打开新加卷D`、`打开本地磁盘E`、`打开系统盘` 等表达；确认盘符存在后直接调用 `os.startfile(f"{drive}:\\")`，不走 OCR（盘符不存在时明确报错且不回退 OCR）。
+2. **Tier 2 — 本地快捷方式索引 + 别名/拼音模糊纠偏**：`resolve_app_target()` 在缓存索引与别名表中执行 `< 5 ms` 匹配，命中本地 `.lnk`/`.url` 文件直接 `os.startfile` 启动；若别名命中但本地未找到快捷方式，则将 `ocr_candidates` 传递给下一级 OCR 作为备选目标词。
+3. **Tier 3 — WinRT OCR Tier 1 + RapidOCR 兜底（含智能双击）**：
+   - **分层扫描顺序**：`winrt_roi`（前台活动窗口，限幅 `1600 px`）→ `winrt_full`（全屏 `1600 px`）→ `rapid_fast`（`det_limit_side_len=736`、`rec_batch_num=6`）→ `rapid_high`（自动对比度 + 锐化增强，`det_limit_side_len=1152`）。
+   - **常驻 WinRT Worker 与帧哈希缓存**：PowerShell `_WORKER` 通过 `File.ReadAllBytes -> MemoryStream` 读取临时 BMP 避免句柄锁；`OCRFrameCache` 按 `160×90 RGB blake2b` 哈希缓存结果（TTL **`2.5s`**、LRU **`8`**），点击/打开/按键/滚动后立即调用 `clear_ocr_cache()`，多步等待重试时启用 `bypass_cache=True`。
+   - **宽字距拼接、子词中心与拼音匹配**：`stitch_wide_kerning_lines()` 以保守间距 `max(1.6 * char_width, 1.3 * height)` 拼接宽字距文本（如 `作   战`、`开 始 唤 醒`）并保留 `sub_spans` 实现子词精确点击中心，避免误拼相邻独立按钮；内置 `pypinyin` 精确/平翘舌/前后鼻音模糊匹配。
+   - **Win32 `WindowFromPoint` 智能双击**：在进程 Per-Monitor DPI 物理坐标一致前提下，`点击/点/选中 X` 保持单击，`双击 X` 保持双击；`打开/进入 X` 兜底 OCR 命中后，仅在 **桌面图标区**（根窗口 `Progman`/`WorkerW` 且含 `SysListView32`/`SHELLDLL_DefView`）或 **资源管理器列表区**（根窗口 `CabinetWClass`/`ExploreWClass` 且目标为 `DirectUIHWND`/`SysListView32`，显式排除左侧导航树 `SysTreeView32`/`NamespaceTreeControl`、顶部工具/地址/XAML 栏以及 `root_top + 110 * dpi_scale` 顶部禁区）自动升级为双击。双击期间设置 `OSEvent.reposition=False` 锁死坐标防漂移，两击间隔按 `GetDoubleClickTime()` 钳制在 `40–60 ms`（系统阈值 `< 150 ms` 时自动降为 `25–60 ms`）。
+   - **视觉兜底**：若三级本地路由均未命中，则交由本地 Codex 视觉大脑（`chatgpt:`）接管。
+
+### 3. 系统级窗口控制与安全护栏（`instant.py` · `_win32.py` · `agents/controller.py` · `safety/killswitch.py`）
+
+- **窗口控制快指令**：通过 `_WINDOW_ACTIONS` 支持 `close_window`（`Alt+F4`）、`close_tab`（`Ctrl+W`）、`minimize`（`ShowWindow(..., SW_MINIMIZE)`）与 `maximize`（`ShowWindow(..., SW_MAXIMIZE)`），同时补全 `classify_target()` 的 `_SCREEN_PATTERNS` 并辅以 `instant.match` 兜底，避免“关闭这个窗口”被误路由至文本 AI。
+- **前台窗口保护名单**：执行关闭/最小化/最大化前，由 `inspect_foreground_window()` 双重检查目标 `hwnd` 与顶层 `GA_ROOT` 类名及 PID；命中 `hwnd == 0`、系统壳层 `PROTECTED_SHELL_CLASSES`（`Progman`、`WorkerW`、`Shell_TrayWnd`、`Shell_SecondaryTrayWnd`）或 `freefall` 自身进程窗口时直接拦截，防止在桌面触发关机弹窗或误关自身。
+- **UIPI 权限识别与提示**：`ShowWindow` 前清空 `LastError` 并检查 `ERROR_ACCESS_DENIED (5)`（不将返回值 `0` 误判为失败）；检测到高权限目标窗口阻止点击或窗口控制时，返回明确中文提示并支持顶栏一键 UAC 提权重启。
+- **全局急停与键鼠必释**：保留全局 **双按 `Esc`** 与 **`🛑 急停`** 按钮；所有延迟改为 `<= 20 ms` 切片的可中断休眠（`_interruptible_sleep` / `_async_interruptible_sleep`），慢 OCR 期间按 `15 ms` 切片竞争 `ks_ocr.stopped` 随时打断；`mouse_down` 通过 `pressed` 状态标志纳入 `try/finally`，确保任何异常或急停都释放 `mouse_up`。后台子进程均使用 `CREATE_NO_WINDOW` 避免弹黑框。
+
+### 4. 中英别名与错听容错（`app_index.py` · `config/app_aliases.json`）
+
+- **自动扫描与热重载**：启动时通过 `warm_up_app_index_async()` 异步扫描用户桌面（兼容注册表 `User Shell Folders\Desktop` 重定向与 `~/Desktop`）、公共桌面、用户与公共开始菜单 `Programs` 下的 `.lnk` 和 `.url`（含 Steam 游戏），自动忽略 `uninstall`/`卸载` 项并使用 `os.walk(..., onerror=...)` 做单目录容错；`config/app_aliases.json` 缺失时自动原子写入（`.tmp` + `os.replace`）默认配置，并按 `mtime_ns` 热重载。
+- **拼音 + 模糊双通道防误开**：索引刷新期预计算归一化串与 `pypinyin` 无声调拼音，查询期结合 `difflib.SequenceMatcher` 与首尾/子串加权评分；按 `canonical_name` 聚合最高分后执行最低分 `MIN_SCORE = 0.72`、领先差距 `MIN_MARGIN = 0.06` 及短词/长度比护栏（如无关词返回 `None`，不会误开其他软件）。
+- **关于 ASR 热词**：已核实 `sherpa_onnx.OfflineRecognizer.from_sense_voice` 原生无 `hotwords_file` 参数，当前中英混读与同音错听完全由后处理别名表与拼音/模糊匹配承接。
+
+`config/app_aliases.json` 示例（可按需增删，支持热重载）：
+
+```json
+{
+  "Limbus Company": [
+    "边狱巴士",
+    "林巴斯",
+    "lemon bus",
+    "lemon bus company"
+  ],
+  "明日方舟": [
+    "方舟",
+    "每日方舟",
+    "每日放舟"
+  ]
+}
+```
 
 ---
 
 ## 快速开始（Windows 10 / 11）
 
-### 1. 环境准备（Python 3.11+）
+### 1. 安装依赖（Python 3.11+）
 
 ```powershell
 git clone https://github.com/huangciallo67-dotcom/freefall-windows.git
@@ -86,49 +151,144 @@ python -m venv .venv
 .\.venv\Scripts\pip.exe install -e ".[dev,win-voice]"
 ```
 
+`win-voice` 可选依赖包含：`sounddevice`、`numpy`、`sherpa-onnx`、`rapidocr-onnxruntime`、`pypinyin`、`pywin32`（Windows）。
+
 ### 2. 下载离线中文语音模型（一次性，约 165 MB）
 
-从 [`sherpa-onnx` ASR Releases](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) 下载 `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-*.tar.bz2`，将其中的 `model.int8.onnx` 和 `tokens.txt` 解压到：
+从 [`sherpa-onnx` ASR Releases](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) 下载 `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-*.tar.bz2`，将 `model.int8.onnx` 与 `tokens.txt` 解压至：
 
 ```text
 %USERPROFILE%\.freefall\models\sense-voice-int8\
 ```
 
-> 若暂未下载 SenseVoice 模型，程序会自动兜底使用 Windows 内置离线中文语音识别（`System.Speech`）。
+> 也可通过环境变量 `FREEFALL_ASR_MODEL_DIR` 指定自定义模型目录；未放置模型时自动回退至 Windows 内置离线 `System.Speech`。
 
-### 3. 启动桌面悬浮胶囊
+### 3. 启动与环境自检
 
-- **普通桌面控制**：双击 [`Freefall-Windows.bat`](Freefall-Windows.bat)
-- **控制管理员权限的游戏/启动器（推荐）**：双击 [`Freefall-Windows-管理员.bat`](Freefall-Windows-管理员.bat)，在系统 UAC 弹窗点 **「是」**
-- **命令行自检**：
-  ```powershell
-  .\.venv\Scripts\freefall.exe doctor
-  ```
+- **普通模式启动悬浮胶囊**：双击 [`Freefall-Windows.bat`](Freefall-Windows.bat)
+- **管理员模式（控制高权限游戏/启动器推荐）**：双击 [`Freefall-Windows-管理员.bat`](Freefall-Windows-管理员.bat)（走标准 Windows UAC 确认）
+- **命令行启动与自检**：
 
-更多高级命令、DeepSeek / Codex / Antigravity 配置与代理建议，请查看完整指南 👉 **[README-WINDOWS.md](README-WINDOWS.md)**。
+```powershell
+# 启动悬浮胶囊
+.\.venv\Scripts\python.exe -m freefall.cli win
+
+# 环境与依赖自检（屏幕、麦克风、Codex、DeepSeek、Antigravity）
+.\.venv\Scripts\python.exe -m freefall.cli doctor
+```
+
+> 提示：`src/freefall/win_app.py` 仅导出 `main()` 函数、无 `__main__` 入口块，命令行请使用 `python -m freefall.cli win`（或 `freefall win`）。
 
 ---
 
-## 常用语音指令示例
+## 常用语音口令速查表
 
-- **秒开应用与网页**：`打开微信`、`打开浏览器`、`打开设置`、`打开下载`、`打开明日方舟`
-- **桌面/游戏内找字点击**：`开始游戏`、`双击开始游戏`、`开始唤醒`、`作战`、`基建`、`登录`、`点右下角确认`
-- **一句话多步连发**：`打开明日方舟，等5秒，点击开始游戏，然后点开始唤醒`
-- **页面与窗口控制**：`往下滚`、`往上滑一点`、`新建标签页`、`回到桌面`、`放大`、`静音`
-- **退出连续监听**：`停止监听` / `休息一下`（任何时候均可双按 **`Esc`** 或点 **`🛑 急停`** 立即中断）
+| 类别 | 示例口令 | 实际行为 |
+| :--- | :--- | :--- |
+| **盘符直达** | `打开C盘` / `打开D盘` / `打开新加卷D` / `打开系统盘` | `os.startfile` 秒开对应根目录（跳过 OCR） |
+| **应用与别名启动** | `打开明日方舟` / `打开边狱巴士` / `打开 Limbus Company` / `打开设置` | 命中本地 `.lnk`/`.url` 或错听纠偏别名后直接启动 |
+| **找字点击与智能双击** | `开始游戏` / `点击确认` / `双击某图标` / `打开某文件夹` | WinRT/RapidOCR 定位；桌面/资源管理器列表区在 `打开/进入` 下自动双击 |
+| **系统级窗口控制** | `关闭这个窗口` / `关闭标签页` / `最小化窗口` / `最大化窗口` | 经前台安全护栏校验后发送 `Alt+F4` / `Ctrl+W` 或调用 `ShowWindow` |
+| **滚屏、编辑与导航** | `往下滚` / `向上滑一点` / `新建标签页` / `刷新` / `回到桌面` / `复制` / `粘贴` / `查找` / `静音` | 毫秒级本地快捷键或滚轮动作 |
+| **一句话多步连发** | `打开明日方舟，等5秒，点击开始游戏，然后点开始唤醒` | 拆分为顺序步骤，后续 OCR 自动轮询等待画面出现 |
+| **连续听令与急停** | `停止监听` / `休息一下` / **双按 `Esc`** / 点 **`🛑 急停`** | 退出连续模式或立即中止任务并释放键鼠 |
+
+---
+
+## 环境变量调优项（均可选）
+
+| 环境变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `FREEFALL_ASR_THREADS` | `min(12, max(4, cpu_count))` | SenseVoice ONNX 推理线程数 |
+| `FREEFALL_ASR_MODEL_DIR` | `~/.freefall/models/sense-voice-int8` | 离线 SenseVoice 模型目录 |
+| `FREEFALL_APP_ALIASES_PATH` | `config/app_aliases.json` | 自定义应用别名 JSON 路径 |
+| `FREEFALL_CLICK_MOVE_MS` | `15` | 鼠标移动到位后等待（ms） |
+| `FREEFALL_CLICK_HOLD_MS` | `18` | 鼠标按键按住时长（ms） |
+| `FREEFALL_CLICK_POST_MS` | `15` | 点击释放后短暂等待（ms） |
+| `FREEFALL_MULTI_STEP_GAP_MS` | `120` | 多步连发步间间隔（ms） |
+| `FREEFALL_WAIT_POLL_MS` | `120` | 多步加载画面 OCR 轮询间隔（ms） |
+| `FREEFALL_DEEPSEEK_USE_PROXY` | 空（官方接口直连） | 设为 `1`/`true`/`yes` 允许 DeepSeek 走系统代理 |
+| `FREEFALL_CODEX_BIN` | 自动探测 | 显式指定本地 Codex CLI 可执行文件绝对路径 |
+
+更多三端（Codex / Antigravity / DeepSeek）进阶配置与网络代理建议，见 **[README-WINDOWS.md](README-WINDOWS.md)**。
+
+---
+
+## 仓库目录结构（核心部分）
+
+```text
+freefall/
+├── assets/                          # Logo、演示 GIF 与文档素材
+├── config/
+│   └── app_aliases.json             # 中英别名与常见 ASR 错听词配置（支持热重载）
+├── src/freefall/
+│   ├── win_app.py                   # Windows 悬浮胶囊 UI、F8 热键、流式预览、16ms 队列
+│   ├── voice_win.py                 # WarmMicStream 热麦、VAD 滞回、SenseVoice 推理
+│   ├── instant.py                   # 快指令文法、27 项悬空前缀拦截、盘符与窗口动作
+│   ├── app_index.py                 # 快捷方式扫描索引、原子别名配置与拼音/模糊匹配
+│   ├── _win32.py                    # DPI、智能双击判定、前台窗口保护与 UIPI 检测
+│   ├── agents/controller.py         # 三级极速路由、可中断休眠、三端 AI 统一调度
+│   ├── capture/
+│   │   ├── ocr_win.py               # 常驻 WinRT Worker、RapidOCR 兜底、帧哈希缓存
+│   │   ├── backends.py              # MSSBackend 线程句柄复用与 ROI 截屏
+│   │   └── displays.py              # 显示器枚举与 GetCursorPos 容错
+│   ├── act/                         # SendInput 事件抽象与执行器（reposition 防漂移）
+│   ├── safety/                      # 安全门禁与 KillSwitch 急停
+│   ├── providers/                   # Codex (chatgpt:)、DeepSeek 等模型适配
+│   ├── mcp/                         # freefall mcp 服务端
+│   └── cli.py                       # CLI 入口（win / doctor / run / dispatch / mcp）
+├── tests/
+│   ├── test_v3_*.py                 # V3 专项单测（64 项：盘符/双击/索引/窗口控制）
+│   ├── test_windows_*.py            # Windows 专项单测（135 项：语音/OCR/控制器/策略等）
+│   └── test_*.py                    # 跨平台核心测试（238 项纳入 Windows CI 集合）
+├── Freefall-Windows.bat             # 普通模式启动脚本
+├── Freefall-Windows-管理员.bat       # 管理员 UAC 启动脚本
+└── pyproject.toml                   # 锁定依赖与可选 extras（dev / win-voice）
+```
+
+---
+
+## 测试验证
+
+在 Windows PowerShell 中执行（与 CI 核心列表 + V3 专项一致）：
+
+```powershell
+$v3 = @((Get-Item 'tests\test_v3_*.py').FullName)
+$win = @((Get-Item 'tests\test_windows_*.py').FullName)
+$core = @(
+  'tests\test_providers.py','tests\test_provider_sse.py','tests\test_privacy.py',
+  'tests\test_config_validation.py','tests\test_commands.py','tests\test_protocol_spec.py',
+  'tests\test_openai_adapters.py','tests\test_redact.py','tests\test_brain.py',
+  'tests\test_decide_malformed.py','tests\test_gemini_providers.py','tests\test_http_client_loops.py',
+  'tests\test_doctor_local_servers.py','tests\test_live.py','tests\test_mouse_hold.py',
+  'tests\test_pointer.py','tests\test_server.py','tests\test_replay.py'
+)
+.\.venv\Scripts\python.exe -m pytest -p no:cacheprovider ($v3 + $win + $core) -q
+```
+
+当前实测结果：**`437 passed`**（`test_v3_*.py` 64 项 + `test_windows_*.py` 135 项 + 跨平台核心 238 项，退出码 `0`）；`python -m freefall.cli doctor` 输出 **`All good.`**。
+
+---
+
+## 已知边界与后续路线图
+
+1. **流式 ASR（Streaming Zipformer / Paraformer）**：SenseVoiceSmall 为离线非流式模型，自由长句仍需 `~0.42s`（悬空动词 `0.75s`）尾静音判停；后续可探索 `sherpa-onnx` 流式模型实现真正边说边断句。
+2. **原生 WinRT 零拷贝 OCR**：当前经由常驻 PowerShell `_WORKER` + BMP 临时文件已压至 `~292 ms`；迁移至原生 `winrt-Windows.Media.Ocr` 零拷贝 `SoftwareBitmap` 有望进一步降低首次整屏找字耗时。
+3. **神经 VAD 与声学回声消除（AEC）**：现行频带能量比 VAD 胜在零依赖低开销，但在高频机械键盘连击或扬声器外放场景下仍可引入 `sherpa-onnx` 内置 **Silero VAD ONNX** 与 AEC。
+4. **活动窗口 ROI 与细节校准**：进一步优化活动窗口 ROI 优先级、为高频单字确认按钮（如“是/否/好”）补充精确白名单，并结合真机 P95/P99 推理耗时微调 `PREVIEW_INFLIGHT_GRACE_S` 与稳态噪声阈值。
 
 ---
 
 ## 安全与隐私说明
 
-- **默认安全机制**：所有桌面操作均配有全局 **`🛑 急停`** 与 **双按 `Esc` 急停**，随时释放键鼠并清空排队任务。
-- **隐私友好**：语音识别（SenseVoice）与文字定位（RapidOCR）均 **100% 本地离线运行**；API Key 仅从环境变量或用户本地配置读取，不写入仓库。
-- **网络建议**：若同时使用游戏与海外 AI 服务，建议在代理软件中使用 **「系统代理 + 规则模式（关闭 TUN）」**，兼顾国内游戏直连、DeepSeek 直连与 Codex 访问。
+- **离线本地优先**：语音识别（SenseVoice）、文字定位（WinRT OCR / RapidOCR）与快捷方式索引均 **100% 本地运行**。
+- **凭据隔离**：API Key 仅从环境变量或用户本地配置读取，不写入仓库；运行日志（`runs/`）、`.env` 与缓存均已加入 `.gitignore`。
+- **网络建议**：若同时游玩国内游戏并使用海外 AI 服务，建议在代理软件中使用 **「系统代理 + 规则模式（关闭 TUN）」**，兼顾游戏直连、DeepSeek 直连与 Codex 访问。
 
 ---
 
-## 致谢与开源协议 / Credits & License
+## 致谢与开源协议
 
-- 本项目基于 [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall) 开发，衷心感谢原作者的开源贡献！
+- 基于 [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall) 开发，衷心感谢原作者的开源贡献。
 - 离线语音与 OCR 能力得益于 [k2-fsa/sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)（SenseVoiceSmall）与 [RapidOCR](https://github.com/RapidAI/RapidOCR)（PaddleOCR PP-OCRv4）。
 - 遵循 [MIT License](LICENSE) 开源协议。

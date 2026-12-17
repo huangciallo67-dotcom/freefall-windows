@@ -7,12 +7,13 @@ click elevated PC games/launchers like Hypergryph / Arknights). Win+H also steal
 from games.
 
 This module records 16 kHz mono audio directly from the default Windows microphone with
-adaptive-noise-floor energy VAD (plus 250ms pre-roll so the first syllable is never cut)
+adaptive spectral VAD (plus 300ms pre-roll so the first syllable is never cut)
 and transcribes locally in ~0.12s using `sherpa-onnx` SenseVoiceSmall (int8 ONNX,
 zh/en/ja/ko/yue), with automatic offline `System.Speech` (`zh-CN`) fallback.
 """
 from __future__ import annotations
 
+import atexit
 import collections
 import os
 import re
@@ -20,13 +21,29 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    import numpy as np
 
 SAMPLE_RATE = 16000
-CHUNK_MS = 50
-CHUNK_SAMPLES = SAMPLE_RATE * CHUNK_MS // 1000  # 800 samples
+DEFAULT_END_SILENCE_S: float = 0.42
+DEFAULT_EARLY_STOP_SILENCE_S: float = 0.26
+PENDING_VERB_END_SILENCE_S: float = 0.75
+PREVIEW_NEW_VOICE_MS: int = 180
+PREVIEW_SILENCE_MS: int = 140
+PREVIEW_INFLIGHT_GRACE_S: float = 0.12
+VAD_ONSET_BAND_RATIO: float = 0.50
+VAD_SUSTAIN_BAND_RATIO: float = 0.40
+VAD_SUSTAIN_RMS_FACTOR: float = 0.80
+VAD_SUSTAIN_FLOOR_MULT: float = 1.60
+VAD_WEAK_HANGOVER_MS: int = 200
+
+CHUNK_MS = 20
+CHUNK_SAMPLES = SAMPLE_RATE * CHUNK_MS // 1000
 
 _SPECIAL_TAG_RE = re.compile(r"<\|[^|]+\|>")
 _FILLER_NOISE = frozenset({"啊", "嗯", "哦", "呃", "哎", "喂", "哈", "嘿", "嘶", "嗯哼", "好的", "呃嗯"})
@@ -80,6 +97,205 @@ def clean_transcript(text: str) -> str:
     return s
 
 
+InterimCallback = Callable[[str, bool, float], None]
+FastCommandMatcher = Callable[[str], bool]
+
+
+@dataclass(frozen=True)
+class VoiceMetrics:
+    cold_start_ms: float = 0.0
+    speech_ms: float = 0.0
+    tail_wait_ms: float = 0.0
+    asr_ms: float = 0.0
+    total_ms: float = 0.0
+    early_stopped: bool = False
+    threads: int = 0
+
+
+def get_default_asr_threads() -> int:
+    try:
+        override = int(os.getenv("FREEFALL_ASR_THREADS", "0"))
+    except ValueError:
+        override = 0
+    return override if override > 0 else min(12, max(4, os.cpu_count() or 8))
+
+
+def _rms(frame: np.ndarray) -> float:
+    return float((frame @ frame / frame.size) ** 0.5) if frame.size else 0.0
+
+
+def _threshold(noise_floor: float) -> float:
+    return min(0.045, max(0.0055, noise_floor * 2.6 + 0.0025))
+
+
+def speech_band_ratio(frame: np.ndarray, sample_rate: int = SAMPLE_RATE) -> float:
+    import numpy as np
+
+    if not frame.size:
+        return 0.0
+    power = np.abs(np.fft.rfft(frame)) ** 2
+    total = power.sum()
+    lo = (300 * frame.size + sample_rate - 1) // sample_rate
+    hi = 3400 * frame.size // sample_rate
+    return float(power[lo:hi + 1].sum() / total) if total else 0.0
+
+
+def is_speech_frame(frame: np.ndarray, noise_floor: float = 0.002,
+                    sample_rate: int = SAMPLE_RATE) -> bool:
+    return _rms(frame) >= _threshold(noise_floor) and speech_band_ratio(frame, sample_rate) >= VAD_ONSET_BAND_RATIO
+
+
+def trim_trailing_silence(audio: np.ndarray, threshold: float, keep_tail_ms: int = 80,
+                          sample_rate: int = SAMPLE_RATE) -> np.ndarray:
+    """Keep up to keep_tail_ms after the last energetic 20 ms block."""
+    import numpy as np
+
+    size = max(1, sample_rate * CHUNK_MS // 1000)
+    end = audio.size
+    while end:
+        start = (end - 1) // size * size
+        if _rms(audio[start:end]) >= threshold:
+            return audio[:end + max(0, keep_tail_ms) * sample_rate // 1000]
+        end = start
+    return audio[:0]
+
+
+class WarmMicStream:
+    """One PortAudio producer, one recording consumer. Lock-free audio callback."""
+
+    def __init__(self, sample_rate: int = SAMPLE_RATE, chunk_ms: int = CHUNK_MS,
+                 pre_roll_ms: int = 300, device: int | None = None):
+        self.sample_rate = sample_rate
+        self.chunk_ms = chunk_ms
+        self.device = device
+        self._stream = None
+        self._lifecycle = threading.RLock()
+        self._data_event = threading.Event()
+        self._frames: collections.deque = collections.deque(maxlen=250)
+        self._pre: collections.deque = collections.deque(maxlen=max(1, pre_roll_ms // chunk_ms))
+        # Process the last two seconds lazily, even when the mic has been idle.
+        self._pending: collections.deque = collections.deque(maxlen=max(1, 2000 // chunk_ms))
+        self._noise: collections.deque = collections.deque(maxlen=self._pending.maxlen)
+        self._floor = 0.002
+        self._hangover = 0
+        self._mute_until = 0.0
+        self.error: str | None = None
+
+    def _callback(self, indata, frames, time_info, status):
+        if time.monotonic() < self._mute_until:
+            return
+        frame = indata[:, 0].copy()
+        # CPython deque.append() is atomic and lock-free — zero mutex contention in PortAudio thread.
+        self._frames.append(frame)
+        self._pre.append(frame)
+        self._pending.append(frame)
+        self._data_event.set()
+
+    def start(self) -> None:
+        with self._lifecycle:
+            if self.is_running():
+                return
+            self.stop()
+            try:
+                import sounddevice as sd
+
+                self._stream = sd.InputStream(
+                    samplerate=self.sample_rate, channels=1, dtype="float32",
+                    blocksize=self.sample_rate * self.chunk_ms // 1000,
+                    device=self.device, callback=self._callback,
+                )
+                self._stream.start()
+                self.error = None
+                atexit.register(self.stop)
+            except Exception as exc:
+                self.error = str(exc)
+                self.stop()
+
+    def stop(self) -> None:
+        with self._lifecycle:
+            stream, self._stream = self._stream, None
+            if stream is None:
+                return
+            atexit.unregister(self.stop)
+            try:
+                try:
+                    stream.stop()
+                finally:
+                    stream.close()
+            except Exception as exc:
+                self.error = str(exc)
+            finally:
+                self.flush()
+                self._data_event.set()
+
+    def is_running(self) -> bool:
+        try:
+            return self._stream is not None and bool(self._stream.active)
+        except Exception:
+            return False
+
+    def flush(self, mute_ms: int = 0) -> None:
+        if mute_ms > 0:
+            self._mute_until = max(self._mute_until, time.monotonic() + mute_ms / 1000.0)
+        self._frames.clear()
+        self._pre.clear()
+        self._pending.clear()
+        self._data_event.clear()
+
+    def get_noise_floor(self) -> float:
+        pending = []
+        while True:
+            try:
+                pending.append(self._pending.popleft())
+            except IndexError:
+                break
+        for frame in pending:
+            if is_speech_frame(frame, self._floor, self.sample_rate):
+                self._hangover = 320 // self.chunk_ms + 1
+            if self._hangover:
+                self._hangover -= 1
+                self._noise.append(None)
+                continue
+            self._noise.append(_rms(frame))
+            levels = sorted(v for v in self._noise if v is not None)
+            if not levels:
+                continue
+            floor = levels[(len(levels) - 1) // 5]
+            self._floor = min(0.035, max(0.002, 0.9 * self._floor + 0.1 * floor))
+        return self._floor
+
+    def get_pre_roll(self) -> list[np.ndarray]:
+        return list(self._pre)
+
+    def _begin_utterance(self, replay_pre_roll: bool = True) -> list[np.ndarray]:
+        # Discard backlog atomically; continuous re-arm disables pre-roll replay to prevent echo self-triggering.
+        if not replay_pre_roll:
+            self._frames.clear()
+            self._pre.clear()
+            self._data_event.clear()
+            return []
+        snap = list(self._pre)
+        self._frames.clear()
+        self._data_event.clear()
+        return snap
+
+    def read_chunk(self, timeout_s: float = 0.05) -> np.ndarray | None:
+        try:
+            return self._frames.popleft()
+        except IndexError:
+            pass
+        self._data_event.clear()
+        try:
+            return self._frames.popleft()
+        except IndexError:
+            pass
+        self._data_event.wait(timeout_s)
+        try:
+            return self._frames.popleft()
+        except IndexError:
+            return None
+
+
 @dataclass(frozen=True)
 class VoiceResult:
     ok: bool
@@ -88,6 +304,7 @@ class VoiceResult:
     audio_sec: float = 0.0
     infer_sec: float = 0.0
     error: str | None = None
+    metrics: VoiceMetrics | None = None
 
 
 class LocalVoiceEngine:
@@ -96,10 +313,33 @@ class LocalVoiceEngine:
     def __init__(self, model_dir: Path | None = None) -> None:
         self.model_dir = model_dir or default_model_dir()
         self._lock = threading.Lock()
+        self._infer_lock = threading.Lock()
+        self._threads = 0
+        self._mic_lock = threading.Lock()
+        self.warm_stream: WarmMicStream | None = None
+        self.last_metrics: VoiceMetrics | None = None
         self._recognizer = None
         self._load_error: str | None = None
         self._stop_event = threading.Event()
         self._listening = False
+
+    def ensure_warm_mic(self) -> WarmMicStream | None:
+        with self._mic_lock:
+            if self.warm_stream is None:
+                self.warm_stream = WarmMicStream()
+            self.warm_stream.start()
+            return self.warm_stream if self.warm_stream.is_running() else None
+
+    def stop_warm_mic(self) -> None:
+        with self._mic_lock:
+            if self.warm_stream is not None:
+                self.warm_stream.stop()
+                self.warm_stream = None
+
+    def flush_warm_mic(self, mute_ms: int = 0) -> None:
+        with self._mic_lock:
+            if self.warm_stream is not None:
+                self.warm_stream.flush(mute_ms=mute_ms)
 
     @property
     def is_listening(self) -> bool:
@@ -143,7 +383,7 @@ class LocalVoiceEngine:
             try:
                 import sherpa_onnx
 
-                threads = max(4, min(8, (os.cpu_count() or 8) // 2 or 4))
+                threads = self._threads = get_default_asr_threads()
                 self._recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
                     model=str(model_path),
                     tokens=str(tokens_path),
@@ -163,21 +403,22 @@ class LocalVoiceEngine:
         """Transcribe a 1D float32 numpy array sampled at 16 kHz."""
         import numpy as np
 
+        arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if arr.size < SAMPLE_RATE * 80 // 1000:
+            return VoiceResult(ok=False, engine="sensevoice-local", audio_sec=round(arr.size / SAMPLE_RATE, 2), error="未检测到有效人声")
         rec = self._get_recognizer()
         if rec is None:
             return VoiceResult(ok=False, engine="sensevoice-local", error=self._load_error or "本地语音模型未就绪")
-        arr = np.asarray(samples, dtype=np.float32).reshape(-1)
-        if arr.size < SAMPLE_RATE // 8:
-            return VoiceResult(ok=False, engine="sensevoice-local", audio_sec=round(arr.size / SAMPLE_RATE, 2), error="未检测到有效人声")
         # Gentle peak normalization for quiet laptop mics (never amplify pure silence)
         peak = float(np.max(np.abs(arr)))
         if 0.004 < peak < 0.35:
             arr = np.clip(arr * (0.65 / peak), -0.98, 0.98)
         t0 = time.perf_counter()
-        stream = rec.create_stream()
-        stream.accept_waveform(SAMPLE_RATE, arr)
-        rec.decode_stream(stream)
-        text = clean_transcript(getattr(stream.result, "text", ""))
+        with self._infer_lock:
+            stream = rec.create_stream()
+            stream.accept_waveform(SAMPLE_RATE, arr)
+            rec.decode_stream(stream)
+            text = clean_transcript(getattr(stream.result, "text", ""))
         infer_s = round(time.perf_counter() - t0, 3)
         audio_s = round(arr.size / SAMPLE_RATE, 2)
         if not text:
@@ -188,112 +429,232 @@ class LocalVoiceEngine:
         self,
         *,
         initial_silence_s: float = 6.5,
-        end_silence_s: float = 0.75,
+        end_silence_s: float = DEFAULT_END_SILENCE_S,
+        early_stop_silence_s: float = DEFAULT_EARLY_STOP_SILENCE_S,
+        pending_verb_end_silence_s: float = PENDING_VERB_END_SILENCE_S,
         max_record_s: float = 14.0,
         on_level: Callable[[float, bool], None] | None = None,
+        on_interim: InterimCallback | None = None,
+        fast_command_matcher: FastCommandMatcher | None = None,
+        warm_stream: WarmMicStream | None = None,
+        replay_pre_roll: bool = True,
+        metrics_out: dict[str, Any] | None = None,
     ) -> VoiceResult:
-        """Record a single utterance from the default mic with auto-VAD and transcribe locally."""
+        started = time.perf_counter()
         self._stop_event.clear()
         self._listening = True
+        stats = {}
+
+        def notify(text: str, final: bool, elapsed: float) -> None:
+            if on_interim:
+                try:
+                    on_interim(text, final, elapsed)
+                except Exception:
+                    pass  # A UI callback must not stop recording.
+
         try:
-            rec = self._get_recognizer()
-            if rec is not None:
-                return self._listen_sensevoice(
-                    initial_silence_s=initial_silence_s,
-                    end_silence_s=end_silence_s,
-                    max_record_s=max_record_s,
-                    on_level=on_level,
+            if self._get_recognizer() is not None:
+                result = self._listen_sensevoice(
+                    initial_silence_s=initial_silence_s, end_silence_s=end_silence_s,
+                    early_stop_silence_s=early_stop_silence_s, max_record_s=max_record_s,
+                    pending_verb_end_silence_s=pending_verb_end_silence_s,
+                    on_level=on_level, notify=notify, matcher=fast_command_matcher,
+                    speculate=on_interim is not None or fast_command_matcher is not None,
+                    warm_stream=warm_stream, replay_pre_roll=replay_pre_roll, stats=stats,
                 )
-            if sys.platform == "win32":
-                return self._listen_sapi(initial_silence_s=initial_silence_s, end_silence_s=end_silence_s)
-            return VoiceResult(ok=False, engine="unavailable", error=self._load_error or "本地语音识别不可用")
+            elif sys.platform == "win32":
+                result = self._listen_sapi(initial_silence_s=initial_silence_s, end_silence_s=end_silence_s)
+            else:
+                result = VoiceResult(ok=False, engine="unavailable", error=self._load_error or "本地语音识别不可用")
+            metrics = VoiceMetrics(
+                **stats, total_ms=(time.perf_counter() - started) * 1000,
+                asr_ms=result.infer_sec * 1000, threads=self._threads,
+            )
+            self.last_metrics = metrics
+            if metrics_out is not None:
+                metrics_out.update(asdict(metrics))
+            if result.ok:
+                notify(result.text, True, metrics.total_ms)
+            return replace(result, metrics=metrics)
         finally:
             self._listening = False
 
     def _listen_sensevoice(
-        self,
-        *,
-        initial_silence_s: float,
-        end_silence_s: float,
-        max_record_s: float,
-        on_level: Callable[[float, bool], None] | None,
+        self, *, initial_silence_s: float, end_silence_s: float,
+        early_stop_silence_s: float, pending_verb_end_silence_s: float, max_record_s: float,
+        on_level: Callable[[float, bool], None] | None, notify: InterimCallback,
+        matcher: FastCommandMatcher | None, speculate: bool,
+        warm_stream: WarmMicStream | None, replay_pre_roll: bool, stats: dict[str, Any],
     ) -> VoiceResult:
         import numpy as np
-        import sounddevice as sd
+        from .instant import is_complete_fast_command, is_pending_verb_prefix
 
-        pre_roll_chunks = 6  # 300ms pre-roll so the first Chinese syllable is never clipped
-        calib_chunks = 3  # 150ms ambient noise calibration
-        pre_roll: collections.deque = collections.deque(maxlen=pre_roll_chunks)
-        all_chunks: list = []
-        voiced_chunks: list = []
+        def failure(message: str) -> VoiceResult:
+            return VoiceResult(ok=False, engine="sensevoice-local", error=message)
 
-        noise_samples: list[float] = []
-        threshold = 0.008
-        speech_started = False
-        speech_start_t = 0.0
-        last_voice_t = 0.0
-        t_open = time.monotonic()
-
+        owned = warm_stream is None or not warm_stream.is_running()
+        mic = WarmMicStream() if owned else warm_stream
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="voice-preview") if speculate else None
+        future = candidate = None
+        silence = streak = last_voice = voiced_ms = 0
+        voice_rev = last_preview_voice_ms = 0
+        last_pause_preview_voice_ms = submitted_rev = -1
+        preview_seq = last_applied_seq = submitted_seq = 0
+        pending_verb_active = False
+        early_stop_text = base_crossing_t = None
+        preview_start = 0.0
+        frames = []
+        # Reserve the full pre-roll *before* the three attack frames.
+        history = collections.deque(maxlen=300 // CHUNK_MS + 3)
+        threshold = _threshold(0.002)
         try:
-            with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=CHUNK_SAMPLES) as stream:
-                while True:
-                    data, _overflow = stream.read(CHUNK_SAMPLES)
-                    mono = np.asarray(data[:, 0], dtype=np.float32).copy()
-                    rms = float(np.sqrt(np.mean(mono * mono))) if mono.size else 0.0
-                    now = time.monotonic()
+            if owned:
+                opening = time.perf_counter()
+                mic.start()
+                stats["cold_start_ms"] = (time.perf_counter() - opening) * 1000
+                if not mic.is_running():
+                    return failure(f"麦克风录音失败：{mic.error or '无法启动'}")
+            if not owned:
+                begin = getattr(mic, "_begin_utterance", None)
+                if begin is not None:
+                    replay = collections.deque(begin(replay_pre_roll=replay_pre_roll))
+                else:
+                    replay = collections.deque(mic.get_pre_roll() if replay_pre_roll else ())
+            else:
+                replay = collections.deque()
+            started = time.monotonic()
+            waiting = 0
+            speech_start = None
+            while not self._stop_event.is_set():
+                if speech_start is None:
+                    if max(time.monotonic() - started, waiting * CHUNK_MS / 1000) >= initial_silence_s:
+                        return failure("未检测到说话（请靠近麦克风重试）")
+                elif time.monotonic() - speech_start >= max_record_s:
+                    break
 
-                    # Calibrate ambient noise floor on the first 150ms (laptop fans, AC, etc.)
-                    if len(noise_samples) < calib_chunks:
-                        noise_samples.append(rms)
-                        pre_roll.append(mono)
-                        if len(noise_samples) == calib_chunks:
-                            floor = sorted(noise_samples)[len(noise_samples) // 2]
-                            threshold = min(0.045, max(0.0055, floor * 2.6 + 0.003))
-                        continue
-
-                    is_voice = rms >= threshold
-                    if on_level is not None:
-                        level = min(1.0, rms / max(0.025, threshold * 3.0))
-                        try:
-                            on_level(level, speech_started or is_voice)
-                        except Exception:
-                            pass
-
-                    if not speech_started:
-                        pre_roll.append(mono)
-                        if len(all_chunks) < int(max_record_s * 1000 / CHUNK_MS):
-                            all_chunks.append(mono)
-                        if is_voice:
-                            speech_started = True
-                            speech_start_t = now
-                            last_voice_t = now
-                            voiced_chunks.extend(pre_roll)
-                            pre_roll.clear()
-                        elif self._stop_event.is_set():
-                            # User tapped F8 manually: still transcribe captured audio if any voice energy exists
-                            if all_chunks:
-                                candidate = np.concatenate(all_chunks)
-                                if float(np.max(np.abs(candidate))) >= 0.004:
-                                    return self.transcribe_samples(candidate)
-                            return VoiceResult(ok=False, engine="sensevoice-local", error="已取消录音")
-                        elif (now - t_open) >= initial_silence_s:
-                            return VoiceResult(ok=False, engine="sensevoice-local", error="未检测到说话（请靠近麦克风重试）")
+                frame = replay.popleft() if replay else mic.read_chunk(timeout_s=0.02)
+                if frame is None:
+                    if not mic.is_running():
+                        return failure("麦克风已停止")
+                    continue
+                rms = _rms(frame)
+                if not frames:
+                    noise_floor = mic.get_noise_floor()
+                    threshold = _threshold(noise_floor)
+                    strong_voiced = rms >= threshold and speech_band_ratio(frame) >= VAD_ONSET_BAND_RATIO
+                    voiced = strong_voiced
+                else:
+                    band_ratio = speech_band_ratio(frame) if rms >= min(sustain_rms, locked_onset_rms) else 0.0
+                    strong_voiced = rms >= locked_onset_rms and band_ratio >= VAD_ONSET_BAND_RATIO
+                    weak_voiced = rms >= sustain_rms and band_ratio >= VAD_SUSTAIN_BAND_RATIO
+                    if strong_voiced:
+                        voiced = True
+                        weak_budget_ms = VAD_WEAK_HANGOVER_MS
+                    elif weak_voiced and weak_budget_ms > 0:
+                        voiced = True
+                        weak_budget_ms = max(0, weak_budget_ms - CHUNK_MS)
                     else:
-                        voiced_chunks.append(mono)
-                        if is_voice:
-                            last_voice_t = now
-                        if self._stop_event.is_set():
-                            break
-                        if (now - last_voice_t) >= end_silence_s and (now - speech_start_t) >= 0.35:
-                            break
-                        if (now - speech_start_t) >= max_record_s:
-                            break
-        except Exception as exc:
-            return VoiceResult(ok=False, engine="sensevoice-local", error=f"麦克风录音失败：{exc}")
+                        voiced = False
+                if on_level:
+                    try:
+                        on_level(min(1.0, rms / max(0.025, threshold * 3)), bool(frames) or voiced)
+                    except Exception:
+                        pass
+                if not frames:
+                    waiting += 1
+                    history.append(frame)
+                    streak = streak + 1 if voiced else 0
+                    if streak < 3:
+                        continue
+                    speech_start = time.monotonic()
+                    frames.extend(history)
+                    lead = len(frames) - streak
+                    locked_noise_floor = noise_floor
+                    locked_onset_rms = threshold
+                    sustain_rms = max(locked_noise_floor * VAD_SUSTAIN_FLOOR_MULT,
+                                      locked_onset_rms * VAD_SUSTAIN_RMS_FACTOR)
+                    weak_budget_ms = VAD_WEAK_HANGOVER_MS
+                    # The common voiced branch counts the final attack frame.
+                    voiced_ms = (streak - 1) * CHUNK_MS
+                else:
+                    frames.append(frame)
+                if voiced:
+                    last_voice = len(frames)
+                    silence = 0
+                    voice_rev += 1
+                    voiced_ms += CHUNK_MS
+                    early_stop_text = base_crossing_t = None
+                    candidate = None
+                else:
+                    silence += CHUNK_MS
+                speech_ms = (last_voice - lead) * CHUNK_MS
+                stats.update(speech_ms=speech_ms, tail_wait_ms=silence)
 
-        if not voiced_chunks:
-            return VoiceResult(ok=False, engine="sensevoice-local", error="未检测到有效人声")
-        audio = np.concatenate(voiced_chunks)
+                if future is not None and future.done():
+                    try:
+                        preview = future.result()
+                    except Exception:
+                        preview = None
+                    future = None
+                    if submitted_seq >= last_applied_seq:
+                        last_applied_seq = submitted_seq
+                        if preview and preview.ok:
+                            notify(preview.text, False, (time.perf_counter() - preview_start) * 1000)
+                            # A stale prefix can extend a pause, but cannot authorize stopping.
+                            if is_pending_verb_prefix(preview.text):
+                                pending_verb_active = True
+                            elif submitted_rev == voice_rev:
+                                pending_verb_active = False
+                                try:
+                                    if matcher and matcher(preview.text) and is_complete_fast_command(preview.text):
+                                        candidate = preview
+                                        early_stop_text = preview.text
+                                except Exception:
+                                    pass  # A failed matcher still permits a final decode.
+
+                if pool and future is None:
+                    new_voice = voiced_ms - last_preview_voice_ms >= PREVIEW_NEW_VOICE_MS
+                    pause_flush = (silence >= PREVIEW_SILENCE_MS and voiced_ms > 0
+                                   and last_pause_preview_voice_ms != voice_rev)
+                    if new_voice or pause_flush:
+                        preview_start = time.perf_counter()
+                        audio = trim_trailing_silence(np.concatenate(frames), threshold)
+                        future = pool.submit(self.transcribe_samples, audio)
+                        preview_seq += 1
+                        submitted_seq = preview_seq
+                        submitted_rev = voice_rev
+                        last_preview_voice_ms = voiced_ms
+                        if pause_flush:
+                            last_pause_preview_voice_ms = voice_rev
+
+                effective_end_s = (max(end_silence_s, pending_verb_end_silence_s)
+                                   if pending_verb_active else end_silence_s)
+                if (candidate and early_stop_text and not pending_verb_active and speech_ms >= 220
+                        and silence >= early_stop_silence_s * 1000):
+                    stats["early_stopped"] = True
+                    return candidate
+                if speech_ms + silence >= max_record_s * 1000:
+                    break
+                if silence >= effective_end_s * 1000 and speech_ms >= 300:
+                    if base_crossing_t is None:
+                        base_crossing_t = time.monotonic()
+                    if (not pending_verb_active and future is not None and submitted_rev == voice_rev
+                            and time.monotonic() - base_crossing_t < PREVIEW_INFLIGHT_GRACE_S):
+                        continue
+                    break
+                if speech_ms < 300 and silence >= max(effective_end_s * 1000, 800):
+                    break
+        except Exception as exc:
+            return failure(f"麦克风录音失败：{exc}")
+        finally:
+            if pool:
+                pool.shutdown(wait=False, cancel_futures=True)
+            if owned:
+                mic.stop()
+
+        if not frames:
+            return failure("已取消录音" if self._stop_event.is_set() else "未检测到有效人声")
+        audio = trim_trailing_silence(np.concatenate(frames), threshold)
         return self.transcribe_samples(audio)
 
     def _listen_sapi(self, *, initial_silence_s: float, end_silence_s: float) -> VoiceResult:

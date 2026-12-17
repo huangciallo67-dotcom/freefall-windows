@@ -8,6 +8,8 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
+from contextlib import ExitStack
+from dataclasses import dataclass
 from ctypes import wintypes
 from typing import Any
 
@@ -54,9 +56,6 @@ def inspect_window_at(x: float, y: float) -> dict[str, Any]:
 
     ensure_dpi_aware()
     user32 = ctypes.WinDLL("user32", use_last_error=True)
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
-
     user32.WindowFromPoint.argtypes = [wintypes.POINT]
     user32.WindowFromPoint.restype = wintypes.HWND
     user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
@@ -67,22 +66,6 @@ def inspect_window_at(x: float, y: float) -> dict[str, Any]:
     user32.GetWindowTextLengthW.restype = ctypes.c_int
     user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     user32.GetWindowTextW.restype = ctypes.c_int
-
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-
-    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
-    advapi32.OpenProcessToken.restype = wintypes.BOOL
-    advapi32.GetTokenInformation.argtypes = [
-        wintypes.HANDLE,
-        ctypes.c_int,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-        ctypes.POINTER(wintypes.DWORD),
-    ]
-    advapi32.GetTokenInformation.restype = wintypes.BOOL
 
     pt = wintypes.POINT(int(round(x)), int(round(y)))
     hwnd = user32.WindowFromPoint(pt)
@@ -101,39 +84,56 @@ def inspect_window_at(x: float, y: float) -> dict[str, Any]:
         user32.GetWindowTextW(root, buf, length + 1)
         info["title"] = buf.value.strip()
 
-    if pid.value <= 4 or pid.value == os.getpid():
-        return info
+    info["target_elevated"] = _pid_elevated(pid.value, info["self_elevated"])
+    info["uipi_blocked"] = info["target_elevated"] and not info["self_elevated"]
+    return info
 
-    hproc = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+
+def _check_pid_uipi_blocked(pid: int) -> bool:
+    return not is_process_elevated() and _pid_elevated(pid, False)
+
+
+def _pid_elevated(pid: int, self_elevated: bool) -> bool:
+    if pid <= 4 or pid == os.getpid():
+        return False
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+
+    hproc = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not hproc:
-        err = ctypes.get_last_error()
-        if err == _ERROR_ACCESS_DENIED and not info["self_elevated"]:
-            info["target_elevated"] = True
-            info["uipi_blocked"] = True
-        return info
-
+        return ctypes.get_last_error() == _ERROR_ACCESS_DENIED and not self_elevated
     try:
         htok = wintypes.HANDLE()
         if not advapi32.OpenProcessToken(hproc, _TOKEN_QUERY, ctypes.byref(htok)):
-            err = ctypes.get_last_error()
-            if err == _ERROR_ACCESS_DENIED and not info["self_elevated"]:
-                info["target_elevated"] = True
-                info["uipi_blocked"] = True
-            return info
+            return ctypes.get_last_error() == _ERROR_ACCESS_DENIED and not self_elevated
         try:
-            elev = wintypes.DWORD(0)
-            ret_len = wintypes.DWORD(0)
+            elev = wintypes.DWORD()
+            size = wintypes.DWORD()
             if advapi32.GetTokenInformation(
-                htok, _TOKEN_ELEVATION, ctypes.byref(elev), ctypes.sizeof(elev), ctypes.byref(ret_len)
+                htok, _TOKEN_ELEVATION, ctypes.byref(elev), ctypes.sizeof(elev), ctypes.byref(size)
             ):
-                info["target_elevated"] = bool(elev.value)
-                if info["target_elevated"] and not info["self_elevated"]:
-                    info["uipi_blocked"] = True
+                return bool(elev.value)
+            return ctypes.get_last_error() == _ERROR_ACCESS_DENIED and not self_elevated
         finally:
             kernel32.CloseHandle(htok)
     finally:
         kernel32.CloseHandle(hproc)
-    return info
 
 
 def focus_window_at(x: float, y: float) -> int:
@@ -287,3 +287,202 @@ def ensure_dpi_aware() -> None:
         if shcore.GetProcessDpiAwareness(None, ctypes.byref(current)) != 0 or current.value != per_monitor:
             raise RuntimeError("Per-monitor DPI awareness unavailable. Run Freefall in a fresh Python process.")
     _DPI_AWARE = True
+
+
+_GA_PARENT = 1
+PROTECTED_SHELL_CLASSES: frozenset[str] = frozenset({
+    "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+})
+_EXPLORER_BARS = {
+    "ToolbarWindow32", "ReBarWindow32", "Breadcrumb Parent", "Address Band Root",
+    "SearchEditBoxWrapperClass", "TravelBand", "Edit", "ComboBox", "UIRibbonCommandBarDock",
+    "UIRibbonWorkPane", "NetUIHWND", "Microsoft.UI.Content.DesktopChildSiteBridge",
+    "InputSiteWindowClass", "msctls_statusbar32",
+}
+
+
+@dataclass(frozen=True)
+class ClickDecision:
+    click_count: int
+    reason: str
+    hwnd: int = 0
+    root_hwnd: int = 0
+    class_name: str = ""
+    root_class_name: str = ""
+    class_chain: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ForegroundWindowInfo:
+    hwnd: int
+    root_hwnd: int
+    class_name: str
+    root_class_name: str
+    pid: int
+    title: str
+    uipi_blocked: bool
+    blocked_reason: str | None
+
+    @property
+    def safe(self) -> bool:
+        return self.blocked_reason is None
+
+
+@dataclass(frozen=True)
+class WindowActionResult:
+    ok: bool
+    action: str
+    blocked: bool
+    uipi_blocked: bool
+    hwnd: int
+    class_name: str
+    message: str
+
+
+def _window_api():
+    api = ctypes.WinDLL("user32", use_last_error=True)
+    for func, args in (
+        (api.GetAncestor, [wintypes.HWND, wintypes.UINT]),
+        (api.WindowFromPoint, [wintypes.POINT]),
+        (api.GetForegroundWindow, []),
+    ):
+        func.argtypes = args
+        func.restype = wintypes.HWND
+    api.GetClassNameW.argtypes = api.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    api.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    api.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    api.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    return api
+
+
+def _class_name(api, hwnd):
+    buf = ctypes.create_unicode_buffer(256)
+    api.GetClassNameW(hwnd, buf, len(buf))
+    return buf.value
+
+
+def get_double_click_interval_ms() -> int:
+    try:
+        ms = ctypes.windll.user32.GetDoubleClickTime() or 500
+    except Exception:
+        ms = 500
+    if ms < 150:
+        return max(25, min(60, int(ms * 0.4)))
+    return max(40, min(60, int(ms * 0.12)))
+
+
+def decide_click_count_at(x: int, y: int, *, requested_count: int = 1, smart_double: bool = False) -> ClickDecision:
+    if requested_count >= 2:
+        return ClickDecision(2, "explicit_double")
+    if not smart_double:
+        return ClickDecision(1, "explicit_single")
+    if sys.platform != "win32":
+        return ClickDecision(1, "no_window")
+    ensure_dpi_aware()
+    api = _window_api()
+    hwnd = api.WindowFromPoint(wintypes.POINT(round(x), round(y)))
+    if not hwnd:
+        return ClickDecision(1, "no_window")
+    root = api.GetAncestor(hwnd, _GA_ROOT) or hwnd
+    root_name = _class_name(api, root)
+    chain = {}
+    cur = hwnd
+    while cur and cur not in chain and len(chain) < 16:
+        chain[cur] = _class_name(api, cur)
+        if cur == root:
+            break
+        cur = api.GetAncestor(cur, _GA_PARENT)
+    name = chain[hwnd]
+    classes = set(chain.values())
+
+    def decision(count, reason):
+        return ClickDecision(count, reason, hwnd, root, name, root_name, tuple(chain.values()))
+
+    if root_name in {"Progman", "WorkerW"} and classes & {"SysListView32", "SHELLDLL_DefView"}:
+        return decision(2, "desktop_icon")
+    if root_name in {"CabinetWClass", "ExploreWClass"}:
+        if classes & {"SysTreeView32", "NamespaceTreeControl"}:
+            return decision(1, "explorer_nav_tree")
+        if classes & _EXPLORER_BARS:
+            return decision(1, "explorer_top_bar")
+        rect = wintypes.RECT()
+        if api.GetWindowRect(root, ctypes.byref(rect)) and rect.bottom > rect.top and rect.right > rect.left:
+            try:
+                api.GetDpiForWindow.argtypes = [wintypes.HWND]
+                dpi = api.GetDpiForWindow(root) or 96
+            except Exception:
+                dpi = 96
+            if y < rect.top + int(110 * (dpi / 96.0)):
+                return decision(1, "explorer_top_bar")
+        if name in {"DirectUIHWND", "SysListView32"}:
+            return decision(2, "explorer_list")
+    return decision(1, "default_single")
+
+
+def inspect_foreground_window() -> ForegroundWindowInfo:
+    api = _window_api() if sys.platform == "win32" else None
+    hwnd = api.GetForegroundWindow() if api else 0
+    if not hwnd:
+        return ForegroundWindowInfo(0, 0, "", "", 0, "", False, "no_foreground_window")
+    root = api.GetAncestor(hwnd, _GA_ROOT) or hwnd
+    name, root_name = _class_name(api, hwnd), _class_name(api, root)
+
+    def pid_for(handle):
+        pid = wintypes.DWORD()
+        api.GetWindowThreadProcessId(handle, ctypes.byref(pid))
+        return pid.value
+
+    pid = pid_for(root)
+    child = pid_for(hwnd) if hwnd != root else pid
+    reason = None
+    if {name, root_name} & PROTECTED_SHELL_CLASSES:
+        reason = "protected_shell"
+    elif os.getpid() in (pid, child):
+        reason = "self_process"
+    elif not (name and root_name and pid and child):
+        reason = "no_foreground_window"
+    blocked = reason is None and any(_check_pid_uipi_blocked(p) for p in {pid, child})
+    title = ctypes.create_unicode_buffer(1024)
+    api.GetWindowTextW(root, title, len(title))
+    return ForegroundWindowInfo(hwnd, root, name, root_name, pid, title.value, blocked, reason)
+
+
+def send_window_hotkey(keys: list[str]) -> None:
+    from .act.events import OSEvent
+    from .act.windows import WindowsBackend
+
+    backend = WindowsBackend()
+    with ExitStack() as releases:
+        for key in keys:
+            key = {"ctrl": "control", "alt": "option"}.get(key, key)
+            backend.post(OSEvent(kind="key_down", key=key))
+            releases.callback(backend.post, OSEvent(kind="key_up", key=key))
+
+
+def execute_window_action(action: str, *, send_hotkey=None) -> WindowActionResult:
+    info = inspect_foreground_window()
+
+    def result(ok, message, *, blocked=False, uipi=False):
+        return WindowActionResult(ok, action, blocked, uipi, info.hwnd, info.class_name, message)
+
+    if not info.safe:
+        reason = {"protected_shell": "桌面或任务栏受保护", "self_process": "不能操作 Freefall 自身窗口",
+                  "no_foreground_window": "没有可操作的前台窗口"}
+        return result(False, reason.get(info.blocked_reason, "窗口受保护"), blocked=True)
+    admin = "Windows 权限隔离（UIPI）阻止窗口操作，请使用管理员重启 Freefall。"
+    if info.uipi_blocked:
+        return result(False, admin, uipi=True)
+    try:
+        if action in {"minimize", "maximize"}:
+            api = _window_api()
+            ctypes.set_last_error(0)
+            api.ShowWindow(info.root_hwnd or info.hwnd, 6 if action == "minimize" else 3)
+            if ctypes.get_last_error() == _ERROR_ACCESS_DENIED:
+                return result(False, admin, uipi=True)
+        elif action in {"close_window", "close_tab"}:
+            (send_hotkey or send_window_hotkey)(["alt", "f4"] if action == "close_window" else ["ctrl", "w"])
+        else:
+            return result(False, f"未知窗口操作 {action}")
+    except Exception as exc:
+        return result(False, f"窗口操作失败 {exc}")
+    return result(True, f"已执行 {action} {info.title}")

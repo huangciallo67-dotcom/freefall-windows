@@ -1,0 +1,77 @@
+import importlib.util
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from PIL import Image
+
+from freefall.capture import ocr_win as ocr
+
+
+@pytest.fixture(autouse=True)
+def offline(monkeypatch):
+    monkeypatch.setattr(ocr, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(ocr, "_OCR_CACHE", ocr.OCRFrameCache())
+    monkeypatch.setattr(ocr, "_RAPID_FAST", None)
+    monkeypatch.setattr(ocr, "_RAPID_HI", None)
+    monkeypatch.setattr(ocr, "_RAPID_UNAVAILABLE", False)
+    monkeypatch.setattr(ocr, "_run_winrt_pass", Mock(return_value=[]))
+    monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", SimpleNamespace(RapidOCR=Mock()))
+
+
+def test_ocr_tier_order_winrt_before_rapidocr():
+    image = Image.new("RGB", (320, 180))
+    factory = sys.modules["rapidocr_onnxruntime"].RapidOCR
+    factory.return_value.return_value = ([([[0, 0], [40, 0], [40, 20], [0, 20]], "确定", 0.99)], None)
+    ocr._run_winrt_pass.return_value = [ocr.OCRBox("确定", (0, 0, 40, 20))]
+    assert ocr.find_text_on_image(image, "确定").tier == "winrt_full"
+    factory.assert_not_called()
+    ocr._run_winrt_pass.return_value = []
+    assert ocr.find_text_on_image(image, "确定", bypass_cache=True).tier == "rapid_fast"
+    assert ocr._run_winrt_pass.call_count == 2
+    assert factory.call_args.kwargs["rec_batch_num"] <= 6
+    factory.return_value.assert_called_once()
+
+
+def test_wide_kerning_stitching_and_subspan_bbox():
+    boxes = [ocr.OCRBox(c, (i * 44, 0, i * 44 + 20, 20)) for i, c in enumerate("开始游戏")]
+    hit = ocr.match_ocr_boxes("开始游戏", boxes)
+    assert hit.match_type == "stitched_exact" and hit.center == (76, 10)
+    line = ocr.OCRBox("设置 开始游戏", (0, 0, 300, 30))
+    assert ocr.match_ocr_boxes("开始游戏", [line]).center == (200, 15)
+
+
+def test_wide_kerning_does_not_merge_distant_buttons():
+    boxes = [ocr.OCRBox("取消", (0, 0, 40, 20)), ocr.OCRBox("确定", (400, 0, 440, 20))]
+    assert ocr.match_ocr_boxes("取消确定", boxes) is None
+
+
+def test_winrt_pinyin_homophone_and_fuzzy_match():
+    for query, word, kind in [("确定", "确顶", "pinyin_exact"), ("开始", "开四", "pinyin_fuzzy"),
+                              ("声音", "声英", "pinyin_fuzzy")]:
+        boxes = ocr._win_boxes([{"words": [{"t": word, "w": 40, "h": 20}]}])
+        hit = ocr.match_ocr_boxes(query, boxes)
+        if importlib.util.find_spec("pypinyin"):
+            assert hit and hit.match_type == kind
+        else:
+            assert hit is None
+
+
+def test_ocr_frame_cache_hit_miss_and_ttl(monkeypatch):
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(ocr, "time", SimpleNamespace(monotonic=clock, perf_counter=clock))
+    ocr._run_winrt_pass.return_value = [ocr.OCRBox("确定", (0, 0, 40, 20))]
+    image = Image.new("RGB", (320, 180))
+
+    def cached():
+        return ocr.find_text_on_image(image, "确定").cache_hit
+
+    assert not cached() and cached()
+    image.putpixel((10, 10), (255, 255, 255))
+    assert not cached() and cached()
+    clock.return_value = ocr._OCR_CACHE.ttl_s + 0.01
+    assert not cached() and cached()
+    ocr.clear_ocr_cache()
+    assert not cached()
+    assert ocr._run_winrt_pass.call_count == 4

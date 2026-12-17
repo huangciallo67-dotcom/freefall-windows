@@ -240,7 +240,8 @@ def test_ocr_click_focuses_and_double_clicks_when_not_uipi_blocked(monkeypatch):
     assert res.channel == "instant-ocr"
     assert res.meta["clicks"] == 2
     assert focused == [(1960.0, 1195.0)]
-    assert [p[0] for p in posted] == ["mouse_move", "mouse_down", "mouse_up", "mouse_move", "mouse_down", "mouse_up"]
+    assert [p[0] for p in posted] == ["mouse_move", "mouse_down", "mouse_up", "mouse_down", "mouse_up"]
+    assert {event[2:] for event in posted} == {(1960.0, 1195.0)}
 
 
 def test_local_voice_transcript_cleaning():
