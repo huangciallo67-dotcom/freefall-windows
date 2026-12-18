@@ -3,7 +3,6 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 
-import numpy as np
 import pytest
 from PIL import Image
 
@@ -61,6 +60,7 @@ class InlinePool:
     ("单击", False, "单击", 260), ("点击", False, "点击", 760), ("点击", True, "点击设置", 260),
 ])
 def test_voice_tail(monkeypatch, word, resume, expected, tail):
+    np = pytest.importorskip("numpy")
     assert (voice.DEFAULT_EARLY_STOP_SILENCE_S, voice.DEFAULT_END_SILENCE_S,
             voice.PENDING_VERB_END_SILENCE_S) == (0.26, 0.42, 0.75)
     monkeypatch.setattr(voice, "ThreadPoolExecutor", InlinePool)

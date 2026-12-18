@@ -183,6 +183,7 @@ python -m venv .venv
 
 | 类别 | 示例口令 | 实际行为 |
 | :--- | :--- | :--- |
+| **盲点快指令** | `单击` / `点一下` / `双击` / `右键` / 裸 `点击`（超时后） | 跳过 OCR，直接点击前台窗口客户区中央（无效前台时回退主屏中央） |
 | **盘符直达** | `打开C盘` / `打开D盘` / `打开新加卷D` / `打开系统盘` | `os.startfile` 秒开对应根目录（跳过 OCR） |
 | **应用与别名启动** | `打开明日方舟` / `打开边狱巴士` / `打开 Limbus Company` / `打开设置` | 命中本地 `.lnk`/`.url` 或错听纠偏别名后直接启动 |
 | **找字点击与智能双击** | `开始游戏` / `点击确认` / `双击某图标` / `打开某文件夹` | WinRT/RapidOCR 定位；桌面/资源管理器列表区在 `打开/进入` 下自动双击 |
@@ -236,9 +237,10 @@ freefall/
 │   ├── mcp/                         # freefall mcp 服务端
 │   └── cli.py                       # CLI 入口（win / doctor / run / dispatch / mcp）
 ├── tests/
-│   ├── test_v3_*.py                 # V3 专项单测（64 项：盘符/双击/索引/窗口控制）
+│   ├── test_v3_*.py                 # V3 / v3.0-p0 专项单测（128 项：盘符/双击/索引/窗口控制/盲点/补帧/ROI）
 │   ├── test_windows_*.py            # Windows 专项单测（135 项：语音/OCR/控制器/策略等）
 │   └── test_*.py                    # 跨平台核心测试（238 项纳入 Windows CI 集合）
+├── CHANGELOG.md                     # 版本更新日志（v3.0.0-p0 / v2.0.0 / v0.1.0-win）
 ├── Freefall-Windows.bat             # 普通模式启动脚本
 ├── Freefall-Windows-管理员.bat       # 管理员 UAC 启动脚本
 └── pyproject.toml                   # 锁定依赖与可选 extras（dev / win-voice）
@@ -264,7 +266,7 @@ $core = @(
 .\.venv\Scripts\python.exe -m pytest -p no:cacheprovider ($v3 + $win + $core) -q
 ```
 
-当前实测结果：**`437 passed`**（`test_v3_*.py` 64 项 + `test_windows_*.py` 135 项 + 跨平台核心 238 项，退出码 `0`）；`python -m freefall.cli doctor` 输出 **`All good.`**。
+当前实测结果：**`501 passed`**（`test_v3_*.py` 128 项 + `test_windows_*.py` 135 项 + 跨平台核心 238 项，退出码 `0`）；`python -m freefall.cli doctor` 输出 **`All good.`**。完整版本变更见 **[CHANGELOG.md](CHANGELOG.md)**。
 
 ---
 
@@ -273,7 +275,7 @@ $core = @(
 1. **流式 ASR（Streaming Zipformer / Paraformer）**：SenseVoiceSmall 为离线非流式模型，自由长句仍需 `~0.42s`（悬空动词 `0.75s`）尾静音判停；后续可探索 `sherpa-onnx` 流式模型实现真正边说边断句。
 2. **原生 WinRT 零拷贝 OCR**：当前经由常驻 PowerShell `_WORKER` + BMP 临时文件已压至 `~292 ms`；迁移至原生 `winrt-Windows.Media.Ocr` 零拷贝 `SoftwareBitmap` 有望进一步降低首次整屏找字耗时。
 3. **神经 VAD 与声学回声消除（AEC）**：现行频带能量比 VAD 胜在零依赖低开销，但在高频机械键盘连击或扬声器外放场景下仍可引入 `sherpa-onnx` 内置 **Silero VAD ONNX** 与 AEC。
-4. **活动窗口 ROI 与细节校准**：进一步优化活动窗口 ROI 优先级、为高频单字确认按钮（如“是/否/好”）补充精确白名单，并结合真机 P95/P99 推理耗时微调 `PREVIEW_INFLIGHT_GRACE_S` 与稳态噪声阈值。
+4. **图标定位与打包分发（v3.0 P0.5 规划）**：活动窗口 ROI 优先、单字确认白名单（`是/否/好`）、裸盲点路由与闪烁文字 Early-Exit 补帧已在 `v3.0.0-p0` 落地；下一步计划补齐裸盲点同音词纠偏（如 `单击/单机`）、游戏弹窗图形图标（`✓`/`×`）轻量模板匹配，以及免 Python 独立安装包。
 
 ---
 
