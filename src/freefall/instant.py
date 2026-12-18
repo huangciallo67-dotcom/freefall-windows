@@ -47,7 +47,7 @@ _POLITE = re.compile(
 _CN_MULTI_STEP = re.compile(r"(然后|并且|并|再|接着|搜索|查找|输入|点击|点一下|发给|发送|告诉|看看|里面|里的|里的那个)")
 _CN_OPEN = re.compile(r"^(?:打开|启动|开启|运行|切到|切换到|呼出)\s*(.+)$")
 _CN_CLICK_TEXT = re.compile(
-    r"^(?:(双击|右键|右击)\s*(?:点击|点一下|点开(?!始)|点)?|(?:点击|点一下|点开(?!始)|点|按下|按一下|选择|选一下|选中|进入))\s*(.+)$"
+    r"^(?:(双击|右键|右击)\s*(?:点击|点一下|点开(?!始)|点)?|(?:单击|点击|点一下|点开(?!始)|点|按下|按一下|选择|选一下|选中|进入))\s*(.+)$"
 )
 _CN_SCROLL = re.compile(r"^(?:向|往)?(上|下)(?:滚|滚动|滑|滑动|翻|翻页)(?:一下|一点|一点点|多一点|很多|(\d{1,2})\s*(?:次|下|格|行))?$")
 _CN_WAIT = re.compile(r"^(?:等待|等一下|等|停顿|暂停|隔)\s*(\d+(?:\.\d+)?|[一二两三四五六七八九十])\s*(?:秒钟|秒|s|sec)?$", re.I)
@@ -75,7 +75,7 @@ class InstantError(ValueError):
 
 @dataclass(frozen=True)
 class Intent:
-    kind: str  # open | scroll | press | click | type | repeat
+    kind: str  # open | scroll | press | click | blind_click | type | repeat
     text: str = ""  # open: the name; type: the text
     keys: tuple[str, ...] = ()
     dx: int = 0
@@ -125,6 +125,16 @@ def _quoted(s: str) -> str | None:
     return None
 
 
+# Bare 点击 is a final intent too, but remains pending during preview.
+_BLIND_CLICKS = {
+    "点击": Intent("blind_click"),
+    "单击": Intent("blind_click"),
+    "点一下": Intent("blind_click"),
+    "双击": Intent("blind_click", count=2),
+    "右键": Intent("blind_click", button="right"),
+}
+
+
 def match(text: str, *, last_scroll: tuple[float, int, int] | None = None, now: float | None = None) -> Intent | None:
     """The instant command `text` asks for, or None (send it to the model).
 
@@ -136,6 +146,8 @@ def match(text: str, *, last_scroll: tuple[float, int, int] | None = None, now: 
     s = _clean(text)
     if not s:
         return None
+    if s in _BLIND_CLICKS:
+        return _BLIND_CLICKS[s]
     if s in _WINDOW_ACTIONS:
         return Intent("window_action", text=_WINDOW_ACTIONS[s])
     low = s.lower()
@@ -330,11 +342,11 @@ def match(text: str, *, last_scroll: tuple[float, int, int] | None = None, now: 
     }
     if s in cn_shortcuts:
         return Intent("press", keys=cn_shortcuts[s])
-    if s in {"点击", "点一下", "左键", "按一下"}:
+    if s in {"左键", "按一下"}:
         return Intent("click")
-    if s in {"双击", "双击一下", "点两下"}:
+    if s in {"双击一下", "点两下"}:
         return Intent("click", count=2)
-    if s in {"右键", "右击", "点右键"}:
+    if s in {"右击", "点右键"}:
         return Intent("click", button="right")
     if _CN_REPEAT.match(s) and last_scroll is not None and now is not None:
         t, dx, dy = last_scroll
@@ -414,10 +426,18 @@ def is_pending_verb_prefix(text: str) -> bool:
     """Check both forms because cleaning can remove a standalone polite prefix."""
     if not isinstance(text, str):
         return False
+    from .voice_win import is_stop_voice_command
+
+    parts = split_chinese_chain(text)
+    if parts:
+        text = parts[-1]
+    cleaned = _clean(text)
+    if is_stop_voice_command(text) or (cleaned in _BLIND_CLICKS and cleaned != "点击"):
+        return False
     compact_raw = _COMMAND_SEPARATORS.sub("", text)
     if not compact_raw:
         return False
-    cleaned_compact = _COMMAND_SEPARATORS.sub("", _clean(text))
+    cleaned_compact = _COMMAND_SEPARATORS.sub("", cleaned)
     return any(
         phrase in INCOMPLETE_PREFIXES or any(
             phrase.endswith(filler) and phrase.removesuffix(filler) in INCOMPLETE_PREFIXES
@@ -439,7 +459,7 @@ def is_complete_fast_command(text: str) -> bool:
     if intent.kind in {"click_text", "open", "type"}:
         target = re.sub(r"[\s。！？，,；;：:、.!?]+", "", intent.text)
         return len(target) >= 2 and target not in INCOMPLETE_PREFIXES and target not in _BARE_FILLER_TARGETS
-    return intent.kind in {"press", "scroll", "wait", "open_drive", "window_action"}
+    return intent.kind in {"blind_click", "press", "scroll", "wait", "open_drive", "window_action"}
 
 
 def _scaled(v: int, k: float) -> int:
@@ -454,8 +474,8 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
 
     `pointer` is the user's pointer in that frame's pixels, or None when it
     is unknown or outside the frame. Scrolls land at the pointer when known
-    (the pointer then does not jump), else at the frame centre. A click
-    needs the pointer.
+    (the pointer then does not jump), else at the frame centre. Pointer clicks need a pointer.
+    Blind clicks use the frame centre here and the physical client centre on Windows.
     """
     if width <= 0 or height <= 0:
         raise InstantError("no screen frame yet")
@@ -473,8 +493,10 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
         return ["type " + quote(intent.text)]
     if k == "open":
         return ["open " + quote(intent.text)]
-    if k == "click":
-        if pointer is None:
+    if k in {"click", "blind_click"}:
+        if k == "blind_click":
+            x, y = width // 2, height // 2
+        elif pointer is None:
             raise InstantError("Point at what to click, then hold the talk keys and say “click”: "
                                "the pointer is not over the screen Freefall sees.")
         if intent.count == 2:

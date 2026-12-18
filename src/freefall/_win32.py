@@ -447,6 +447,28 @@ def inspect_foreground_window() -> ForegroundWindowInfo:
     return ForegroundWindowInfo(hwnd, root, name, root_name, pid, title.value, blocked, reason)
 
 
+def get_blind_click_point() -> tuple[int, int]:
+    """Physical client centre, falling back only for an unusable foreground."""
+    from .capture.displays import pick_display
+
+    ensure_dpi_aware()
+    info = inspect_foreground_window()
+    # OUR_TAG tags injected events. inspect_foreground_window identifies our HWND by PID.
+    if info.hwnd and info.safe and not ({info.class_name, info.root_class_name} & PROTECTED_SHELL_CLASSES):
+        api = _window_api()
+        api.IsIconic.argtypes = [wintypes.HWND]
+        api.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        api.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        rect = wintypes.RECT()
+        if not api.IsIconic(info.hwnd) and api.GetClientRect(info.hwnd, ctypes.byref(rect)):
+            if rect.right > rect.left and rect.bottom > rect.top:
+                point = wintypes.POINT((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+                if api.ClientToScreen(info.hwnd, ctypes.byref(point)):
+                    return point.x, point.y
+    main = pick_display(1)
+    return int(main.x + main.width_pt // 2), int(main.y + main.height_pt // 2)
+
+
 def send_window_hotkey(keys: list[str]) -> None:
     from .act.events import OSEvent
     from .act.windows import WindowsBackend

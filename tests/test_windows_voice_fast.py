@@ -147,11 +147,18 @@ def test_pause_after_open_050s_extends_to_750ms_and_resets(monkeypatch):
     assert result.metrics.tail_wait_ms == (260 if result.metrics.early_stopped else 420)
 
 
-PREFIXES = "打开 启动 运行 点击 点 点一下 双击 右键 输入 打字 搜索 查找 关闭 关掉 切换 切换到 点开 右击 按一下 开启 帮我 请 然后 右键点击 双击点击".split()
+PREFIXES = "打开 启动 运行 点击 点 输入 打字 搜索 查找 关闭 关掉 切换 切换到 点开 右击 按一下 开启 帮我 请 然后 右键点击 双击点击".split()
 WHITELIST = "回车 返回 下滑 复制 粘贴 搜索框 打开微信".split()
 
 
-@pytest.mark.parametrize("text", PREFIXES + ["请打开。", "帮我点一下吧", " 查找？ ", "打开一下", "点击这个",
+# P0-1：独立盲点指令已完整，无需等待目标词。
+@pytest.mark.parametrize("text", ["点一下", "双击", "右键", "帮我点一下吧"])
+def test_complete_blind_click_commands(text):
+    assert instant.is_pending_verb_prefix(text) is False
+    assert instant.is_complete_fast_command(text) is True
+
+
+@pytest.mark.parametrize("text", PREFIXES + ["请打开。", " 查找？ ", "打开一下", "点击这个",
                                            "帮我打开一下"] + WHITELIST)
 def test_incomplete_prefixes_and_whitelist_matrix(text):
     if text in PREFIXES:

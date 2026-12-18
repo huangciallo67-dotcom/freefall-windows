@@ -145,6 +145,7 @@ class FreefallWindowsApp:
 
         self.ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.running = False
+        self._voice_generation = 0
         self.killswitch: KillSwitch | None = None
         self.expanded = False
         self.topmost = True
@@ -705,6 +706,7 @@ class FreefallWindowsApp:
             return
         # Direct in-app microphone capture (WarmMicStream + SenseVoice local ONNX / offline SAPI fallback):
         # works in Administrator mode and never steals focus from games!
+        self._voice_generation += 1
         self._voice_listening = True
         self._voice_last_level_t = 0.0
         self._last_voice_metrics = None
@@ -852,6 +854,7 @@ class FreefallWindowsApp:
 
         ks = KillSwitch() if chosen == "screen" else None
         self.killswitch = ks
+        generation = self._voice_generation
         try:
             rx = float(self.root.winfo_rootx())
             ry = float(self.root.winfo_rooty())
@@ -873,6 +876,7 @@ class FreefallWindowsApp:
                     auto_send_agy_ui=self.agy_autosend_var.get(),
                     on_log=lambda line: self.ui_queue.put(("log", (f"  | {line}\n", "meta"))),
                     killswitch=ks,
+                    voice_cancelled=lambda: generation != self._voice_generation,
                     exclude_rect=exclude_rect,
                 )
             except Exception as exc:

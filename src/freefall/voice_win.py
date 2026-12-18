@@ -496,7 +496,7 @@ class LocalVoiceEngine:
         mic = WarmMicStream() if owned else warm_stream
         pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="voice-preview") if speculate else None
         future = candidate = None
-        silence = streak = last_voice = voiced_ms = 0
+        tail_ms = silence = streak = last_voice = voiced_ms = 0
         voice_rev = last_preview_voice_ms = 0
         last_pause_preview_voice_ms = submitted_rev = -1
         preview_seq = last_applied_seq = submitted_seq = 0
@@ -581,12 +581,15 @@ class LocalVoiceEngine:
                 if voiced:
                     last_voice = len(frames)
                     silence = 0
+                else:
+                    silence += CHUNK_MS
+                # Keep weak frames for decoding without moving the fast/pending endpoint.
+                tail_ms = 0 if strong_voiced else tail_ms + CHUNK_MS
+                if strong_voiced:
                     voice_rev += 1
                     voiced_ms += CHUNK_MS
                     early_stop_text = base_crossing_t = None
                     candidate = None
-                else:
-                    silence += CHUNK_MS
                 speech_ms = (last_voice - lead) * CHUNK_MS
                 stats.update(speech_ms=speech_ms, tail_wait_ms=silence)
 
@@ -603,10 +606,12 @@ class LocalVoiceEngine:
                             # A stale prefix can extend a pause, but cannot authorize stopping.
                             if is_pending_verb_prefix(preview.text):
                                 pending_verb_active = True
+                                candidate = None
                             elif submitted_rev == voice_rev:
                                 pending_verb_active = False
+                                candidate = None
                                 try:
-                                    if matcher and matcher(preview.text) and is_complete_fast_command(preview.text):
+                                    if is_complete_fast_command(preview.text) and (not matcher or matcher(preview.text)):
                                         candidate = preview
                                         early_stop_text = preview.text
                                 except Exception:
@@ -614,7 +619,7 @@ class LocalVoiceEngine:
 
                 if pool and future is None:
                     new_voice = voiced_ms - last_preview_voice_ms >= PREVIEW_NEW_VOICE_MS
-                    pause_flush = (silence >= PREVIEW_SILENCE_MS and voiced_ms > 0
+                    pause_flush = (tail_ms >= PREVIEW_SILENCE_MS and voiced_ms > 0
                                    and last_pause_preview_voice_ms != voice_rev)
                     if new_voice or pause_flush:
                         preview_start = time.perf_counter()
@@ -629,10 +634,14 @@ class LocalVoiceEngine:
 
                 effective_end_s = (max(end_silence_s, pending_verb_end_silence_s)
                                    if pending_verb_active else end_silence_s)
-                if (candidate and early_stop_text and not pending_verb_active and speech_ms >= 220
-                        and silence >= early_stop_silence_s * 1000):
-                    stats["early_stopped"] = True
+                if (candidate and early_stop_text and not pending_verb_active
+                        and tail_ms >= early_stop_silence_s * 1000):
+                    stats.update(early_stopped=True, tail_wait_ms=tail_ms)
                     return candidate
+                # Bare 点击 gets the full 0.75 s continuation window even for short speech.
+                if pending_verb_active and tail_ms >= effective_end_s * 1000:
+                    stats["tail_wait_ms"] = tail_ms
+                    break
                 if speech_ms + silence >= max_record_s * 1000:
                     break
                 if silence >= effective_end_s * 1000 and speech_ms >= 300:

@@ -143,6 +143,14 @@ class OCRMatch:
                 round(self.x + self.width / 2), round(self.y + self.height / 2))
 
 
+CONFIRM_SINGLE_CHAR_WHITELIST = frozenset({"是", "否", "好"})
+
+
+def stretch_image_contrast(img: Image.Image) -> Image.Image:
+    """Stretch the last missed frame only. Flat channels are left unchanged."""
+    return ImageOps.autocontrast(img, cutoff=1)
+
+
 def compute_frame_hash(img: Image.Image | np.ndarray) -> str:
     if not isinstance(img, Image.Image):
         h, w = img.shape[:2]
@@ -159,6 +167,12 @@ class OCRFrameCache:
         self.max_entries = max_entries
         self._lock = threading.RLock()
         self._entries = OrderedDict()
+        self._generation = 0
+
+    @property
+    def generation(self):
+        with self._lock:
+            return self._generation
 
     def get(self, roi_key, tier, frame_hash) -> list[OCRBox] | None:
         key = (roi_key, tier, frame_hash)
@@ -173,9 +187,11 @@ class OCRFrameCache:
             self._entries.move_to_end(key)
             return list(boxes)
 
-    def put(self, roi_key, tier, frame_hash, boxes) -> None:
+    def put(self, roi_key, tier, frame_hash, boxes, *, generation=None) -> None:
         key = (roi_key, tier, frame_hash)
         with self._lock:
+            if generation is not None and generation != self._generation:
+                return  # A click cleared the cache while recognition was in flight.
             self._entries[key] = (time.monotonic() + self.ttl_s, tuple(boxes))
             self._entries.move_to_end(key)
             while len(self._entries) > self.max_entries:
@@ -183,6 +199,7 @@ class OCRFrameCache:
 
     def clear(self) -> None:
         with self._lock:
+            self._generation += 1
             self._entries.clear()
 
 
@@ -314,6 +331,14 @@ def match_ocr_boxes(target: str, boxes: list[OCRBox], *, min_score: float = 0.72
                 return
         best = OCRMatch(target, box.text, round(score, 3), cx, cy, max(1, x2 - x1),
                         max(1, y2 - y1), kind, tier or box.tier, elapsed_ms)
+
+    # Confirmation characters must occupy their own button, never a substring.
+    if q in CONFIRM_SINGLE_CHAR_WHITELIST:
+        for box in boxes:
+            raw = box.text.strip()
+            if len(raw) <= 4 and raw.strip("[]()（）【】").strip() == q:
+                consider(box, box.bbox, "exact", 1.0)
+        return best
 
     candidates = stitch_wide_kerning_lines(boxes) if allow_stitch else boxes
     for box in candidates:
@@ -564,7 +589,7 @@ def find_text_on_image(
     focus_rect: tuple[float, float, float, float] | None = None,
     bypass_cache: bool = False,
 ) -> OCRMatch | None:
-    """Search active WinRT, full WinRT, fast RapidOCR, then enhanced RapidOCR."""
+    """Exhaust the active window before searching the full frame."""
     if sys.platform != "win32" or not _normalize(query):
         return None
     started = time.perf_counter()
@@ -578,24 +603,27 @@ def find_text_on_image(
 
     passes = []
     if focus != full:
-        passes.append(("winrt_roi", focus, 1600))
-    passes.extend([("winrt_full", full, 1600),
-                   ("rapid_fast", focus, 1024 if focus != full else 1280),
-                   ("rapid_high", focus, 1600)])
+        passes.extend([("winrt_roi", focus, 1600), ("rapid_fast", focus, 1024),
+                       ("rapid_high", focus, 1600)])
+    passes.extend([("winrt_full", full, 1600), ("rapid_fast", full, 1280),
+                   ("rapid_high", full, 1600)])
+    generation = _OCR_CACHE.generation
     regions = {}
     for tier, roi, limit in passes:
         if roi not in regions:
             region = img if roi == full else img.crop(roi)
             regions[roi] = region, compute_frame_hash(region)
         region, digest = regions[roi]
-        boxes = None if bypass_cache else _OCR_CACHE.get(roi, tier, digest)
+        # Isolate even empty full-screen passes by focus and exclusion.
+        key = (roi, focus_rect, exclude_rect)
+        boxes = None if bypass_cache else _OCR_CACHE.get(key, tier, digest)
         cached = boxes is not None
         if not cached:
             try:
                 boxes = _read_region(region, roi, tier, limit)
             except Exception:
                 continue  # A missing language pack or runtime need not disable other tiers.
-            _OCR_CACHE.put(roi, tier, digest, boxes)
+            _OCR_CACHE.put(key, tier, digest, boxes, generation=generation)
         hit = match_ocr_boxes(query, boxes, min_score=min_score, exclude_rect=exclude_rect, tier=tier)
         if hit:
             return replace(hit, elapsed_ms=(time.perf_counter() - started) * 1000, cache_hit=cached)

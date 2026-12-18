@@ -20,9 +20,11 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .. import instant
 from ..app_index import resolve_app_target
@@ -34,6 +36,8 @@ CLICK_HOLD_MS = 18
 CLICK_POST_MS = 15
 MULTI_STEP_GAP_MS = 120
 WAIT_POLL_MS = 120
+OCR_RESCAN_MAX_RETRIES = 4
+OCR_RESCAN_INTERVAL_MS = 260
 
 
 def _delay(name: str, default_ms: int) -> float:
@@ -65,6 +69,70 @@ async def _async_interruptible_sleep(seconds: float, abort_event=None) -> bool:
             return False
         await asyncio.sleep(min(0.01, remaining))
     return True
+
+
+class _ClickGuard:
+    """Latch cancellation so even a transient observed switch invalidates the frame."""
+
+    def __init__(self, switch, voice_cancelled):
+        from .._win32 import inspect_foreground_window
+
+        self.switch = switch
+        self.voice_cancelled = voice_cancelled
+        self.inspect = inspect_foreground_window
+        self.initial_hwnd = self.inspect().hwnd
+        self.cancelled = False
+        self.target_hwnd = None
+
+    def allow_hwnd(self, hwnd):
+        self.target_hwnd = hwnd or None
+
+    @property
+    def stopped(self):
+        if self.cancelled or self.switch.stopped or (self.voice_cancelled and self.voice_cancelled()):
+            self.cancelled = True
+        else:
+            current = self.inspect().hwnd
+            if current != self.initial_hwnd:
+                if self.target_hwnd and current == self.target_hwnd:
+                    self.initial_hwnd = current
+                    self.target_hwnd = None
+                else:
+                    self.cancelled = True
+        return self.cancelled
+
+
+async def _post_click(executor, guard, x, y, button, count):
+    from .._win32 import get_double_click_interval_ms
+    from ..act.events import OSEvent
+    from ..capture.ocr_win import clear_ocr_cache
+
+    wb = executor.backend
+    if guard.stopped:
+        return False
+    wb.post(OSEvent(kind="mouse_move", x=x, y=y))
+    if await _async_interruptible_sleep(_delay("CLICK_MOVE", CLICK_MOVE_SETTLE_MS), guard):
+        return False
+    hold = _delay("CLICK_HOLD", CLICK_HOLD_MS)
+    for index in range(count):
+        if guard.stopped:
+            return False
+        executor.held.button = button
+        wb.post(OSEvent(kind="mouse_down", x=x, y=y, button=button, reposition=False))
+        if await _async_interruptible_sleep(hold, guard):
+            clear_ocr_cache()
+            return False  # Outer finally releases the held button.
+        wb.post(OSEvent(kind="mouse_up", x=x, y=y, button=button, reposition=False))
+        executor.held.button = None
+        clear_ocr_cache()
+        if index + 1 < count:
+            # The down-to-down budget includes the first press.
+            delay = max(0.0, get_double_click_interval_ms() * 0.8 / 1000 - hold)
+        else:
+            delay = _delay("CLICK_POST", CLICK_POST_MS)
+        if await _async_interruptible_sleep(delay, guard):
+            return False
+    return not guard.stopped
 
 
 _COMMON_WIN_FOLDERS: dict[str, Path] = {
@@ -863,8 +931,12 @@ class TriAgentController:
         killswitch=None,
         exclude_rect: tuple[float, float, float, float] | None = None,
         ocr_wait_s: float = 0.0,
+        voice_cancelled: Callable[[], bool] | None = None,
     ) -> AgentResult:
-        """Run 1ms local instant command when matched, else Freefall's real Codex screen-seeing loop."""
+        """Run local commands before the vision loop.
+
+        Positive ocr_wait_s replaces the four-rescan cap with a polling deadline.
+        """
         from ..act.backend import make_input_backend
         from ..act.executor import Executor
         from ..act.interrupt import UserInputMonitor
@@ -919,6 +991,7 @@ class TriAgentController:
                     on_log=on_log,
                     killswitch=ks_chain,
                     exclude_rect=exclude_rect,
+                    voice_cancelled=voice_cancelled,
                     ocr_wait_s=12.0 if idx > 1 else 0.0,
                 )
                 step_outputs.append(f"[{idx}/{len(chain_steps)}] {step_text}: {step_res.output or step_res.error}")
@@ -966,6 +1039,42 @@ class TriAgentController:
                 output=message if ok else "", error=None if ok else message, meta=meta,
                 duration_sec=round(time.perf_counter() - started, 3),
             )
+
+        def aborted(channel="instant-local", model="instant"):
+            return AgentResult(
+                target="screen", ok=False, channel=channel, model=model,
+                error="急停、切窗或新语音已中止点击", meta={"cancelled": True},
+                duration_sec=round(time.perf_counter() - started, 3),
+            )
+
+        if intent and intent.kind == "blind_click":
+            if not live:
+                return local_result(True, f"[演练] {task}")
+            if sys.platform != "win32":
+                return local_result(False, "盲点点击仅支持 Windows")
+            from .._win32 import get_blind_click_point, inspect_window_at
+
+            guard = _ClickGuard(killswitch or KillSwitch(), voice_cancelled)
+            executor = Executor(make_input_backend(live=True), SessionClock(), guard.switch, live=True)
+            try:
+                if guard.stopped:
+                    return aborted()
+                x, y = get_blind_click_point()
+                if guard.stopped:
+                    return aborted()
+                info = inspect_window_at(x, y)
+                if guard.stopped:
+                    return aborted()
+                if info.get("uipi_blocked"):
+                    return local_result(False, "UIPI 拦截了点击", uipi_blocked=True)
+                if info.get("self_window") or info.get("pid") == os.getpid():
+                    return local_result(False, "已阻止点击 Freefall 自身窗口", self_window=True)
+                guard.allow_hwnd(info.get("hwnd"))
+                if not await _post_click(executor, guard, x, y, intent.button, intent.count):
+                    return aborted()
+                return local_result(True, f"已执行{task} @ ({x}, {y})", x=x, y=y, clicks=intent.count)
+            finally:
+                executor.release_all()
 
         if intent and intent.kind == "window_action":
             if not live:
@@ -1079,175 +1188,163 @@ class TriAgentController:
                 labels = list(dict.fromkeys(labels))
                 if sys.platform == "win32":
                     from .._win32 import get_active_target_window_rect
-                    from ..capture.ocr_win import clear_ocr_cache, find_text_on_image
+                    from ..capture.ocr_win import find_text_on_image, stretch_image_contrast
 
-                    display = pick_display(0)
-                    cap_backend = make_backend("mss")
-                    # Capture at FULL native display resolution so Chinese game/UI fonts stay razor-sharp for OCR
-                    native_edge = max(int(display.width_pt), int(display.height_pt), 1920)
-                    img = cap_backend.grab(display, native_edge)
-                    sx_scale = img.width / max(1.0, display.width_pt)
-                    sy_scale = img.height / max(1.0, display.height_pt)
-                    img_exclude = None
-                    if exclude_rect is not None:
-                        ex1, ey1, ex2, ey2 = exclude_rect
-                        img_exclude = (
-                            (ex1 - display.x) * sx_scale,
-                            (ey1 - display.y) * sy_scale,
-                            (ex2 - display.x) * sx_scale,
-                            (ey2 - display.y) * sy_scale,
-                        )
-                    fg_rect = get_active_target_window_rect()
-                    img_focus = None
-                    if fg_rect is not None:
-                        fx1, fy1, fx2, fy2 = fg_rect
-                        img_focus = (
-                            (fx1 - display.x) * sx_scale,
-                            (fy1 - display.y) * sy_scale,
-                            (fx2 - display.x) * sx_scale,
-                            (fy2 - display.y) * sy_scale,
-                        )
-                    emit(f"🔍 本地极速找字：「{target_label}」...")
-                    ks_ocr = killswitch or KillSwitch()
-                    hit = None
-                    ocr_deadline = time.monotonic() + max(0.0, ocr_wait_s)
-                    attempt = 0
+                    guard = _ClickGuard(killswitch or KillSwitch(), voice_cancelled)
+                    executor = Executor(make_input_backend(live=live), SessionClock(), guard.switch, live=live)
+                    ocr_aborted = partial(aborted, "instant-ocr", "windows-ocr (zh-CN)")
+                    # asyncio.run waits for its default pool even after cancellation.
+                    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="screen-ocr")
+                    try:
+                        if guard.stopped:
+                            return ocr_aborted()
 
-                    def aborted():
-                        return AgentResult(
-                            target="screen", ok=False, channel="instant-ocr",
-                            model="windows-ocr (zh-CN)", error="已由用户急停中止",
-                            duration_sec=round(time.perf_counter() - started, 2),
-                        )
-
-                    while True:
-                        if ks_ocr.stopped:
-                            return aborted()
-                        if attempt > 0:
-                            img = cap_backend.grab(display, native_edge)
-                        try:
-                            for index, label in enumerate(labels):
-                                if ks_ocr.stopped:
-                                    return aborted()
-                                ocr_task = asyncio.create_task(
-                                    asyncio.to_thread(
-                                        find_text_on_image,
-                                        img,
-                                        label,
-                                        exclude_rect=img_exclude,
-                                        focus_rect=img_focus,
-                                        bypass_cache=(attempt > 0 and index == 0),
-                                    )
+                        display = pick_display(0)
+                        cap_backend = make_backend("mss")
+                        # Capture at FULL native display resolution so Chinese game/UI fonts stay razor-sharp for OCR
+                        native_edge = max(int(display.width_pt), int(display.height_pt), 1920)
+                        img = cap_backend.grab(display, native_edge)
+                        sx_scale = img.width / max(1.0, display.width_pt)
+                        sy_scale = img.height / max(1.0, display.height_pt)
+                        img_exclude = None
+                        if exclude_rect is not None:
+                            ex1, ey1, ex2, ey2 = exclude_rect
+                            img_exclude = (
+                                (ex1 - display.x) * sx_scale,
+                                (ey1 - display.y) * sy_scale,
+                                (ex2 - display.x) * sx_scale,
+                                (ey2 - display.y) * sy_scale,
+                            )
+                        fg_rect = get_active_target_window_rect()
+                        img_focus = None
+                        if fg_rect is not None:
+                            fx1, fy1, fx2, fy2 = fg_rect
+                            img_focus = (
+                                (fx1 - display.x) * sx_scale,
+                                (fy1 - display.y) * sy_scale,
+                                (fx2 - display.x) * sx_scale,
+                                (fy2 - display.y) * sy_scale,
+                            )
+                        if guard.stopped:
+                            return ocr_aborted()
+                        emit(f"🔍 本地极速找字：「{target_label}」...")
+                        hit = None
+                        ocr_deadline = time.monotonic() + ocr_wait_s if ocr_wait_s > 0 else None
+                        attempt = 0
+                        stretched = ocr_failed = False
+                        while True:
+                            for label in labels:
+                                if guard.stopped:
+                                    return ocr_aborted()
+                                recognize = partial(
+                                    find_text_on_image, img, label, exclude_rect=img_exclude,
+                                    focus_rect=img_focus, bypass_cache=attempt > 0,
                                 )
-                                while not ocr_task.done():
-                                    if ks_ocr.stopped:
-                                        return aborted()
-                                    try:
-                                        await asyncio.wait_for(asyncio.shield(ocr_task), timeout=0.015)
-                                    except asyncio.TimeoutError:
-                                        continue
-                                hit = ocr_task.result()
+                                future = asyncio.get_running_loop().run_in_executor(pool, recognize)
+                                while not future.done():
+                                    if guard.stopped:
+                                        future.cancel()
+                                        return ocr_aborted()
+                                    await asyncio.wait([future], timeout=0.015)
+                                if guard.stopped:
+                                    if not future.cancelled():
+                                        future.exception()  # Discard a late failure as well as a late hit.
+                                    return ocr_aborted()
+                                try:
+                                    hit = future.result()
+                                except Exception as ocr_exc:
+                                    emit(f"本地 OCR 暂不可用({ocr_exc})，回退 Codex 视觉")
+                                    ocr_failed = True
+                                    break
                                 if hit is not None:
                                     break
-                        except Exception as ocr_exc:
-                            hit = None
-                            emit(f"本地 OCR 暂不可用({ocr_exc})，回退 Codex 视觉")
-                            break
-                        if hit is not None or time.monotonic() >= ocr_deadline:
-                            break
-                        attempt += 1
-                        if attempt == 1:
-                            emit(f"⏳ 等待画面出现「{target_label}」（最多 {int(ocr_wait_s)}s，按急停可随时取消）...")
-                        if await _async_interruptible_sleep(_delay("WAIT_POLL", WAIT_POLL_MS), ks_ocr):
-                            return aborted()
-                    if ks_ocr.stopped:
-                        return aborted()
-                    if hit is not None:
-                        sx = display.x + hit.x * (display.width_pt / max(1, img.width))
-                        sy = display.y + hit.y * (display.height_pt / max(1, img.height))
-                        meta = {
-                            "ocr": True, "x": int(sx), "y": int(sy), "matched": hit.matched_text,
-                            "ocr_ms": getattr(hit, "elapsed_ms", 0.0), "click_ms": 0.0,
-                            "tier": getattr(hit, "tier", ""), "cache_hit": getattr(hit, "cache_hit", False),
-                        }
-                        if not live:
+                            if hit is not None or ocr_failed or stretched:
+                                break
+                            if guard.stopped:
+                                return ocr_aborted()
+                            delay = OCR_RESCAN_INTERVAL_MS / 1000
+                            if ocr_deadline is not None:
+                                delay = min(delay, ocr_deadline - time.monotonic())
+                            elif attempt >= OCR_RESCAN_MAX_RETRIES:
+                                delay = 0
+                            attempt += 1
+                            if delay <= 0:
+                                img = stretch_image_contrast(img)
+                                stretched = True
+                            else:
+                                if await _async_interruptible_sleep(delay, guard):
+                                    return ocr_aborted()
+                                img = cap_backend.grab(display, native_edge)
+                        if guard.stopped:
+                            return ocr_aborted()
+                        if hit is not None:
+                            sx = display.x + hit.x * (display.width_pt / max(1, img.width))
+                            sy = display.y + hit.y * (display.height_pt / max(1, img.height))
+                            meta = {
+                                "ocr": True, "x": int(sx), "y": int(sy), "matched": hit.matched_text,
+                                "ocr_ms": getattr(hit, "elapsed_ms", 0.0), "click_ms": 0.0,
+                                "tier": getattr(hit, "tier", ""), "cache_hit": getattr(hit, "cache_hit", False),
+                            }
+                            if not live:
+                                return AgentResult(
+                                    target="screen",
+                                    ok=True,
+                                    channel="instant-ocr",
+                                    model="windows-ocr (zh-CN)",
+                                    output=f"[演练] OCR 已命中「{hit.matched_text}」(匹配度 {hit.score}) @ ({int(sx)}, {int(sy)})",
+                                    duration_sec=round(time.perf_counter() - started, 3),
+                                    meta=meta,
+                                )
+                            from .._win32 import focus_window_at, inspect_window_at
+
+                            win_info = inspect_window_at(sx, sy)
+                            if guard.stopped:
+                                return ocr_aborted()
+                            if win_info.get("uipi_blocked"):
+                                win_title = win_info.get("title") or "目标窗口"
+                                return AgentResult(
+                                    target="screen",
+                                    ok=False,
+                                    channel="instant-ocr-uipi",
+                                    model="windows-ocr (zh-CN)",
+                                    error=(
+                                        f"已找到「{hit.matched_text}」@ ({int(sx)}, {int(sy)})，但「{win_title}」正在以管理员权限运行，"
+                                        "Windows 安全隔离（UIPI）拦截了点击。请点右上角【🛡️ 管理员重启】或双击「Freefall-Windows-管理员.bat」启动。"
+                                    ),
+                                    duration_sec=round(time.perf_counter() - started, 3),
+                                    meta={**meta, "uipi_blocked": True, "target_window": win_title},
+                                )
+
+                            # Activate target window (game/launcher) first so the first click isn't eaten by focus activation
+                            from .._win32 import decide_click_count_at
+
+                            decision = decide_click_count_at(
+                                round(sx), round(sy), requested_count=click_count, smart_double=smart,
+                            )
+                            click_count = decision.click_count
+                            meta["click_reason"] = decision.reason
+                            click_started = time.perf_counter()
+                            if guard.stopped:
+                                return ocr_aborted()
+                            guard.allow_hwnd(win_info.get("hwnd"))
+                            focus_window_at(sx, sy)
+                            if not await _post_click(executor, guard, sx, sy, click_button, click_count):
+                                return ocr_aborted()
+                            meta["click_ms"] = (time.perf_counter() - click_started) * 1000
                             return AgentResult(
                                 target="screen",
                                 ok=True,
                                 channel="instant-ocr",
                                 model="windows-ocr (zh-CN)",
-                                output=f"[演练] OCR 已命中「{hit.matched_text}」(匹配度 {hit.score}) @ ({int(sx)}, {int(sy)})",
+                                output=f"已极速{'双击' if click_count == 2 else '点击'}「{hit.matched_text}」@ ({int(sx)}, {int(sy)})",
                                 duration_sec=round(time.perf_counter() - started, 3),
-                                meta=meta,
+                                meta={**meta, "clicks": click_count},
                             )
-                        from .._win32 import focus_window_at, inspect_window_at
-                        from ..act.events import OSEvent
-
-                        win_info = inspect_window_at(sx, sy)
-                        if win_info.get("uipi_blocked"):
-                            win_title = win_info.get("title") or "目标窗口"
-                            return AgentResult(
-                                target="screen",
-                                ok=False,
-                                channel="instant-ocr-uipi",
-                                model="windows-ocr (zh-CN)",
-                                error=(
-                                    f"已找到「{hit.matched_text}」@ ({int(sx)}, {int(sy)})，但「{win_title}」正在以管理员权限运行，"
-                                    "Windows 安全隔离（UIPI）拦截了点击。请点右上角【🛡️ 管理员重启】或双击「Freefall-Windows-管理员.bat」启动。"
-                                ),
-                                duration_sec=round(time.perf_counter() - started, 3),
-                                meta={**meta, "uipi_blocked": True, "target_window": win_title},
-                            )
-
-                        # Activate target window (game/launcher) first so the first click isn't eaten by focus activation
-                        from .._win32 import decide_click_count_at, get_double_click_interval_ms
-
-                        decision = decide_click_count_at(
-                            round(sx), round(sy), requested_count=click_count, smart_double=smart,
-                        )
-                        click_count = decision.click_count
-                        meta["click_reason"] = decision.reason
-                        click_started = time.perf_counter()
-                        settle = _delay("CLICK_MOVE", CLICK_MOVE_SETTLE_MS)
-                        hold = _delay("CLICK_HOLD", CLICK_HOLD_MS)
-                        post = _delay("CLICK_POST", CLICK_POST_MS)
-                        if ks_ocr.stopped:
-                            return aborted()
-                        focus_window_at(sx, sy)
-                        wb = make_input_backend(live=True)
-                        wb.post(OSEvent(kind="mouse_move", x=sx, y=sy))
-                        if await _async_interruptible_sleep(settle, ks_ocr):
-                            return aborted()
-                        for index in range(click_count):
-                            if ks_ocr.stopped:
-                                return aborted()
-                            pressed = False
-                            try:
-                                wb.post(OSEvent(kind="mouse_down", x=sx, y=sy, button=click_button, reposition=False))
-                                pressed = True
-                                if await _async_interruptible_sleep(hold, ks_ocr):
-                                    return aborted()
-                            finally:
-                                if pressed:
-                                    try:
-                                        wb.post(OSEvent(kind="mouse_up", x=sx, y=sy, button=click_button, reposition=False))
-                                    except Exception:
-                                        pass
-                                clear_ocr_cache()
-                            delay = get_double_click_interval_ms() / 1000 if index + 1 < click_count else post
-                            if await _async_interruptible_sleep(delay, ks_ocr):
-                                return aborted()
-                        meta["click_ms"] = (time.perf_counter() - click_started) * 1000
-                        return AgentResult(
-                            target="screen",
-                            ok=True,
-                            channel="instant-ocr",
-                            model="windows-ocr (zh-CN)",
-                            output=f"已极速{'双击' if click_count == 2 else '点击'}「{hit.matched_text}」@ ({int(sx)}, {int(sy)})",
-                            duration_sec=round(time.perf_counter() - started, 3),
-                            meta={**meta, "clicks": click_count},
-                        )
-                    emit(f"本地 OCR 未在当前画面找到「{target_label}」，自动交由本地 Codex 视觉处理...")
+                        if not ocr_failed:
+                            emit(f"本地 OCR 未在当前画面找到「{target_label}」，自动交由本地 Codex 视觉处理...")
+                    finally:
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        executor.release_all()
 
             if intent is not None and intent.kind not in ("open", "click_text"):
                 display = pick_display(0)
@@ -1439,6 +1536,7 @@ class TriAgentController:
         killswitch=None,
         exclude_rect: tuple[float, float, float, float] | None = None,
         ocr_wait_s: float = 0.0,
+        voice_cancelled: Callable[[], bool] | None = None,
     ) -> AgentResult:
         chosen = classify_target(prompt) if target == "auto" else target.lower()
         if chosen == "codex":
@@ -1455,6 +1553,8 @@ class TriAgentController:
                     on_log=on_log,
                     killswitch=killswitch,
                     exclude_rect=exclude_rect,
+                    ocr_wait_s=ocr_wait_s,
+                    voice_cancelled=voice_cancelled,
                 )
             )
         return AgentResult(target=chosen, ok=False, error=f"未知目标: {chosen}")
