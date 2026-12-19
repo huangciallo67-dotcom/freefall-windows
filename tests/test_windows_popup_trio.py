@@ -5,6 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+
+pytest.importorskip("cv2")
 from PIL import Image, ImageDraw
 
 from freefall import instant
