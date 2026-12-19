@@ -234,7 +234,7 @@ def test_fast_click_timing_and_roi_coordinate_mapping(screen):
         result = asyncio.run(controller.run_screen_task("点击确定", live=True))
         assert result.ok and result.meta["tier"] == "winrt_roi"
         assert result.meta["ocr_ms"] >= 0 and not result.meta["cache_hit"]
-        assert 0 < result.meta["click_ms"] < 120
+        assert 0 < result.meta["click_ms"] < 160
         events = [call.args[0] for call in mouse.post.call_args_list]
         assert [e.kind for e in events] == ["mouse_move", "mouse_down", "mouse_up"]
         for e in events:

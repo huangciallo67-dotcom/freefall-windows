@@ -216,6 +216,8 @@ class WindowsBackend:
                 under = inspect_window_at(x, y)
                 if under.get("uipi_blocked"):
                     raise PermissionError("UIPI blocked mouse input")
+                if under.get("overlay"):
+                    raise InterruptedError("occluded")
                 expected = getattr(self, "expected_hwnd", None)
                 if not e.reposition and e.x is not None and e.y is not None:
                     if max(abs(x - e.x), abs(y - e.y)) > 6:

@@ -41,7 +41,7 @@ class SessionMemory:
 
     @property
     def pending_open(self) -> str:
-        """Only explicit local open misses can authorize a later automatic double click."""
+        """Only a local open or literal find miss authorizes a later double click."""
         turns = self.snapshot()
         return turns[-1].active_goal if turns and turns[-1].action_summary == "open_miss" else ""
 

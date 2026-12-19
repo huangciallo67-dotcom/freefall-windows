@@ -98,13 +98,32 @@ _WINDOW_ACTIONS = {
 }
 
 
+_DRIVE_HOMOPHONES: dict[str, str] = {
+    "西": "C", "系": "C", "希": "C", "吸": "C", "细": "C",
+    "地": "D", "第": "D", "低": "D", "弟": "D", "底": "D", "递": "D", "第一": "D",
+    "一": "E", "衣": "E", "医": "E", "意": "E", "易": "E", "亿": "E",
+    "爱夫": "F", "艾夫": "F", "艾芙": "F",
+    "鸡": "G", "机": "G", "基": "G", "记": "G", "计": "G",
+}
+_DRIVE_HOMOPHONE_PAT = "|".join(sorted(_DRIVE_HOMOPHONES, key=len, reverse=True))
+_DRIVE_LABEL_PREFIX = r"(?:新[家加][卷眷园院远]|本地磁盘|磁盘)"
+_DRIVE_RE = re.compile(
+    rf"([a-zA-Z])(?:盘|:[/\\]?)"
+    rf"|({_DRIVE_HOMOPHONE_PAT})盘"
+    rf"|{_DRIVE_LABEL_PREFIX}(?:\(([a-zA-Z]):?\)|([a-zA-Z]):?|({_DRIVE_HOMOPHONE_PAT}))盘?"
+)
+
+
 def extract_drive_letter(target: str) -> str | None:
     value = re.sub(r"\s+", "", unicodedata.normalize("NFKC", target))
     if value == "系统盘":
         value = os.environ.get("SystemDrive") or "C:"
         value = value[0] + "盘"
-    m = re.fullmatch(r"([a-zA-Z])(?:盘|:[\\/]?)|(?:新加卷|本地磁盘)(?:\(([a-zA-Z]):?\)|([a-zA-Z]):?)盘?", value)
-    return next(filter(None, m.groups())).upper() if m else None
+    m = _DRIVE_RE.fullmatch(value)
+    if not m:
+        return None
+    token = next(filter(None, m.groups()))
+    return _DRIVE_HOMOPHONES.get(token, token).upper()
 
 
 def _clean(text: str) -> str:
@@ -159,6 +178,20 @@ def is_continuation(text: str) -> bool:
     return _clean(text).startswith(("继续", "接着"))
 
 
+def explorer_find_label(text: str) -> str:
+    """Literal folder requests only. Leave Ctrl+F, UI references and plans alone."""
+    match = re.fullmatch(r"找(?:一下)?\s*([\w .-]+)", _clean(text))
+    if not match:
+        return ""
+    label = match[1].strip().removesuffix("文件夹").strip()
+    if (not 2 <= len(label) <= MAX_OPEN_CHARS or label in _BARE_FILLER_TARGETS
+            or label.startswith(("那个", "这个", "刚才", "上次", "一下", "找", "到"))
+            or label.endswith(("按钮", "控件", "选项", "图标", "菜单", "输入框"))
+            or _CN_MULTI_STEP.search(label)):
+        return ""
+    return label
+
+
 def needs_text_plan(text: str, *, has_active_goal: bool = False) -> bool:
     """Only explicit search / descriptive / referential language preempts a short label."""
     s = _clean(text)
@@ -187,7 +220,12 @@ def reject_pointer_phrase(text: str) -> bool:
 def defer_preview(text: str) -> bool:
     tail = (split_chinese_chain(text) or [text])[-1]
     word = _clean(tail)
-    return (_pending_word(tail) or reject_pointer_phrase(tail)
+    # A possessive phrase needs its noun. Extend the pause window even when
+    # the recognizer produces two or more characters after the verb.
+    possessive = re.fullmatch(
+        r"(?:打开|启动|开启|运行|进入|切到|切换到|点击|双击|单击|右击|选中|点|找|查找|搜索|关闭).+的",
+        _COMMAND_SEPARATORS.sub("", word))
+    return (bool(possessive) or _pending_word(tail) or reject_pointer_phrase(tail)
             or word in _POINTER_WORDS
             or word in {"单", "双", "右"} or bool(_CLICK.fullmatch(word)))
 
@@ -206,6 +244,8 @@ def match(text: str, *, is_final: bool = True,
         return None
     if re.fullmatch(r"esc(?:\s*(?:×|x|\*)\s*2|\s*esc)|急停|紧急停止", s, re.I):
         return Intent("stop")
+    if s.startswith("进") and (drive := extract_drive_letter(s.removeprefix("进"))):
+        return Intent("open_drive", text=drive)
     if s in _WINDOW_ACTIONS:
         return Intent("window_action", text=_WINDOW_ACTIONS[s])
     if sys.platform == "win32" and (popup := _POPUP_COMMANDS.get(s)):
@@ -496,6 +536,7 @@ INCOMPLETE_PREFIXES: frozenset[str] = frozenset({
 })
 _INCOMPLETE_PREFIXES = INCOMPLETE_PREFIXES
 _BARE_FILLER_TARGETS = frozenset({"一下", "下", "一个", "个", "这个", "那个"})
+_INCOMPLETE_DRIVE_PREFIXES = frozenset({"新加卷", "新家眷", "新家园", "新家院", "新家远", "新加院", "本地磁盘", "磁盘"})
 _COMMAND_SEPARATORS = re.compile(r"[\s。！？，,；;：:、.!?\"'《》「」『』()（）\[\]【】]+")
 
 
@@ -519,6 +560,8 @@ def _pending_word(text: str) -> bool:
     if not compact_raw:
         return False
     cleaned_compact = _COMMAND_SEPARATORS.sub("", cleaned)
+    if re.fullmatch(r"(?:打开|进入|启动|开启|运行|找(?:一下)?|查找|搜索)(?:[我你他她它]们?|自己)的", cleaned_compact):
+        return True
     return any(
         phrase in INCOMPLETE_PREFIXES or any(
             phrase.endswith(filler) and phrase.removesuffix(filler) in INCOMPLETE_PREFIXES
@@ -541,7 +584,8 @@ def is_complete_fast_command(text: str) -> bool:
         return False
     if intent.kind in {"click_text", "open", "type"}:
         target = re.sub(r"[\s。！？，,；;：:、.!?]+", "", intent.text)
-        return len(target) >= 2 and target not in INCOMPLETE_PREFIXES and target not in _BARE_FILLER_TARGETS
+        return (len(target) >= 2 and target not in INCOMPLETE_PREFIXES
+                and target not in _BARE_FILLER_TARGETS and target not in _INCOMPLETE_DRIVE_PREFIXES)
     return intent.kind in {"stop", "press", "scroll", "wait", "open_drive", "window_action",
                            "popup_edge", "popup_close", "safe_back"}
 

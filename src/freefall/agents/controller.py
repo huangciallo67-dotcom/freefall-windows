@@ -23,7 +23,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -447,6 +447,7 @@ class AgentResult:
 # ------------------------------------------------------------------ Win32 UI helpers
 def list_visible_windows() -> list[tuple[int, str]]:
     """Return [(hwnd, title), ...] for visible top-level Windows."""
+    from .._win32 import is_overlay_window
     if sys.platform != "win32":
         return []
     from ctypes import wintypes
@@ -468,7 +469,7 @@ def list_visible_windows() -> list[tuple[int, str]]:
         if not user32.IsWindowVisible(hwnd):
             return True
         length = user32.GetWindowTextLengthW(hwnd)
-        if length <= 0:
+        if length <= 0 or is_overlay_window(user32, hwnd):
             return True
         buf = ctypes.create_unicode_buffer(length + 1)
         user32.GetWindowTextW(hwnd, buf, length + 1)
@@ -701,6 +702,21 @@ def classify_target(task: str, *, has_active_goal: bool = False) -> str:
 
 
 # ------------------------------------------------------------------ Controller
+def _explorer_matches(view, goal, *, resume=False):
+    """Keep every duplicate unless exactly one name is in the main pane."""
+    from ..capture.ocr_win import explorer_label_boxes
+
+    matches = explorer_label_boxes(view.boxes, goal, allow_fuzzy=resume)
+    if len(matches) > 1:
+        left, _, right, _ = view.rect
+        # Absolute desktop pixels. The navigation pane stops growing on wide windows.
+        divider = left + min(260, 0.22 * (right - left))
+        main = [box for box in matches if (box.bbox[0] + box.bbox[2]) / 2 > divider]
+        if len(main) == 1:
+            return main
+    return matches
+
+
 class TriAgentController:
     """Controls local Codex CLI, Antigravity, and DeepSeek API from Freefall Windows."""
 
@@ -1071,7 +1087,8 @@ class TriAgentController:
         self.memory.clear()
         cancel_prefetch()
 
-    async def _run_text(self, task, epoch, live, switch, voice_cancelled, exclude_rect, drive=None, directory=None):
+    async def _run_text(self, task, epoch, live, switch, voice_cancelled, exclude_rect, drive=None,
+                        directory=None, on_log=None, find_target=None):
         import httpx
         from ..act.interrupt import UserInputMonitor
         from ..capture.ocr_win import invalidate_cache
@@ -1084,6 +1101,12 @@ class TriAgentController:
         search = re.match(r"^(?:搜索|查找|找一下|寻找|找找|找到|搜一下|找)(.+)", instant._clean(task))
         if search:
             goal = search[1].removesuffix("文件夹")
+        local_find = find_target is not None
+        if local_find:
+            from .._win32 import inspect_ocr_target
+
+            goal, info, underlying = find_target
+        local = resume or local_find
         actions = []
         title = ""
         monitor = None
@@ -1101,21 +1124,31 @@ class TriAgentController:
                 self.memory.clear(epoch=epoch)
             elif not resume and actions and live and status in {"pending", "max_steps"}:
                 remember()
-            return AgentResult(target="screen", channel="local-resume" if resume else "slow-text",
-                               model="windows-ocr" if resume else planner.model_name(), ok=ok,
+            return AgentResult(target="screen", channel="local-resume" if local else "slow-text",
+                               model="windows-ocr" if local else planner.model_name(), ok=ok,
                                output=message if ok else "", error=None if ok else message,
                                duration_sec=round(time.monotonic() - started, 3),
                                meta={"status": status, "steps": len(actions), **meta})
+
+        def remember_find_miss(*, timed_out=False):
+            if stopped():
+                raise InterruptedError
+            self.memory.record(task[:256], "open_miss", goal, info.title, epoch=epoch)
+            return finish("miss", f"未找到「{goal}」，切换目录后将继续查找。",
+                          active_goal=goal, timed_out=timed_out, ocr=True,
+                          ocr_ms=(time.monotonic() - started) * 1000)
 
         async def observe():
             if stopped():
                 raise InterruptedError
             if actions and await _async_interruptible_sleep(0.18, switch):
                 raise InterruptedError
-            return await planner.bounded(lambda: planner.observe(not actions, exclude_rect), stopped, 2.95)
+            return await planner.bounded(
+                lambda: planner.observe(not actions, exclude_rect, local_only=local, rapid_fallback=local_find),
+                stopped, 2.95)
 
         try:
-            if not resume and not planner.api_key():
+            if not local and not planner.api_key():
                 return finish("unconfigured", "未配置纯文本模型密钥，请设置 FREEFALL_SLOW_API_KEY 或 DEEPSEEK_API_KEY。")
             if live:
                 monitor = UserInputMonitor(switch, on_kill=self.cancel_session)
@@ -1156,19 +1189,70 @@ class TriAgentController:
                     if time.monotonic() >= deadline:
                         return finish("pending", "已请求打开目录，尚未确认目标窗口，未继续点击。")
                     await asyncio.sleep(0.04)
-            view = await observe()
+            if local_find:
+                if info.uipi_blocked:
+                    raise PermissionError
+                if not info.safe:
+                    raise planner.UnsafeWindow
+                try:
+                    if underlying:
+                        # A background window can supply a miss, never authorize a click.
+                        from ..capture.ocr_win import observe_window_boxes
+
+                        rect = underlying[1]
+                        boxes = await planner.bounded(
+                            lambda: observe_window_boxes(info.root_hwnd, rect, use_prefetch=False,
+                                                         exclude_rect=exclude_rect, raw_words=True, rapid_fallback=True),
+                            stopped, 2.95)
+                        view = planner.Observation(info.root_hwnd, info.title, rect, tuple(boxes), info.root_class_name)
+                    else:
+                        view = await observe()
+                except TimeoutError:
+                    if stopped():
+                        raise InterruptedError
+                    if underlying:
+                        if inspect_ocr_target() != underlying:
+                            raise planner.UnsafeWindow
+                    elif planner.foreground()[0] != info.root_hwnd:
+                        raise planner.UnsafeWindow
+                    return remember_find_miss(timed_out=True)
+                if underlying and inspect_ocr_target() != underlying:
+                    raise planner.UnsafeWindow
+            else:
+                view = await observe()
             title = view.title
             if (drive or directory) and not destination(view.window_class, title):
                 raise planner.UnsafeWindow
-            if resume:
-                matches = [i for i, box in enumerate(view.boxes, 1)
-                           if box.text.strip().casefold() == goal.casefold()]
-                if len(matches) != 1:
-                    return finish("pending", f"未找到唯一的「{goal}」，未继续点击。")
+            if local:
+                if local_find and (view.window_class not in planner.EXPLORER or view.hwnd != info.root_hwnd):
+                    raise planner.UnsafeWindow
+                for attempt in range(6 if resume else 1):
+                    if attempt:
+                        invalidate_cache(reason="resume_retry")
+                        view = await observe()
+                        title = view.title
+                        if not destination(view.window_class, title):
+                            raise planner.UnsafeWindow
+                    matches = _explorer_matches(view, goal, resume=resume)
+                    if on_log:
+                        on_log(f"local-resume 第{attempt + 1}轮 rect={view.rect} "
+                               f"boxes={len(view.boxes)} matches={len(matches)}")
+                    if matches or stopped():
+                        break
                 if stopped():
                     raise InterruptedError
-                await planner.act({"action": "double_click_id", "id": matches[0]},
-                                  view, switch, stopped, task=task)
+                if local_find and not matches:
+                    if not underlying:
+                        planner.verify(view)
+                    return remember_find_miss()
+                if len(matches) != 1:
+                    if local_find:
+                        self.memory.clear(epoch=epoch)
+                    return finish("pending", f"未找到唯一的「{goal}」（命中{len(matches)}处），未继续点击。")
+                # Keep the verified window identity and replace only the OCR candidates.
+                candidate_view = replace(view, boxes=tuple(matches))
+                await planner.act({"action": "double_click_id", "id": 1},
+                                  candidate_view, switch, stopped, task=task)
                 actions.append(f"双击 {goal}")
                 return finish("done", f"已双击「{goal}」。")
             previous = None
@@ -1210,8 +1294,10 @@ class TriAgentController:
             return finish("cancelled", f"当前任务已中止 [{reason}]", cancelled=True, reason=reason)
         except (TimeoutError, httpx.TimeoutException):
             return finish("timeout", "观察或纯文本请求超时，已停止。")
-        except planner.InvalidAction:
-            return finish("invalid", "模型返回了无效或不安全的动作，已停止。")
+        except planner.InvalidAction as exc:
+            if on_log:
+                on_log(f"{'local-resume' if local else 'planner'} rejected [{exc.code}] steps={len(actions)}")
+            return finish("invalid", f"{exc}，已停止。请说出具体目标。", reason=exc.code)
         except PermissionError:
             return finish("blocked", "窗口权限阻止了操作 [uipi_blocked]", uipi_blocked=True)
         except planner.UnsafeWindow as exc:
@@ -1263,7 +1349,7 @@ class TriAgentController:
                     if directory and Path(directory).name.casefold() != pending.casefold():
                         from ..safety import KillSwitch
                         return await self._run_text(task, epoch, live, killswitch or KillSwitch(),
-                                                    voice_cancelled, exclude_rect, directory=directory)
+                                                    voice_cancelled, exclude_rect, directory=directory, on_log=on_log)
                 if not intent or intent.kind != "type":
                     self.memory.record(task[:256], intent.kind if intent else result.channel,
                                        hwnd_title=result.meta.get("target_window", ""), epoch=epoch)
@@ -1405,7 +1491,11 @@ class TriAgentController:
                     invalidate_cache(reason="post_click")
                 return res
 
+        search_start = None
+
         def local_result(ok, message, **meta):
+            if meta.get("ocr") and search_start is not None:
+                meta["ocr_ms"] = (time.perf_counter() - search_start) * 1000
             reason = "uipi_blocked" if meta.get("uipi_blocked") else meta.get("reason")
             emit(f"{message} [{reason}]" if reason else message)
             return AgentResult(
@@ -1498,7 +1588,7 @@ class TriAgentController:
 
         async def slow(drive=None):
             return await self._run_text(task, epoch, live, killswitch or KillSwitch(), voice_cancelled,
-                                        exclude_rect, drive)
+                                        exclude_rect, drive, on_log=emit)
 
         drive = intent.text if intent and intent.kind == "open_drive" else (
             instant.extract_drive_letter(intent.text) if smart else None)
@@ -1532,6 +1622,8 @@ class TriAgentController:
             )
 
         if instant.is_pending_verb_prefix(task) and not (intent and intent.kind in {"press", "click"}):
+            if instant._clean(task).rstrip().endswith("的"):
+                return local_result(False, "指令不完整，请说出完整名称，例如“打开我的世界”。", incomplete=True, ocr=False)
             emit(f"⏸ 指令不完整「{task.strip()}」，可说：关弹窗/点叉号/随便点（跳过 OCR）")
             return AgentResult(
                 target="screen",
@@ -1548,12 +1640,27 @@ class TriAgentController:
             if self.classify_target(task) != "screen":
                 return local_result(False, "没有可继续的屏幕目标，请明确要执行的屏幕操作。", incomplete=True)
             return await slow()
-        if text_only and instant.needs_text_plan(task) and (not intent or intent.kind in {"click_text", "open"}):
+        find_label = instant.explorer_find_label(task) if text_only and live else ""
+        find_guard = find_underlying = None
+        if find_label and find_label.casefold() not in _COMMON_WIN_FOLDERS:
+            from .._win32 import inspect_ocr_target
+            from .text_planner import EXPLORER
+
+            find_guard = _ClickGuard(killswitch or KillSwitch(), voice_cancelled)
+            info = find_guard.initial
+            if getattr(info, "blocked_reason", None) == "self_process":
+                find_underlying = inspect_ocr_target()
+                if find_underlying:
+                    info, _ = find_underlying
+            if getattr(info, "root_class_name", "") in EXPLORER:
+                return await self._run_text(task, epoch, live, find_guard.switch, voice_cancelled,
+                                            exclude_rect, on_log=emit, find_target=(find_label, info, find_underlying))
+        elif text_only and instant.needs_text_plan(task) and (not intent or intent.kind in {"click_text", "open"}):
             return await slow()
 
-        # Short bare labels try the local OCR path first.
-        bare_label: str | None = None
-        if intent is None and sys.platform == "win32":
+        # Literal finds outside Explorer share the opening scan, without activating a hit.
+        bare_label: str | None = find_label or None
+        if not bare_label and intent is None and sys.platform == "win32":
             from ..capture.ocr_win import SINGLE_CHAR_WHITELIST
             cleaned = instant._clean(task).strip("《》「」『』\"'")
             if len(cleaned) == 1 and cleaned not in SINGLE_CHAR_WHITELIST:
@@ -1614,28 +1721,50 @@ class TriAgentController:
                     labels.append(target_label + "文件夹")
                 labels = list(dict.fromkeys(labels))
                 if sys.platform == "win32":
-                    from .._win32 import get_active_target_window_rect
+                    from .._win32 import get_active_target_window_rect, inspect_ocr_target
                     from ..capture.ocr_win import (
-                        SINGLE_CHAR_WHITELIST, compute_frame_hash, image_rect, search_text, stretch_image_contrast, take_prefetched_match,
+                        SINGLE_CHAR_WHITELIST, compute_frame_hash, image_rect, search_text,
+                        stretch_image_contrast, take_prefetched_match,
                     )
+                    from .text_planner import EXPLORER
 
                     if len(target_label) == 1 and target_label not in SINGLE_CHAR_WHITELIST:
                         return local_result(False, "请说出更完整的目标", ocr=False)
                     cancelled = threading.Event()
 
-                    guard = _ClickGuard(killswitch or KillSwitch(), voice_cancelled)
+                    guard = find_guard or _ClickGuard(killswitch or KillSwitch(), voice_cancelled)
                     executor = Executor(make_input_backend(live=live), SessionClock(), guard.switch, live=live)
 
-                    def missed_open():
-                        info = guard.initial
-                        if (live and intent and intent.kind == "open" and not guard.stopped
-                                and not getattr(info, "uipi_blocked", False)
-                                and getattr(info, "root_class_name", "") in {
-                                    "CabinetWClass", "ExploreWClass", "Progman", "WorkerW"}):
-                            self.memory.record(task[:256], "open_miss", target_label, getattr(info, "title", ""), epoch=epoch)
-                            return local_result(False, f"未找到「{target_label}」，切换目录后将继续查找。",
-                                                ocr=True, status="miss", active_goal=target_label)
-                        return None
+                    opening = live and text_only and (bool(find_label) or (intent is not None and intent.kind == "open"))
+                    info = guard.initial
+                    behind_hud = opening and getattr(info, "blocked_reason", None) == "self_process"
+                    underlying = find_underlying if find_guard else (inspect_ocr_target() if behind_hud else None)
+                    if underlying:
+                        info, _ = underlying
+                    window_class = getattr(info, "root_class_name", "")
+                    explorer = (opening and window_class in EXPLORER and getattr(info, "safe", False)
+                                and not info.uipi_blocked)
+                    desktop = opening and window_class in {"Progman", "WorkerW"} and not info.uipi_blocked
+                    target_hwnd = info.root_hwnd if underlying else guard.initial_hwnd
+
+                    can_remember = (opening and target_hwnd and (desktop or getattr(info, "safe", False))
+                                    and not info.uipi_blocked)
+                    mode = "explorer" if explorer else "opening" if opening else None
+
+                    def missed_open(*, timed_out=False):
+                        if not can_remember or guard.stopped or not self.memory.current(epoch):
+                            return None
+                        if underlying and inspect_ocr_target() != underlying:
+                            guard.reason = "window_changed"
+                            return ocr_aborted()
+                        self.memory.record(task[:256], "open_miss", target_label, getattr(info, "title", ""), epoch=epoch)
+                        return local_result(False, f"未找到「{target_label}」，切换目录后将继续查找。",
+                                            ocr=True, status="miss", active_goal=target_label, timed_out=timed_out)
+
+                    def timeout_result():
+                        emit(f"OCR 预算耗尽 class={window_class} hwnd={target_hwnd} attempt={attempt}")
+                        return missed_open(timed_out=True) or local_result(
+                            False, "识别超时，请重试", ocr=True, status="timeout")
 
                     ocr_aborted = partial(aborted, "instant-ocr", "windows-ocr (zh-CN)")
                     # asyncio.run waits for its default pool even after cancellation.
@@ -1651,7 +1780,7 @@ class TriAgentController:
                         native_edge = max(int(display.width_pt), int(display.height_pt), 1920)
                         search_start = time.perf_counter()
                         timing = {"WinRT": 0.0, "RapidOCR": 0.0}
-                        cached = take_prefetched_match(guard.initial_hwnd, display, labels[0], exclude_rect)
+                        cached = take_prefetched_match(target_hwnd, display, labels[0], exclude_rect)
                         emit(f"OCR 预热{'命中' if cached else '未命中'} {(time.perf_counter()-search_start)*1000:.1f}ms")
                         if cached:
                             hit, (width, height) = cached
@@ -1661,7 +1790,10 @@ class TriAgentController:
                             width, height = img.width, img.height
                             sx_scale = width / max(1.0, display.width_pt)
                             img_exclude = image_rect(exclude_rect, display, (width, height))
-                            img_focus = image_rect(get_active_target_window_rect(), display, (width, height))
+                            rect = underlying[1] if underlying else get_active_target_window_rect()
+                            img_focus = image_rect(rect, display, (width, height))
+                            emit(f"OCR class={window_class} hwnd={target_hwnd} HUD={behind_hud} "
+                                 f"frame={width}x{height} ROI={img_focus} 准备={(time.perf_counter()-search_start)*1000:.1f}ms")
                         if guard.stopped:
                             return ocr_aborted()
                         emit(f"🔍 本地极速找字：「{target_label}」...")
@@ -1675,13 +1807,15 @@ class TriAgentController:
                                     return ocr_aborted()
                                 remaining = 4.0 if ocr_deadline else budget_end - time.perf_counter()
                                 if remaining <= 0:
-                                    return missed_open() or local_result(False, "识别超时，请重试", ocr=True, status="timeout")
+                                    return timeout_result()
+                                pass_start = time.perf_counter()
                                 recognize = partial(
                                     search_text, img, label, exclude_rect=img_exclude,
-                                    hwnd=guard.initial_hwnd, dpi_scale=getattr(display, "scale", sx_scale),
+                                    hwnd=target_hwnd, dpi_scale=getattr(display, "scale", sx_scale),
                                     cancelled=cancelled.is_set,
                                     timing=timing, timeout_s=remaining,
                                     focus_rect=img_focus, bypass_cache=attempt > 0,
+                                    **({"mode": mode} if mode else {}),
                                 )
                                 future = asyncio.get_running_loop().run_in_executor(pool, recognize)
                                 while not future.done():
@@ -1696,17 +1830,18 @@ class TriAgentController:
                                 try:
                                     result = future.result()
                                 except TimeoutError:
-                                    return local_result(False, "识别超时，请重试", ocr=True, status="timeout")
+                                    return timeout_result()
                                 except Exception as ocr_exc:
                                     emit("本地 OCR 暂不可用" if text_only else f"本地 OCR 暂不可用({ocr_exc})，回退 Codex 视觉")
                                     ocr_failed = True
                                     break
-                                if result.status == "timeout" and (pending_result := missed_open()):
-                                    return pending_result
-                                if result.status in {"ambiguous", "timeout"}:
-                                    message = ("找到多个同名目标，请指定位置" if result.status == "ambiguous"
-                                               else "识别超时，请重试")
-                                    return local_result(False, message, ocr=True, status=result.status)
+                                pass_s = time.perf_counter() - pass_start
+                                emit(f"OCR 第{attempt + 1}轮 {result.status} 耗时={pass_s*1000:.1f}ms "
+                                     f"预算={remaining*1000:.1f}ms")
+                                if result.status == "timeout":
+                                    return timeout_result()
+                                if result.status == "ambiguous":
+                                    return local_result(False, "找到多个同名目标，请指定位置", ocr=True, status=result.status)
                                 hit = result.match
                                 if hit is not None:
                                     break
@@ -1714,6 +1849,12 @@ class TriAgentController:
                                 break
                             if guard.stopped:
                                 return ocr_aborted()
+                            if opening and not ocr_deadline and getattr(result, "readable", False):
+                                break
+                            # A completed Explorer miss is useful evidence. Don't kill the
+                            # resident worker on a speculative pass unlikely to fit.
+                            if explorer and not ocr_deadline and budget_end - time.perf_counter() < pass_s + 0.15:
+                                break
                             delay = OCR_RESCAN_INTERVAL_MS / 1000
                             if ocr_deadline is not None:
                                 delay = min(delay, ocr_deadline - time.monotonic())
@@ -1756,6 +1897,8 @@ class TriAgentController:
                                     duration_sec=round(time.perf_counter() - started, 3),
                                     meta=meta,
                                 )
+                            if find_label:
+                                return local_result(True, f"已找到「{target_label}」。", status="done", **meta)
                             from .._win32 import focus_window_at, inspect_window_at
 
                             win_info = inspect_window_at(sx, sy)
@@ -1776,6 +1919,10 @@ class TriAgentController:
                                     duration_sec=round(time.perf_counter() - started, 3),
                                     meta={**meta, "uipi_blocked": True, "reason": "uipi_blocked", "target_window": win_title},
                                 )
+
+                            if win_info.get("overlay") or (explorer and win_info.get("hwnd") != target_hwnd):
+                                guard.reason = "occluded"
+                                return ocr_aborted()
 
                             # Activate target window (game/launcher) first so the first click isn't eaten by focus activation
                             from .._win32 import decide_click_count_at

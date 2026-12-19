@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -148,6 +149,7 @@ class OCRMatch:
 class OCRResult:
     status: str
     match: OCRMatch | None = None
+    readable: bool = False
 
 
 class _Ambiguous(Exception):
@@ -307,20 +309,28 @@ def _neighbors(a: OCRBox, b: OCRBox) -> bool:
     return -0.4 * height <= u1 - x2 <= max(1.6 * char_width, 1.3 * height)
 
 
-def stitch_wide_kerning_lines(boxes: list[OCRBox]) -> list[OCRBox]:
-    """Return originals and contiguous horizontal runs with normalized word offsets."""
+def _horizontal_rows(boxes, *, literal_target=None):
     rows: list[list[OCRBox]] = []
     for box in sorted(boxes, key=lambda b: b.bbox[0]):
-        if box.sub_spans or not _normalize(box.text):
+        if literal_target is None and (box.sub_spans or not _normalize(box.text)):
             continue
         neighbors = (row for row in rows if _neighbors(row[-1], box))
         closest = max(neighbors, key=lambda row: row[-1].bbox[2], default=None)
+        if (closest and literal_target and
+                "".join(closest[-1].text.split()).casefold() == literal_target == "".join(box.text.split()).casefold()):
+            # Already complete adjacent names must remain two independent candidates.
+            closest = None
         if closest is None:
             rows.append([box])
         else:
             closest.append(box)
+    return rows
+
+
+def stitch_wide_kerning_lines(boxes: list[OCRBox]) -> list[OCRBox]:
+    """Return originals and contiguous horizontal runs with normalized word offsets."""
     candidates = list(boxes)
-    for row in rows:
+    for row in _horizontal_rows(boxes):
         if len(row) < 2:
             continue
         spans = []
@@ -342,6 +352,96 @@ def _substring_bbox(box: OCRBox, start: int, end: int, length: int) -> Rect:
     x, y, right, bottom = box.bbox
     unit = (right - x) / length
     return round(x + start * unit), y, round(x + end * unit), bottom
+
+
+_DETAILS = re.compile(
+    r"(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?(?:(?:上午|下午)?\d{1,2}[:：]\d{2}(?:[:：]\d{2})?)?)?"
+    r"(?:文件夹|文件|filefolder|folder)?", re.I)
+
+
+def _strip_folder_icon(row):
+    """Drop one icon, never a whole word or an arbitrary leading ideograph."""
+    first = row[0]
+    text = first.text
+    if not text:
+        return row
+    x, y, r, b = first.sub_spans[0][2] if first.sub_spans else first.bbox
+    # At native resolution WinRT sometimes reads the flat folder glyph as 亠.
+    flat_icon = (text[0] == "亠" and (len(text) == 1 or first.sub_spans)
+                 and r - x >= 1.6 * (b - y))
+    if text[0] not in "0OoＯ０□▢☐○◯" and not flat_icon:
+        return row
+    if len(text) == 1:
+        return row[1:]
+    if first.sub_spans and first.sub_spans[0][1] != 1:
+        return row  # No separate icon bounds.
+    bounds = _substring_bbox(first, 1, len(text), len(text))
+    return [replace(first, text=text[1:], bbox=bounds, sub_spans=()), *row[1:]]
+
+
+def _one_cjk_error(target, actual):
+    if not re.fullmatch(r"[\u3400-\u9fff]{4,}", target) or not re.fullmatch(r"[\u3400-\u9fff]+", actual):
+        return False
+    if len(actual) == len(target):
+        return sum(a != b for a, b in zip(actual, target)) == 1
+    if len(actual) == len(target) - 1:
+        return any(target[:i] + target[i + 1:] == actual for i in range(len(target)))
+    return False
+
+
+def explorer_label_boxes(boxes, goal: str, *, allow_fuzzy=False) -> list[OCRBox]:
+    """One candidate per contiguous row. Preserve punctuation and reject filename prefixes."""
+    target = "".join(goal.split()).casefold()
+    if not target:
+        return []
+    matches, weak = [], []
+    suffix_conflict = False
+    for row in _horizontal_rows(boxes, literal_target=target):
+        if "\u3400" <= target[0] <= "\u9fff":
+            row = _strip_folder_icon(row)
+        if not row:
+            continue
+        text = ""
+        spans = []
+        for i, word in enumerate(row):
+            if i:
+                gap = word.bbox[0] - row[i - 1].bbox[2]
+                # WinRT omits whitespace between words. A visible gap can mark a column.
+                if gap >= max(2, (word.bbox[3] - word.bbox[1]) * 0.22):
+                    text += " "
+            spans.append((len(text), word))
+            text += word.text
+        compact = "".join(text.split()).casefold()
+        if compact == target:
+            bounds = _union([word.bbox for word in row])
+        elif compact.startswith(target):
+            if not _DETAILS.fullmatch(unicodedata.normalize("NFKC", compact[len(target):])):
+                suffix_conflict = True
+                continue
+            # WinRT can mix ASCII and full-width slashes within a single date.
+            # Only a separated date/type may follow the name. Never click the date column.
+            prefix = re.match(r"\s*" + r"\s*".join(map(re.escape, target)) + r"(?=\s)", text, re.I)
+            if not prefix:
+                suffix_conflict = True
+                continue
+            parts = []
+            for start, word in spans:
+                n = prefix.end() - start
+                if n <= 0:
+                    break
+                if n >= len(word.text):
+                    parts.append(word.bbox)
+                else:
+                    parts.append(_substring_bbox(word, 0, n, len(word.text)))
+            bounds = _union(parts)
+        elif allow_fuzzy and _one_cjk_error(target, compact):
+            weak.append(OCRBox(text, _union([b.bbox for b in row]), min(b.confidence for b in row), row[0].tier))
+            continue
+        else:
+            continue
+        matches.append(OCRBox(goal, bounds, min(b.confidence for b in row), row[0].tier))
+    # Never let pane preference make an ambiguous fuzzy match look unique.
+    return matches or (weak if len(weak) == 1 and not suffix_conflict else [])
 
 
 @lru_cache(maxsize=2048)
@@ -772,6 +872,17 @@ def _foreground():
     return None
 
 
+EXPLORER_WINRT_LIMIT = 2560
+
+
+def _window_winrt_limit(hwnd):
+    from .._win32 import _class_name, _window_api
+
+    if sys.platform == "win32" and hwnd and _class_name(_window_api(), hwnd) in {"CabinetWClass", "ExploreWClass"}:
+        return EXPLORER_WINRT_LIMIT
+    return 1600
+
+
 def _capture_prefetch(epoch, ttl_s):
     from .backends import MSSBackend, make_backend
     from .displays import pick_display
@@ -796,7 +907,8 @@ def _capture_prefetch(epoch, ttl_s):
     full = focus == (0, 0, img.width, img.height)
     region = img if full else img.crop(focus)
     tier = "winrt_full" if full else "winrt_roi"
-    boxes = _bounded(lambda: _read_region(region, focus, tier, 1600),
+    limit = _window_winrt_limit(hwnd)
+    boxes = _bounded(lambda: _read_region(region, focus, tier, limit),
                      min(2.5, ttl_s), prefetch_epoch=epoch)
     if isinstance(boxes, OCRResult) or not boxes:
         _LOG.debug("OCR prefetch empty, busy or interrupted")
@@ -856,7 +968,7 @@ def _take_prefetch(hwnd, display):
     return None
 
 
-def observe_window_boxes(hwnd, rect, *, use_prefetch=True, exclude_rect=None):
+def observe_window_boxes(hwnd, rect, *, use_prefetch=True, exclude_rect=None, raw_words=False, rapid_fallback=False):
     """Return only client-area text, with boxes in physical desktop coordinates."""
     from .backends import MSSBackend, make_backend
     from .displays import pick_display
@@ -879,7 +991,22 @@ def observe_window_boxes(hwnd, rect, *, use_prefetch=True, exclude_rect=None):
             MSSBackend.close_current_thread_handle()
         if image.size != (width, height):
             raise ValueError("Window resized")
-        boxes = _bounded(lambda: _read_region(image, rect, "winrt_roi", 1600), 2.5)
+        limit = EXPLORER_WINRT_LIMIT if raw_words else _window_winrt_limit(hwnd)
+
+        def read_window():
+            try:
+                words = _read_region(image, rect, "winrt_roi", limit)
+            except (TimeoutError, InterruptedError):
+                raise
+            except Exception:
+                if not rapid_fallback:
+                    raise
+                words = []
+            if rapid_fallback and not any(b.text.strip() for b in words):
+                return _read_region(image, rect, "rapid_fast", 1024)
+            return words
+
+        boxes = _bounded(read_window, 2.5)
         if isinstance(boxes, OCRResult):
             raise TimeoutError
     visible = []
@@ -890,6 +1017,9 @@ def observe_window_boxes(hwnd, rect, *, use_prefetch=True, exclude_rect=None):
         if exclude_rect and x < exclude_rect[2] and r > exclude_rect[0] and y < exclude_rect[3] and b > exclude_rect[1]:
             continue
         visible.append(box)
+    if raw_words:
+        # Local Explorer matching needs word boundaries to separate the details columns.
+        return visible
     # WinRT often splits CJK labels into single characters. Prefer contiguous runs.
     runs = stitch_wide_kerning_lines(visible)[len(visible):]
     grouped = {bounds for run in runs for _, _, bounds in run.sub_spans}
@@ -949,7 +1079,7 @@ def search_text(img, query, *, timeout_s=4.0, recapture=None, cancelled=None,
     deadline = time.monotonic() + timeout_s
     generation = _OCR_CACHE.generation
     result = _bounded(scan, timeout_s)
-    if result.status == "empty" and recapture and not (cancelled and cancelled()):
+    if result.status == "empty" and not result.readable and recapture and not (cancelled and cancelled()):
         # A miss contributes no candidate. Merge one fresh frame into that empty set.
         remaining = min(0.145, deadline - time.monotonic())
         if remaining <= 0 or generation != _OCR_CACHE.generation:
@@ -968,7 +1098,7 @@ def find_text_on_image(
     bypass_cache: bool = False,
     hwnd=None, dpi_scale=1.0, mode="default", timeout_s=4.0,
 ) -> OCRMatch | None:
-    """Exhaust the active window before searching the full frame."""
+    """Keep the image-only API hit/None. A structured scan may also report a readable miss."""
     if not hasattr(_JOB, "token"):
         return search_text(img, query, timeout_s=timeout_s, min_score=min_score,
                            exclude_rect=exclude_rect, focus_rect=focus_rect, bypass_cache=bypass_cache,
@@ -987,11 +1117,15 @@ def find_text_on_image(
             focus = rect
 
     passes = []
+    winrt_limit = EXPLORER_WINRT_LIMIT if mode == "explorer" else 1600
     if focus != full:
-        passes.extend([("winrt_roi", focus, 1600), ("rapid_fast", focus, 1024),
+        passes.extend([("winrt_roi", focus, winrt_limit), ("rapid_fast", focus, 1024),
                        ("rapid_high", focus, 1600)])
-    passes.extend([("winrt_full", full, 1600), ("rapid_fast", full, 1280),
-                   ("rapid_high", full, 1600)])
+    # Explorer opens are scoped to the current folder. Never search an unrelated
+    # window behind it. Use full-frame recognition only without a usable crop.
+    if not passes or mode != "explorer":
+        passes.extend([("winrt_full", full, winrt_limit), ("rapid_fast", full, 1280),
+                       ("rapid_high", full, 1600)])
     with _STATE:
         _worker()
         generation = _OCR_CACHE.generation
@@ -1029,4 +1163,8 @@ def find_text_on_image(
                               strict=True, focus=focus)
         if hit:
             return replace(hit, elapsed_ms=(time.perf_counter() - started) * 1000, cache_hit=cached)
+        if mode in {"explorer", "opening"} and tier.startswith("winrt") and any(b.text.strip() for b in boxes):
+            # The native scan was readable. Don't spend the remaining budget
+            # on RapidOCR, full-screen fallback or a speculative contrast pass.
+            return OCRResult("empty", readable=True)
     return None

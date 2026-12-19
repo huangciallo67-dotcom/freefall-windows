@@ -73,6 +73,8 @@ def inspect_window_at(x: float, y: float) -> dict[str, Any]:
         return info
     root = user32.GetAncestor(hwnd, _GA_ROOT) or hwnd
     info["hwnd"] = int(root)
+    if is_overlay_window(user32, root):
+        info["overlay"] = True
 
     pid = wintypes.DWORD(0)
     user32.GetWindowThreadProcessId(root, ctypes.byref(pid))
@@ -158,7 +160,7 @@ def focus_window_at(x: float, y: float) -> int:
     root = user32.GetAncestor(hwnd, _GA_ROOT) or hwnd
     pid = wintypes.DWORD(0)
     user32.GetWindowThreadProcessId(root, ctypes.byref(pid))
-    if int(pid.value) == os.getpid():
+    if int(pid.value) == os.getpid() or is_overlay_window(user32, root):
         return 0
     if int(user32.GetForegroundWindow() or 0) != int(root):
         try:
@@ -169,7 +171,27 @@ def focus_window_at(x: float, y: float) -> int:
 
 
 def get_active_target_window_rect() -> tuple[int, int, int, int] | None:
-    """Return physical (left, top, right, bottom) of the topmost visible non-Freefall app window.
+    target = _active_target_window()
+    return target[1] if target else None
+
+
+def is_overlay_window(api, hwnd, class_name=None):
+    """Exclude pass-through layers and non-activating popups, not ordinary topmost apps."""
+    if class_name is None:
+        api.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        class_name = _class_name(api, hwnd)
+    if class_name.casefold() in {"tooltips_class32", "tooltip", "sysshadow"}:
+        return True
+    api.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    api.GetWindowLongW.restype = wintypes.LONG
+    style = api.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
+    layered_transparent = 0x00080000 | 0x00000020
+    return isinstance(style, int) and bool(
+        style & 0x08000000 or style & layered_transparent == layered_transparent)  # WS_EX_NOACTIVATE
+
+
+def _active_target_window() -> tuple[int, tuple[int, int, int, int]] | None:
+    """Return the HWND and physical bounds of the same visible non-Freefall app.
 
     Cropping OCR to the active foreground app (e.g. Arknights launcher or game window)
     first cuts RapidOCR latency from ~2.8s down to ~0.3s while eliminating desktop-icon clutter.
@@ -202,7 +224,7 @@ def get_active_target_window_rect() -> tuple[int, int, int, int] | None:
             return None
         cls_buf = ctypes.create_unicode_buffer(128)
         user32.GetClassNameW(hwnd, cls_buf, 128)
-        if cls_buf.value in skip_classes:
+        if cls_buf.value in skip_classes or is_overlay_window(user32, hwnd, cls_buf.value):
             return None
         rect = wintypes.RECT()
         if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
@@ -217,10 +239,10 @@ def get_active_target_window_rect() -> tuple[int, int, int, int] | None:
     fg = int(user32.GetForegroundWindow() or 0)
     r = _valid_rect(fg)
     if r is not None:
-        return r
+        return fg, r
 
     # 2. Otherwise walk top-to-bottom z-order for the first visible non-Freefall app window
-    found: list[tuple[int, int, int, int]] = []
+    found: list[tuple[int, tuple[int, int, int, int]]] = []
     EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     user32.EnumWindows.argtypes = [EnumWindowsProc, wintypes.LPARAM]
     user32.EnumWindows.restype = wintypes.BOOL
@@ -228,7 +250,7 @@ def get_active_target_window_rect() -> tuple[int, int, int, int] | None:
     def _cb(hwnd, _lp):
         vr = _valid_rect(int(hwnd))
         if vr is not None:
-            found.append(vr)
+            found.append((int(hwnd), vr))
             return False
         return True
 
@@ -428,7 +450,19 @@ def root_window(hwnd):
 
 def inspect_foreground_window() -> ForegroundWindowInfo:
     api = _window_api() if sys.platform == "win32" else None
-    hwnd = api.GetForegroundWindow() if api else 0
+    return _inspect_window(api, api.GetForegroundWindow() if api else 0)
+
+
+def inspect_ocr_target() -> tuple[ForegroundWindowInfo, tuple[int, int, int, int]] | None:
+    """When our HUD owns focus, identify the app whose pixels supply the OCR crop."""
+    target = _active_target_window()
+    if not target:
+        return None
+    hwnd, rect = target
+    return _inspect_window(_window_api(), hwnd), rect
+
+
+def _inspect_window(api, hwnd) -> ForegroundWindowInfo:
     if not hwnd:
         return ForegroundWindowInfo(0, 0, "", "", 0, "", False, "no_foreground_window")
     root = api.GetAncestor(hwnd, _GA_ROOT) or hwnd
@@ -449,6 +483,8 @@ def inspect_foreground_window() -> ForegroundWindowInfo:
     elif not (name and root_name and pid and child):
         reason = "no_foreground_window"
     blocked = reason is None and any(_check_pid_uipi_blocked(p) for p in {pid, child})
+    if reason is None and is_overlay_window(api, root, root_name):
+        reason = "overlay"
     title = ctypes.create_unicode_buffer(1024)
     api.GetWindowTextW(root, title, len(title))
     return ForegroundWindowInfo(hwnd, root, name, root_name, pid, title.value, blocked, reason)
