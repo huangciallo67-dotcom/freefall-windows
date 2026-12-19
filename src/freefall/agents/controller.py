@@ -31,6 +31,7 @@ from .. import instant
 from ..app_index import resolve_app_target
 from ..config import Config, load_config
 from ..providers import chatgpt
+from .session_memory import SessionMemory, Turn
 
 CLICK_MOVE_SETTLE_MS = 15
 CLICK_HOLD_MS = 18
@@ -654,7 +655,8 @@ def classify_target(task: str) -> str:
     text = task.strip()
     if _ANTIGRAVITY_PATTERNS.search(text):
         return "antigravity"
-    if _SCREEN_PATTERNS.search(text) or instant.match(text) is not None:
+    if (_SCREEN_PATTERNS.search(text) or instant.match(text) is not None
+            or instant.needs_text_plan(text) or instant.is_session_cancel(text)):
         return "screen"
     if _CODEX_PATTERNS.search(text):
         return "codex"
@@ -667,8 +669,11 @@ def classify_target(task: str) -> str:
 class TriAgentController:
     """Controls local Codex CLI, Antigravity, and DeepSeek API from Freefall Windows."""
 
-    def __init__(self, config: Config | None = None, workspace: str | None = None):
+    def __init__(self, config: Config | None = None, workspace: str | None = None, *,
+                 memory_ttl_s: float = 60.0, max_steps: int = 3):
         self.config = config or load_config()
+        self.memory = SessionMemory(memory_ttl_s)
+        self.max_steps = max(1, int(max_steps))
         clean_ws = (workspace or "").strip().strip('"').strip("'")
         self.workspace = str(Path(clean_ws).resolve()) if clean_ws else os.getcwd()
 
@@ -1025,7 +1030,138 @@ class TriAgentController:
         except Exception:
             return []
 
-    # ---- 4. Freefall Screen Agent (1ms Instant fast-path + Windows mss + Codex vision + Win32 SendInput) ----
+    def cancel_session(self):
+        from ..capture.ocr_win import cancel_prefetch
+
+        self.memory.clear()
+        cancel_prefetch()
+
+    async def _run_text(self, task, epoch, live, switch, voice_cancelled, exclude_rect, drive=None):
+        import httpx
+        from ..act.interrupt import UserInputMonitor
+        from ..capture.ocr_win import invalidate_cache
+        from . import text_planner as planner
+
+        started = time.monotonic()
+        history = self.memory.snapshot()
+        goal = history[-1].active_goal if history else ""
+        search = re.match(r"^(?:搜索|查找|找一下|寻找|找找|找到|搜一下|找)(.+)", instant._clean(task))
+        if search:
+            goal = search[1].removesuffix("文件夹")
+        actions = []
+        title = ""
+        monitor = None
+
+        def stopped():
+            return switch.stopped or not self.memory.current(epoch) or (voice_cancelled and voice_cancelled())
+
+        def remember():
+            self.memory.record(task[:512], " → ".join(actions), goal, title, epoch=epoch)
+
+        def finish(status, message, **meta):
+            ok = status in {"done", "preview", "pending"}
+            if status == "done":
+                self.memory.clear(epoch=epoch)
+            elif actions and live and status in {"pending", "max_steps"}:
+                remember()
+            return AgentResult(target="screen", channel="slow-text", model=planner.model_name(), ok=ok,
+                               output=message if ok else "", error=None if ok else message,
+                               duration_sec=round(time.monotonic() - started, 3),
+                               meta={"status": status, "steps": len(actions), **meta})
+
+        async def observe():
+            if stopped():
+                raise InterruptedError
+            if actions and await _async_interruptible_sleep(0.18, switch):
+                raise InterruptedError
+            return await planner.bounded(lambda: planner.observe(not actions, exclude_rect), stopped, 2.95)
+
+        try:
+            if not planner.api_key():
+                return finish("unconfigured", "未配置纯文本模型密钥，请设置 FREEFALL_SLOW_API_KEY 或 DEEPSEEK_API_KEY。")
+            if live:
+                monitor = UserInputMonitor(switch, on_kill=self.cancel_session)
+                monitor.start()
+                if monitor.error:
+                    return finish("blocked", "Esc×2 急停监听不可用，未执行。")
+            if stopped():
+                raise InterruptedError
+            if drive:
+                ok, message = _open_drive(drive, live)
+                if not ok or not live:
+                    return finish("preview" if ok else "unavailable", message)
+                invalidate_cache(reason="drive")
+                actions.append(f"打开 {drive} 盘")
+                # Explorer may activate asynchronously. Never plan against the old window.
+                deadline = time.monotonic() + 1.5
+                while True:
+                    if stopped():
+                        raise InterruptedError
+                    try:
+                        _, title, _, cls = planner.foreground()
+                        if cls in planner.EXPLORER and re.search(rf"(?i){drive}\s*[:：盘]", title):
+                            break
+                    except planner.UnsafeWindow:
+                        pass
+                    if time.monotonic() >= deadline:
+                        return finish("pending", "已请求打开盘符，尚未确认目标窗口，未继续点击。")
+                    await asyncio.sleep(0.04)
+            view = await observe()
+            title = view.title
+            if drive and (view.window_class not in planner.EXPLORER or not re.search(rf"(?i){drive}\s*[:：盘]", title)):
+                raise planner.UnsafeWindow
+            previous = None
+            while len(actions) < self.max_steps:
+                if stopped():
+                    raise InterruptedError
+                current = Turn(task[:512], " → ".join(actions), goal, title, started)
+                turns = (*history[-2:], current)
+                raw = await planner.bounded(lambda: planner.request(self.config, turns, view),
+                                            stopped, planner.REQUEST_TIMEOUT)
+                action = planner.parse_action(raw, len(view.boxes))
+                if stopped():
+                    raise InterruptedError
+                kind = action["action"]
+                goal = action.get("active_goal") or goal
+                if kind == "done" or action.get("active_goal") == "done":
+                    return finish("done", action.get("reason") or "目标已完成。")
+                if not live:
+                    return finish("preview", f"[演练] {kind} {action.get('reason', '')}", action=kind)
+                signature = (kind, action[planner.FIELDS[kind]], view)
+                if signature == previous:
+                    return finish("pending", "界面未变化，已暂停重复操作，请补充位置或目标。")
+                previous = signature
+                await planner.act(action, view, switch, stopped, "\n".join(t.utterance for t in turns))
+                actions.append(f"{kind} {action[planner.FIELDS[kind]]}")
+                remember()
+                after = await observe()
+                if after.hwnd != view.hwnd and (kind not in {"open_path", "double_click_id"}
+                                                or after.window_class not in planner.EXPLORER):
+                    raise planner.UnsafeWindow
+                view, title = after, after.title
+                if goal and title.split(" - ")[0].strip().casefold() == goal.casefold():
+                    return finish("done", f"已到达「{goal}」。")
+            return finish("max_steps", f"已达到 {self.max_steps} 步上限，已暂停，可补充目标位置。")
+        except InterruptedError:
+            if switch.stopped:
+                self.memory.clear(epoch=epoch)
+            return finish("cancelled", "当前任务已中止。", cancelled=True)
+        except (TimeoutError, httpx.TimeoutException):
+            return finish("timeout", "观察或纯文本请求超时，已停止。")
+        except planner.InvalidAction:
+            return finish("invalid", "模型返回了无效或不安全的动作，已停止。")
+        except PermissionError:
+            return finish("blocked", "UIPI 或窗口权限阻止了操作。", uipi_blocked=True)
+        except planner.UnsafeWindow:
+            return finish("blocked", "前台窗口不可用或已变化，已停止。")
+        except httpx.HTTPError:
+            return finish("offline", "纯文本服务连接失败，请检查网络和配置。")
+        except Exception:
+            return finish("unavailable", "窗口观察或纯文本服务不可用，已停止。")
+        finally:
+            if monitor is not None:
+                monitor.stop()
+
     async def run_screen_task(
         self,
         task: str,
@@ -1040,10 +1176,28 @@ class TriAgentController:
         ocr_wait_s: float = 0.0,
         voice_cancelled: Callable[[], bool] | None = None,
     ) -> AgentResult:
-        """Run local commands before the vision loop.
+        """Run local commands before text planning or explicitly selected vision.
 
         Positive ocr_wait_s replaces the four-rescan cap with a polling deadline.
         """
+        epoch = self.memory.begin()
+        try:
+            result = await self._route_screen(
+                task, epoch=epoch, live=live, provider_spec=provider_spec, decider_spec=decider_spec,
+                max_turns=max_turns, on_log=on_log, killswitch=killswitch, exclude_rect=exclude_rect,
+                ocr_wait_s=ocr_wait_s, voice_cancelled=voice_cancelled)
+            if result.ok and live and result.channel.startswith("instant-"):
+                intent = instant.match(task)
+                if not intent or intent.kind != "type":
+                    self.memory.record(task[:256], intent.kind if intent else result.channel,
+                                       hwnd_title=result.meta.get("target_window", ""), epoch=epoch)
+            return result
+        finally:
+            if killswitch is not None and killswitch.stopped:
+                self.memory.clear(epoch=epoch)
+
+    async def _route_screen(self, task, *, epoch, live, provider_spec, decider_spec, max_turns,
+                            on_log, killswitch, exclude_rect, ocr_wait_s, voice_cancelled):
         from ..act.backend import make_input_backend
         from ..act.executor import Executor
         from ..act.interrupt import UserInputMonitor
@@ -1072,7 +1226,8 @@ class TriAgentController:
 
         from ..voice_win import is_stop_voice_command
 
-        if is_stop_voice_command(task):
+        if instant.is_session_cancel(task) or is_stop_voice_command(task):
+            self.cancel_session()
             if killswitch is not None:
                 killswitch.trigger("紧急停止")
             return AgentResult(target="screen", ok=False, channel="instant-local", model="instant",
@@ -1084,8 +1239,10 @@ class TriAgentController:
         # ---- Fast Path 0: Multi-step Chinese chain ("打开明日方舟，等5秒，点击开始游戏，然后点开始唤醒") ----
         chain_steps = instant.split_chinese_chain(task)
         if chain_steps is not None:
-            if any(is_stop_voice_command(part) or ((step := instant.match(part)) and step.kind == "stop")
+            if any(instant.is_session_cancel(part) or is_stop_voice_command(part)
+                   or ((step := instant.match(part)) and step.kind == "stop")
                    for part in chain_steps):
+                self.cancel_session()
                 if killswitch is not None:
                     killswitch.trigger("紧急停止")
                 return AgentResult(target="screen", ok=False, channel="instant-chain", model="chain",
@@ -1182,6 +1339,7 @@ class TriAgentController:
             )
 
         if intent and intent.kind == "stop":
+            self.cancel_session()
             if killswitch is not None:
                 killswitch.trigger("紧急停止")
             return aborted()
@@ -1189,13 +1347,11 @@ class TriAgentController:
             return local_result(False, "未执行，请确认指令", ocr=False)
 
         if intent and intent.kind in {"popup_edge", "popup_close", "safe_back"}:
-            from ..capture.ocr_win import cancel_prefetch
-
             monitor = None
             try:
                 guard = _ClickGuard(killswitch or KillSwitch(), voice_cancelled)
                 if live:
-                    monitor = UserInputMonitor(guard.switch, on_kill=cancel_prefetch)
+                    monitor = UserInputMonitor(guard.switch, on_kill=self.cancel_session)
                     monitor.start()
                     if monitor.error:
                         return local_result(False, "Esc×2 急停监听不可用，已阻止操作", blocked=True)
@@ -1246,7 +1402,14 @@ class TriAgentController:
             return local_result(res.ok, res.message, blocked=res.blocked, uipi_blocked=res.uipi_blocked)
 
         smart = intent is not None and (intent.smart_double or intent.kind == "open")
+
+        async def slow(drive=None):
+            return await self._run_text(task, epoch, live, killswitch or KillSwitch(), voice_cancelled,
+                                        exclude_rect, drive)
+
         if intent and intent.kind == "open_drive":
+            if self.memory.active_goal:
+                return await slow(intent.text)
             return local_result(*_open_drive(intent.text, live))
         if smart and (drive := instant.extract_drive_letter(intent.text)):
             return local_result(*_open_drive(drive, live))
@@ -1287,8 +1450,11 @@ class TriAgentController:
                 meta={"incomplete": True, "ocr": False},
             )
 
-        # Short bare Chinese/English button label (e.g. "开始唤醒", "开始游戏", "作战", "基建"):
-        # Try fast offline OCR (PaddleOCR RapidOCR / Windows OCR) first before invoking Codex vision!
+        text_only = sys.platform == "win32" and not provider_spec
+        if text_only and instant.needs_text_plan(task) and (not intent or intent.kind in {"click_text", "open"}):
+            return await slow()
+
+        # Short bare labels try the local OCR path first.
         bare_label: str | None = None
         if intent is None and sys.platform == "win32":
             from ..capture.ocr_win import SINGLE_CHAR_WHITELIST
@@ -1329,7 +1495,7 @@ class TriAgentController:
                         duration_sec=round(time.perf_counter() - started, 3),
                         meta={"instant": True, "live": True, "detail": detail},
                     )
-                emit(f"本地快捷方式未直接命中「{intent.text}」({detail})，尝试本地中文 OCR / Codex 视觉...")
+                emit(f"本地快捷方式未直接命中「{intent.text}」({detail})，尝试本地中文 OCR...")
                 bare_label = intent.text
 
             if (intent is not None and intent.kind == "click_text") or bare_label is not None:
@@ -1425,7 +1591,7 @@ class TriAgentController:
                                 except TimeoutError:
                                     return local_result(False, "识别超时，请重试", ocr=True, status="timeout")
                                 except Exception as ocr_exc:
-                                    emit(f"本地 OCR 暂不可用({ocr_exc})，回退 Codex 视觉")
+                                    emit("本地 OCR 暂不可用" if text_only else f"本地 OCR 暂不可用({ocr_exc})，回退 Codex 视觉")
                                     ocr_failed = True
                                     break
                                 if result.status in {"ambiguous", "timeout"}:
@@ -1518,7 +1684,10 @@ class TriAgentController:
                                 duration_sec=round(time.perf_counter() - started, 3),
                                 meta={**meta, "clicks": click_count},
                             )
-                        if not ocr_failed:
+                        if text_only and intent and intent.kind == "click_text":
+                            return local_result(False, "本地 OCR 暂不可用" if ocr_failed else "未找到明确点击目标，未点击。",
+                                                ocr=True, status="miss")
+                        if not ocr_failed and not text_only:
                             emit(f"本地 OCR 未在当前画面找到「{target_label}」，自动交由本地 Codex 视觉处理...")
                     finally:
                         cancelled.set()
@@ -1573,7 +1742,10 @@ class TriAgentController:
                 finally:
                     executor.release_all()
 
-        # ---- Vision Path: Full Freefall Capturer + Brain + Local Codex Vision ----
+        if text_only:
+            return await slow()
+
+        # Legacy vision is opt-in via an explicit provider on Windows.
         cfg = load_config(
             overrides={
                 "provider": provider_spec or "chatgpt:",
@@ -1651,12 +1823,10 @@ class TriAgentController:
             )
 
             if live and sys.platform == "win32":
-                from ..capture.ocr_win import cancel_prefetch
-
                 loop = asyncio.get_running_loop()
 
                 def on_kill():
-                    cancel_prefetch()
+                    self.cancel_session()
                     loop.call_soon_threadsafe(emit, "[急停] 检测到连按两次 Esc，立即停止")
 
                 monitor = UserInputMonitor(

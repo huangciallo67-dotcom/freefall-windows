@@ -1,0 +1,1921 @@
+"""Unified Windows Tri-Agent Controller for Freefall.
+
+Controls three execution targets alongside Freefall's own screen-use engine:
+1. Local Codex CLI (reuses WindowsApps OpenAI.Codex or PATH codex, ChatGPT login)
+2. Antigravity (official ConversationService HTTP+JSON API when env is present,
+   with native Windows desktop window focus + clipboard handoff fallback)
+3. DeepSeek API (deepseek-chat / deepseek-reasoner, CN direct with proxy fallback)
+"""
+from __future__ import annotations
+
+import asyncio
+import ctypes
+import difflib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from .. import instant
+from ..app_index import resolve_app_target
+from ..config import Config, load_config
+from ..providers import chatgpt
+from .session_memory import SessionMemory, Turn
+
+CLICK_MOVE_SETTLE_MS = 15
+CLICK_HOLD_MS = 18
+CLICK_POST_MS = 15
+MULTI_STEP_GAP_MS = 120
+WAIT_POLL_MS = 120
+OCR_RESCAN_MAX_RETRIES = 4
+OCR_RESCAN_INTERVAL_MS = 260
+
+
+def _delay(name: str, default_ms: int) -> float:
+    try:
+        return max(0, int(os.getenv(f"FREEFALL_{name}_MS", str(default_ms)))) / 1000
+    except ValueError:
+        return default_ms / 1000
+
+
+def _aborted(event) -> bool:
+    return event.is_set() if hasattr(event, "is_set") else getattr(event, "stopped", False)
+
+
+def _interruptible_sleep(seconds: float, abort_event=None) -> bool:
+    deadline = time.monotonic() + seconds
+    while not _aborted(abort_event):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.01, remaining))
+    return True
+
+
+async def _async_interruptible_sleep(seconds: float, abort_event=None) -> bool:
+    deadline = time.monotonic() + seconds
+    while not _aborted(abort_event):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        await asyncio.sleep(min(0.01, remaining))
+    return True
+
+
+class _ClickGuard:
+    """Latch cancellation so even a transient observed switch invalidates the frame."""
+
+    def __init__(self, switch, voice_cancelled):
+        from .._win32 import inspect_foreground_window
+
+        self.switch = switch
+        self.voice_cancelled = voice_cancelled
+        self.inspect = inspect_foreground_window
+        self.initial_hwnd = self.inspect().hwnd
+        self.cancelled = False
+        self.target_hwnd = None
+
+    def allow_hwnd(self, hwnd):
+        self.target_hwnd = hwnd or None
+
+    @property
+    def stopped(self):
+        if self.cancelled or self.switch.stopped or (self.voice_cancelled and self.voice_cancelled()):
+            self.cancelled = True
+        else:
+            current = self.inspect().hwnd
+            if current != self.initial_hwnd:
+                if self.target_hwnd and current == self.target_hwnd:
+                    self.initial_hwnd = current
+                    self.target_hwnd = None
+                else:
+                    self.cancelled = True
+        return self.cancelled
+
+
+async def _post_click(executor, guard, x, y, button, count, *, validate_point=None):
+    from .._win32 import get_double_click_interval_ms
+    from ..act.events import OSEvent
+    from ..capture.ocr_win import clear_ocr_cache
+
+    wb = executor.backend
+    if getattr(wb, "invalidates_on_release", False) is True:
+        wb.killswitch = guard.switch
+    if guard.stopped:
+        return False
+    wb.post(OSEvent(kind="mouse_move", x=x, y=y))
+    if await _async_interruptible_sleep(_delay("CLICK_MOVE", CLICK_MOVE_SETTLE_MS), guard):
+        return False
+    hold = _delay("CLICK_HOLD", CLICK_HOLD_MS)
+    for index in range(count):
+        if guard.stopped or (validate_point is not None and not validate_point()):
+            return False
+        executor.held.button = button
+        try:
+            wb.post(OSEvent(kind="mouse_down", x=x, y=y, button=button, reposition=False))
+        except (InterruptedError, PermissionError):
+            executor.held.button = None
+            return False
+        try:
+            if await _async_interruptible_sleep(hold, guard):
+                return False
+            wb.post(OSEvent(kind="mouse_up", x=x, y=y, button=button, reposition=False))
+            executor.held.button = None
+        finally:
+            if executor.held.button or getattr(wb, "invalidates_on_release", False) is not True:
+                clear_ocr_cache()
+        if index + 1 < count:
+            # The down-to-down budget includes the first press.
+            delay = max(0.0, get_double_click_interval_ms() * 0.8 / 1000 - hold)
+        else:
+            delay = _delay("CLICK_POST", CLICK_POST_MS)
+        if await _async_interruptible_sleep(delay, guard):
+            return False
+    return not guard.stopped
+
+
+def _popup_target(kind, rect):
+    from ..capture.backends import MSSBackend, make_backend
+    from ..capture.icon_match import find_blank_edge, find_close_icon
+
+    left, top, right, bottom = rect
+    width, height = right - left, bottom - top
+    try:
+        frame = make_backend("mss").grab_region(left, top, width, height, max(width, height))
+    finally:
+        MSSBackend.close_current_thread_handle()
+    if frame.size != (width, height):
+        raise ValueError("抓屏尺寸与窗口不一致")
+    if kind == "popup_edge":
+        return find_blank_edge(frame, (left, top)), {}
+    match = find_close_icon(frame, (left, top))
+    if match is None:
+        return None, {}
+    return match.center, {"score": match.score, "bbox": match.bbox}
+
+
+async def _run_popup(kind, guard, live, exclude_rect, result, aborted):
+    from .._win32 import inspect_window_at
+    from ..act.backend import make_input_backend
+    from ..act.executor import Executor
+    from ..capture.displays import cursor_position
+    from ..capture.displays_win import popup_client_rect
+    from ..capture.icon_match import MIN_CLIENT_HEIGHT, MIN_CLIENT_WIDTH
+    from ..capture.ocr_win import invalidate_cache
+    from ..clock import SessionClock
+
+    info = guard.inspect()
+    if guard.stopped or info.hwnd != guard.initial_hwnd:
+        return aborted()
+    if info.uipi_blocked:
+        return result(False, "UIPI 拦截了前台窗口操作", uipi_blocked=True)
+    if not info.hwnd or not info.safe:
+        return result(False, "没有可安全操作的前台窗口", blocked=True)
+    rect = popup_client_rect(info.hwnd)
+    if not rect:
+        return result(False, "前台窗口已最小化或没有可见客户区", blocked=True)
+    prefix = "" if live else "[演练] "
+    if kind == "safe_back":
+        if live:
+            backend = make_input_backend(live=True)
+            backend.killswitch = guard.switch
+            if guard.stopped:
+                return aborted()
+            backend.safe_back()
+            invalidate_cache(reason="safe_back")
+        return result(True, prefix + "安全返回（Esc）", instant=True, keys=["escape"])
+
+    if rect[2] - rect[0] < MIN_CLIENT_WIDTH or rect[3] - rect[1] < MIN_CLIENT_HEIGHT:
+        return result(False, "前台窗口过小，无法安全点击", status="too_small")
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="popup")
+    try:
+        future = asyncio.get_running_loop().run_in_executor(pool, _popup_target, kind, rect)
+        deadline = time.monotonic() + 2.0
+        while not future.done():
+            if guard.stopped:
+                future.cancel()
+                return aborted()
+            if time.monotonic() >= deadline:
+                future.cancel()
+                return result(False, "弹窗定位超时，未点击", status="timeout")
+            await asyncio.wait([future], timeout=0.015)
+        point, meta = future.result()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    if guard.stopped:
+        return aborted()
+    if point is None:
+        message = "未找到安全的边缘空白区" if kind == "popup_edge" else "未可靠识别关闭图标"
+        return result(False, message + "，未点击", status="miss")
+    x, y = point
+    if exclude_rect and exclude_rect[0] <= x < exclude_rect[2] and exclude_rect[1] <= y < exclude_rect[3]:
+        return result(False, "目标被 Freefall 遮挡，未点击", blocked=True)
+    target = inspect_window_at(x, y)
+    if target.get("uipi_blocked"):
+        return result(False, "UIPI 拦截了点击", uipi_blocked=True)
+    if target.get("hwnd") != info.root_hwnd or popup_client_rect(info.hwnd) != rect:
+        return result(False, "窗口已移动或目标被遮挡，未点击", blocked=True)
+
+    def still_on_target():
+        cx, cy = cursor_position()
+        under = inspect_window_at(cx, cy)
+        return (abs(cx - x) <= 1 and abs(cy - y) <= 1 and not under.get("uipi_blocked")
+                and under.get("hwnd") == info.root_hwnd and popup_client_rect(info.hwnd) == rect)
+
+    if live:
+        executor = Executor(make_input_backend(live=True), SessionClock(), guard.switch, live=True)
+        try:
+            if not await _post_click(executor, guard, x, y, "left", 1, validate_point=still_on_target):
+                return aborted()
+        finally:
+            executor.release_all()
+    return result(True, f"{prefix}点击 ({x}, {y})", instant=True, x=x, y=y, **meta)
+
+
+_COMMON_WIN_FOLDERS: dict[str, Path] = {
+    "downloads": Path.home() / "Downloads",
+    "下载": Path.home() / "Downloads",
+    "desktop": Path.home() / "Desktop",
+    "桌面": Path.home() / "Desktop",
+    "documents": Path.home() / "Documents",
+    "文档": Path.home() / "Documents",
+    "pictures": Path.home() / "Pictures",
+    "图片": Path.home() / "Pictures",
+    "home": Path.home(),
+}
+
+_SAFE_WIN_APPS: dict[str, list[str]] = {
+    "notepad": ["notepad.exe"],
+    "记事本": ["notepad.exe"],
+    "calculator": ["calc.exe"],
+    "计算器": ["calc.exe"],
+    "explorer": ["explorer.exe"],
+    "文件资源管理器": ["explorer.exe"],
+    "我的电脑": ["explorer.exe"],
+    "此电脑": ["explorer.exe"],
+    "paint": ["mspaint.exe"],
+    "画图": ["mspaint.exe"],
+    "edge": ["msedge.exe"],
+    "microsoft edge": ["msedge.exe"],
+    "浏览器": ["msedge.exe"],
+    "chrome": ["chrome.exe"],
+    "google chrome": ["chrome.exe"],
+    "谷歌浏览器": ["chrome.exe"],
+    "terminal": ["wt.exe"],
+    "windows terminal": ["wt.exe"],
+    "终端": ["wt.exe"],
+    "powershell": ["powershell.exe"],
+    "cmd": ["cmd.exe"],
+    "命令提示符": ["cmd.exe"],
+    "任务管理器": ["taskmgr.exe"],
+    "task manager": ["taskmgr.exe"],
+    "vscode": ["code.cmd"],
+    "visual studio code": ["code.cmd"],
+}
+
+_WIN_URI_TARGETS: dict[str, str] = {
+    "设置": "ms-settings:",
+    "系统设置": "ms-settings:",
+    "settings": "ms-settings:",
+    "蓝牙": "ms-settings:bluetooth",
+    "网络设置": "ms-settings:network",
+    "显示设置": "ms-settings:display",
+    "声音设置": "ms-settings:sound",
+}
+
+_APP_ALIASES: dict[str, list[str]] = {
+    "反重力": ["Antigravity"],
+    "antigravity": ["Antigravity"],
+    "codex": ["Codex"],
+    "微信": ["微信", "WeChat", "Weixin"],
+    "wechat": ["WeChat", "微信", "Weixin"],
+    "qq": ["QQ", "腾讯QQ"],
+    "网易云": ["网易云音乐", "CloudMusic"],
+    "网易云音乐": ["网易云音乐", "CloudMusic"],
+    "飞书": ["飞书", "Feishu", "Lark"],
+    "钉钉": ["钉钉", "DingTalk"],
+    "浏览器": ["Microsoft Edge", "Google Chrome", "Edge", "Chrome"],
+    "谷歌浏览器": ["Google Chrome", "Chrome"],
+    "音乐": ["网易云音乐", "QQ音乐", "Spotify", "Music"],
+    "b站": ["哔哩哔哩", "bilibili"],
+    "哔哩哔哩": ["哔哩哔哩", "bilibili"],
+    "word": ["Word"],
+    "excel": ["Excel"],
+    "ppt": ["PowerPoint"],
+    "steam": ["Steam"],
+}
+
+
+_WEB_SHORTCUTS: dict[str, str] = {
+    "b站": "https://www.bilibili.com",
+    "哔哩哔哩": "https://www.bilibili.com",
+    "bilibili": "https://www.bilibili.com",
+    "百度": "https://www.baidu.com",
+    "知乎": "https://www.zhihu.com",
+    "github": "https://github.com",
+    "youtube": "https://www.youtube.com",
+    "油管": "https://www.youtube.com",
+    "google": "https://www.google.com",
+    "谷歌": "https://www.google.com",
+    "deepseek": "https://chat.deepseek.com",
+    "小红书": "https://www.xiaohongshu.com",
+    "抖音": "https://www.douyin.com",
+    "微博": "https://weibo.com",
+}
+
+
+def _find_start_menu_shortcut(terms: list[str]) -> Path | None:
+    """Safely locate an installed app shortcut (.lnk/.url) from Desktop and Start Menu.
+
+    Supports exact, prefix, substring, and voice-typo fuzzy matching (e.g.
+    "明日子方舟" -> "明日方舟.lnk"); uninstall shortcuts are always skipped.
+    """
+    if sys.platform != "win32":
+        return None
+    roots: list[Path] = [Path.home() / "Desktop"]
+    public_desktop = Path(os.environ.get("PUBLIC", r"C:\Users\Public")) / "Desktop"
+    if public_desktop.is_dir():
+        roots.append(public_desktop)
+    appdata = os.environ.get("APPDATA")
+    progdata = os.environ.get("PROGRAMDATA")
+    if appdata:
+        roots.append(Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
+    if progdata:
+        roots.append(Path(progdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
+
+    lowers = [t.lower().strip() for t in terms if t and t.strip()]
+    exact_match: Path | None = None
+    prefix_match: Path | None = None
+    partial_match: Path | None = None
+    best_fuzzy: tuple[float, Path | None] = (0.0, None)
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            for pattern in ("*.lnk", "*.url"):
+                for lnk in root.rglob(pattern):
+                    stem = lnk.stem.lower()
+                    if any(bad in stem for bad in ("卸载", "uninstall", "remove", "repair", "修复")):
+                        continue
+                    if any(stem == t for t in lowers):
+                        exact_match = lnk
+                        break
+                    if prefix_match is None and any(stem.startswith(t) for t in lowers):
+                        prefix_match = lnk
+                    if partial_match is None and any(t in stem for t in lowers):
+                        partial_match = lnk
+                    # Voice-dictation typo resilience (e.g. "明日子方舟" -> "明日方舟")
+                    for t in lowers:
+                        if len(t) >= 2 and len(stem) >= 2:
+                            score = difflib.SequenceMatcher(None, t, stem).ratio()
+                            if score > best_fuzzy[0]:
+                                best_fuzzy = (score, lnk)
+                if exact_match is not None:
+                    break
+        except OSError:
+            continue
+        if exact_match is not None:
+            break
+    if exact_match:
+        return exact_match
+    if prefix_match:
+        return prefix_match
+    if partial_match:
+        return partial_match
+    if best_fuzzy[0] >= 0.68 and best_fuzzy[1] is not None:
+        return best_fuzzy[1]
+    return None
+
+
+@dataclass
+class AgentResult:
+    target: str
+    ok: bool
+    output: str = ""
+    error: str | None = None
+    channel: str = ""
+    model: str = ""
+    duration_sec: float = 0.0
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target": self.target,
+            "ok": self.ok,
+            "channel": self.channel,
+            "model": self.model,
+            "duration_sec": self.duration_sec,
+            "output": self.output,
+            "error": self.error,
+            "meta": self.meta,
+        }
+
+
+# ------------------------------------------------------------------ Win32 UI helpers
+def list_visible_windows() -> list[tuple[int, str]]:
+    """Return [(hwnd, title), ...] for visible top-level Windows."""
+    if sys.platform != "win32":
+        return []
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [EnumWindowsProc, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+
+    found: list[tuple[int, str]] = []
+
+    def _cb(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value.strip()
+        if title:
+            found.append((int(hwnd), title))
+        return True
+
+    cb = EnumWindowsProc(_cb)
+    user32.EnumWindows(cb, 0)
+    return found
+
+
+def focus_window_by_title(keywords: list[str] | str) -> tuple[bool, str]:
+    """Bring the first visible window whose title contains any keyword to the foreground."""
+    if sys.platform != "win32":
+        return False, "Window focus requires Windows"
+    if isinstance(keywords, str):
+        keywords = [keywords]
+    lowers = [k.lower() for k in keywords if k]
+    for hwnd, title in list_visible_windows():
+        if any(k in title.lower() for k in lowers):
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            SW_RESTORE = 9
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, SW_RESTORE)
+            # AttachThreadInput workaround isn't always needed; try SetForegroundWindow cleanly.
+            user32.ShowWindow(hwnd, 5)  # SW_SHOW
+            user32.SetForegroundWindow(hwnd)
+            return True, title
+    return False, f"未找到标题包含 {keywords} 的运行中窗口"
+
+
+def set_windows_clipboard(text: str) -> bool:
+    """Write UTF-16 text to Windows clipboard safely via ctypes."""
+    if sys.platform != "win32":
+        return False
+    from ctypes import wintypes
+
+    CF_UNICODETEXT = 13
+    GMEM_MOVEABLE = 0x0002
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    user32.OpenClipboard.argtypes = [wintypes.HWND]
+    user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+    user32.SetClipboardData.restype = wintypes.HANDLE
+
+    data = (text + "\0").encode("utf-16-le")
+    for _ in range(5):
+        if user32.OpenClipboard(None):
+            break
+        time.sleep(0.05)
+    else:
+        return False
+    hmem = None
+    try:
+        user32.EmptyClipboard()
+        hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+        if not hmem:
+            return False
+        ptr = kernel32.GlobalLock(hmem)
+        if not ptr:
+            kernel32.GlobalFree(hmem)
+            return False
+        ctypes.memmove(ptr, data, len(data))
+        kernel32.GlobalUnlock(hmem)
+        if not user32.SetClipboardData(CF_UNICODETEXT, hmem):
+            kernel32.GlobalFree(hmem)
+            return False
+        hmem = None  # owned by clipboard now
+        return True
+    finally:
+        user32.CloseClipboard()
+        if hmem:
+            kernel32.GlobalFree(hmem)
+
+
+def trigger_windows_voice_typing() -> bool:
+    """Press Win+H (tagged with OUR_TAG) to open Windows native Chinese/English voice dictation."""
+    if sys.platform != "win32":
+        return False
+    from ..act.events import OSEvent
+    from ..act.windows import WindowsBackend
+
+    backend = WindowsBackend()
+    for ev in (
+        OSEvent(kind="key_down", key="cmd"),
+        OSEvent(kind="key_down", key="h"),
+        OSEvent(kind="key_up", key="h"),
+        OSEvent(kind="key_up", key="cmd"),
+    ):
+        backend.post(ev)
+    return True
+
+
+def _open_drive(drive: str, live: bool) -> tuple[bool, str]:
+    path = f"{drive}:\\"
+    if not os.path.isdir(path):
+        return False, f"盘符 {path} 不存在"
+    if not live:
+        return True, f"[演练] 将打开 {path}"
+    try:
+        os.startfile(path)
+        return True, f"已打开 {path}"
+    except OSError as exc:
+        return False, f"无法打开 {path} {exc}"
+
+
+def _open_shortcut(match):
+    try:
+        os.startfile(match.path)
+        return True, f"Opened shortcut: {Path(match.path).name} ({match.canonical_name})"
+    except OSError as exc:
+        return False, f"无法打开快捷方式 {match.path} {exc}"
+
+
+def open_windows_target(name: str) -> tuple[bool, str]:
+    """Safely open a known folder, URI, Start Menu shortcut, or allowlisted Windows app."""
+    if sys.platform != "win32":
+        return False, "open_windows_target is Windows-only"
+    clean = name.strip().strip('"').strip("'")
+    if not clean:
+        return False, "empty open target"
+    key = clean.lower()
+
+    if drive := instant.extract_drive_letter(clean):
+        return _open_drive(drive, True)
+
+    # 1. Known user folders
+    if key in _COMMON_WIN_FOLDERS:
+        folder = _COMMON_WIN_FOLDERS[key]
+        if folder.exists():
+            os.startfile(str(folder))  # type: ignore[attr-defined]
+            return True, f"Opened folder {folder}"
+
+    # 2. Windows Settings URIs (e.g. 设置 / 蓝牙)
+    if key in _WIN_URI_TARGETS:
+        os.startfile(_WIN_URI_TARGETS[key])  # type: ignore[attr-defined]
+        return True, f"Opened {_WIN_URI_TARGETS[key]}"
+
+    # Existing absolute path to folder
+    p = Path(clean).expanduser()
+    if p.is_absolute() and p.is_dir():
+        os.startfile(str(p))  # type: ignore[attr-defined]
+        return True, f"Opened folder {p}"
+
+    match = resolve_app_target(clean)
+    if match and match.path and os.path.isfile(match.path):
+        return _open_shortcut(match)
+
+    # 3. Focus already-running window (Antigravity, Codex, WeChat, etc.)
+    aliases = _APP_ALIASES.get(key, [clean])
+    focused, title = focus_window_by_title(aliases)
+    if focused:
+        return True, f"Focused window: {title}"
+
+    # 4. Allowlisted system app launch
+    if key in _SAFE_WIN_APPS:
+        try:
+            subprocess.Popen(_SAFE_WIN_APPS[key], stdin=subprocess.DEVNULL)
+            return True, f"Launched {clean}"
+        except OSError as exc:
+            return False, f"Failed to launch {clean}: {exc}"
+
+    # 5. Installed Windows Start Menu / Desktop .lnk shortcut
+    shortcut = _find_start_menu_shortcut(aliases)
+    if shortcut is not None:
+        try:
+            os.startfile(str(shortcut))  # type: ignore[attr-defined]
+            return True, f"Opened shortcut: {shortcut.name}"
+        except OSError as exc:
+            return False, f"Failed to open {shortcut.name}: {exc}"
+
+    # 6. Common Chinese/global website shortcuts (if no local desktop app matched)
+    if key in _WEB_SHORTCUTS:
+        os.startfile(_WEB_SHORTCUTS[key])  # type: ignore[attr-defined]
+        return True, f"Opened web: {_WEB_SHORTCUTS[key]}"
+
+    return False, f"Unsupported or not-installed Windows target: {clean!r}"
+
+
+# ------------------------------------------------------------------ Routing
+_SCREEN_PATTERNS = re.compile(
+    r"(关闭|关掉|退出当前窗口|最小化|最大化|缩小窗口|放大窗口|进入|选中|打开|启动|开启|切到|切换到|点击|点一下|帮我点|双击|右键|滚屏|向下滚|向上滚|往下滚|往上滚|滚动|截屏|看屏幕|屏幕上|"
+    r"回到桌面|返回桌面|显示桌面|放大|缩小|静音|音量|下一个标签|上一个标签|刷新|"
+    r"click|scroll|double click|drag|press\s+\w+|open\s+)",
+    re.IGNORECASE,
+)
+_ANTIGRAVITY_PATTERNS = re.compile(r"(反重力|antigravity|agy|新建对话|主控协调)", re.IGNORECASE)
+_DEEPSEEK_PATTERNS = re.compile(
+    r"(deepseek|深度思考|推演|复盘|翻译|润色|总结|提炼|数学|证明|文案)", re.IGNORECASE
+)
+_CODEX_PATTERNS = re.compile(
+    r"(codex|写代码|重构|修\s*bug|debug|代码审查|review|脚本|单测|pytest|git)", re.IGNORECASE
+)
+
+
+def classify_target(task: str) -> str:
+    """Choose the best execution engine for a task: screen | antigravity | deepseek | codex."""
+    text = task.strip()
+    if _ANTIGRAVITY_PATTERNS.search(text):
+        return "antigravity"
+    if (_SCREEN_PATTERNS.search(text) or instant.match(text) is not None
+            or instant.needs_text_plan(text) or instant.is_session_cancel(text)):
+        return "screen"
+    if _CODEX_PATTERNS.search(text):
+        return "codex"
+    if _DEEPSEEK_PATTERNS.search(text):
+        return "deepseek"
+    return "deepseek"
+
+
+# ------------------------------------------------------------------ Controller
+class TriAgentController:
+    """Controls local Codex CLI, Antigravity, and DeepSeek API from Freefall Windows."""
+
+    def __init__(self, config: Config | None = None, workspace: str | None = None, *,
+                 memory_ttl_s: float = 60.0, max_steps: int = 3):
+        self.config = config or load_config()
+        self.memory = SessionMemory(memory_ttl_s)
+        self.max_steps = max(1, int(max_steps))
+        clean_ws = (workspace or "").strip().strip('"').strip("'")
+        self.workspace = str(Path(clean_ws).resolve()) if clean_ws else os.getcwd()
+
+    # ---- Health / status ----
+    def status(self) -> dict[str, Any]:
+        codex_bin = chatgpt.find_codex(self.config)
+        codex_login = chatgpt.login_status(codex_bin) if codex_bin else "missing"
+
+        ds_src = self.config.api_key_source("deepseek")
+        ds_url = self.config.base_url("deepseek")
+
+        ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+        ls_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+        agy_windows = [t for _, t in list_visible_windows() if "antigravity" in t.lower()]
+
+        return {
+            "codex": {
+                "ready": bool(codex_bin and codex_login == "chatgpt"),
+                "binary": codex_bin,
+                "login_status": codex_login,
+            },
+            "deepseek": {
+                "ready": bool(ds_src),
+                "key_source": ds_src,
+                "base_url": ds_url,
+            },
+            "antigravity": {
+                "ready": bool((ls_addr and ls_token) or agy_windows),
+                "api_connected": bool(ls_addr and ls_token),
+                "ls_address": ls_addr or None,
+                "desktop_windows": agy_windows[:3],
+            },
+        }
+
+    # ---- 1. Local Codex CLI ----
+    def run_codex(
+        self,
+        prompt: str,
+        *,
+        cwd: str | None = None,
+        sandbox: str = "read-only",
+        model: str | None = None,
+        effort: str = "medium",
+        timeout: int = 240,
+    ) -> AgentResult:
+        started = time.perf_counter()
+        codex_bin = chatgpt.find_codex(self.config)
+        if not codex_bin:
+            return AgentResult(
+                target="codex",
+                ok=False,
+                channel="codex-cli",
+                error=chatgpt.ownership_issue() or chatgpt.INSTALL_HINT,
+                duration_sec=round(time.perf_counter() - started, 2),
+            )
+        clean_cwd = (cwd or self.workspace or "").strip().strip('"').strip("'")
+        work_dir = str(Path(clean_cwd).expanduser().resolve()) if clean_cwd else os.getcwd()
+        headless_notice = (
+            "[Headless Subtask Notice] You are invoked non-interactively by Freefall Windows "
+            "in ephemeral mode. Do NOT search `.codex/sessions` or run `chat-backup` / create `聊天备份/` "
+            "directories. Complete only the requested task in the target workspace and return a concise report.\n\n"
+        )
+        env = chatgpt.child_env(codex_bin)
+        env["NO_COLOR"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+
+        fd, out_path = tempfile.mkstemp(prefix="freefall_codex_", suffix=".md")
+        os.close(fd)
+        try:
+            cmd = [
+                codex_bin,
+                "exec",
+                "--color",
+                "never",
+                "--skip-git-repo-check",
+                "--ephemeral",
+                "-c",
+                'approval_policy="never"',
+                "--sandbox",
+                sandbox,
+                "--cd",
+                work_dir,
+                "-c",
+                f"model_reasoning_effort={effort}",
+            ]
+            if model:
+                cmd.extend(["--model", model])
+            cmd.extend(["--output-last-message", out_path, "-"])
+
+            proc = subprocess.run(
+                cmd,
+                input=headless_notice + prompt,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            last_msg = Path(out_path).read_text(encoding="utf-8", errors="replace").strip() if Path(out_path).is_file() else ""
+            output = last_msg or (proc.stdout or "").strip()
+            ok = proc.returncode == 0 and bool(output)
+            err = None if ok else ((proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-1200:])
+            return AgentResult(
+                target="codex",
+                ok=ok,
+                channel="codex-cli",
+                model=model or "codex-default",
+                output=output,
+                error=err,
+                duration_sec=round(time.perf_counter() - started, 2),
+                meta={"cwd": work_dir, "sandbox": sandbox, "exit_code": proc.returncode},
+            )
+        except subprocess.TimeoutExpired:
+            return AgentResult(
+                target="codex",
+                ok=False,
+                channel="codex-cli",
+                model=model or "codex-default",
+                error=f"Codex timed out after {timeout}s",
+                duration_sec=round(time.perf_counter() - started, 2),
+            )
+        except Exception as exc:
+            return AgentResult(
+                target="codex",
+                ok=False,
+                channel="codex-cli",
+                error=str(exc),
+                duration_sec=round(time.perf_counter() - started, 2),
+            )
+        finally:
+            try:
+                Path(out_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    # ---- 2. DeepSeek API ----
+    def run_deepseek(
+        self,
+        prompt: str,
+        *,
+        model: str = "deepseek-chat",
+        system: str | None = None,
+        timeout: int = 120,
+    ) -> AgentResult:
+        started = time.perf_counter()
+        api_key = self.config.api_key("deepseek")
+        if not api_key:
+            return AgentResult(
+                target="deepseek",
+                ok=False,
+                channel="deepseek-api",
+                model=model,
+                error="DEEPSEEK_API_KEY 未配置。请运行 `setx DEEPSEEK_API_KEY sk-...` 或写入 ~/.gemini/config/deepseek.env。",
+                duration_sec=round(time.perf_counter() - started, 2),
+            )
+        base_url = self.config.base_url("deepseek").rstrip("/")
+        endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
+
+        messages: list[dict[str, str]] = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": prompt})
+
+        payload: dict[str, Any] = {"model": model, "messages": messages, "stream": False}
+        if "reasoner" not in model.lower():
+            payload["temperature"] = 0.3
+
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "freefall-windows/0.1",
+        }
+        is_official = "api.deepseek.com" in endpoint.lower()
+        direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        sys_opener = urllib.request.build_opener()
+        openers = [direct_opener, sys_opener] if (is_official and urllib.request.getproxies()) else [direct_opener] if is_official else [sys_opener, direct_opener]
+
+        last_err: str | None = None
+        for opener in openers:
+            req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
+            try:
+                with opener.open(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                msg = (data.get("choices") or [{}])[0].get("message") or {}
+                content = (msg.get("content") or "").strip()
+                reasoning = (msg.get("reasoning_content") or "").strip()
+                usage = data.get("usage") or {}
+                return AgentResult(
+                    target="deepseek",
+                    ok=bool(content),
+                    channel="deepseek-api",
+                    model=data.get("model") or model,
+                    output=content,
+                    error=None if content else "DeepSeek 返回空响应",
+                    duration_sec=round(time.perf_counter() - started, 2),
+                    meta={"usage": usage, "has_reasoning": bool(reasoning)},
+                )
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")[:400]
+                return AgentResult(
+                    target="deepseek",
+                    ok=False,
+                    channel="deepseek-api",
+                    model=model,
+                    error=f"HTTP {exc.code}: {err_body}",
+                    duration_sec=round(time.perf_counter() - started, 2),
+                )
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_err = str(exc)
+                continue
+
+        return AgentResult(
+            target="deepseek",
+            ok=False,
+            channel="deepseek-api",
+            model=model,
+            error=f"网络错误: {last_err}",
+            duration_sec=round(time.perf_counter() - started, 2),
+        )
+
+    # ---- 3. Antigravity (反重力) ----
+    def run_antigravity(
+        self,
+        prompt: str,
+        *,
+        title: str | None = None,
+        model: str = "flash",
+        auto_send_ui: bool = False,
+        timeout: int = 15,
+    ) -> AgentResult:
+        """Control Antigravity via official ConversationService API or Windows desktop handoff."""
+        started = time.perf_counter()
+        ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+        csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+        project_id = os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
+
+        # Channel 1: Official local ConversationService HTTP+JSON API
+        if ls_addr and csrf:
+            url = f"http://{ls_addr}/product.v1.ConversationService/CreateConversation"
+            req_body: dict[str, Any] = {
+                "title": (title or f"Freefall: {prompt[:28]}").strip(),
+                "model": model,
+                "tags": ["freefall-windows"],
+                "prompt": [{"text": prompt}],
+            }
+            if project_id:
+                req_body["projectId"] = project_id
+            headers = {
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-antigravity-csrf-token": csrf,
+            }
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(req_body, ensure_ascii=False).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            try:
+                with opener.open(req, timeout=timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                conv = data.get("conversation") or {}
+                conv_id = conv.get("id", "")
+                run_state = (conv.get("state") or {}).get("runState", "")
+                return AgentResult(
+                    target="antigravity",
+                    ok=bool(conv_id),
+                    channel="antigravity-api",
+                    model=model,
+                    output=f"已在反重力（Antigravity）创建并派发新对话。\n对话 ID: {conv_id}\n状态: {run_state or '已提交'}",
+                    duration_sec=round(time.perf_counter() - started, 2),
+                    meta={"conversation_id": conv_id, "run_state": run_state},
+                )
+            except Exception as exc:
+                api_err = str(exc)
+        else:
+            api_err = "未检测到 ANTIGRAVITY_LS_ADDRESS / ANTIGRAVITY_CSRF_TOKEN，切换桌面窗口控制通道"
+
+        # Channel 2: Native Windows desktop handoff (focus Antigravity window + clipboard)
+        if sys.platform == "win32":
+            copied = set_windows_clipboard(prompt)
+            focused, info = focus_window_by_title(["Antigravity"])
+            if focused:
+                sent_note = "已聚焦反重力窗口并将指令写入剪贴板（按 Ctrl+V 即可发送）。"
+                if auto_send_ui and copied:
+                    from ..act.events import OSEvent
+                    from ..act.windows import WindowsBackend
+
+                    time.sleep(0.18)
+                    wb = WindowsBackend()
+                    for ev in (
+                        OSEvent(kind="key_down", key="control"),
+                        OSEvent(kind="key_down", key="v"),
+                        OSEvent(kind="key_up", key="v"),
+                        OSEvent(kind="key_up", key="control"),
+                        OSEvent(kind="sleep", ms=80),
+                        OSEvent(kind="key_down", key="return"),
+                        OSEvent(kind="key_up", key="return"),
+                    ):
+                        wb.post(ev)
+                    sent_note = f"已聚焦反重力窗口（{info}）并自动粘贴发送指令。"
+                return AgentResult(
+                    target="antigravity",
+                    ok=True,
+                    channel="antigravity-desktop",
+                    model="antigravity-ui",
+                    output=sent_note,
+                    duration_sec=round(time.perf_counter() - started, 2),
+                    meta={"window": info, "clipboard": copied, "auto_sent": auto_send_ui, "api_note": api_err},
+                )
+            return AgentResult(
+                target="antigravity",
+                ok=False,
+                channel="antigravity-desktop",
+                error=f"{api_err}；且未找到运行中的 Antigravity 桌面窗口（{info}）。",
+                duration_sec=round(time.perf_counter() - started, 2),
+            )
+
+        return AgentResult(
+            target="antigravity",
+            ok=False,
+            channel="antigravity-api",
+            error=api_err,
+            duration_sec=round(time.perf_counter() - started, 2),
+        )
+
+    def list_antigravity_conversations(self, page_size: int = 10) -> list[dict[str, Any]]:
+        """List recent Antigravity conversations when ConversationService API is available."""
+        ls_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+        csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+        if not (ls_addr and csrf):
+            return []
+        url = f"http://{ls_addr}/product.v1.ConversationService/ListConversations"
+        headers = {
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": csrf,
+        }
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(
+            url,
+            data=json.dumps({"pageSize": page_size, "includeArchived": False}).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with opener.open(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return data.get("conversations") or []
+        except Exception:
+            return []
+
+    def cancel_session(self):
+        from ..capture.ocr_win import cancel_prefetch
+
+        self.memory.clear()
+        cancel_prefetch()
+
+    async def _run_text(self, task, epoch, live, switch, voice_cancelled, exclude_rect, drive=None):
+        import httpx
+        from ..act.interrupt import UserInputMonitor
+        from ..capture.ocr_win import invalidate_cache
+        from . import text_planner as planner
+
+        started = time.monotonic()
+        history = self.memory.snapshot()
+        goal = history[-1].active_goal if history else ""
+        search = re.match(r"^(?:搜索|查找|找一下|寻找|找找|找到|搜一下|找)(.+)", instant._clean(task))
+        if search:
+            goal = search[1].removesuffix("文件夹")
+        actions = []
+        title = ""
+        monitor = None
+
+        def stopped():
+            return switch.stopped or not self.memory.current(epoch) or (voice_cancelled and voice_cancelled())
+
+        def remember():
+            self.memory.record(task[:512], " → ".join(actions), goal, title, epoch=epoch)
+
+        def finish(status, message, **meta):
+            ok = status in {"done", "preview", "pending"}
+            if status == "done":
+                self.memory.clear(epoch=epoch)
+            elif actions and live and status in {"pending", "max_steps"}:
+                remember()
+            return AgentResult(target="screen", channel="slow-text", model=planner.model_name(), ok=ok,
+                               output=message if ok else "", error=None if ok else message,
+                               duration_sec=round(time.monotonic() - started, 3),
+                               meta={"status": status, "steps": len(actions), **meta})
+
+        async def observe():
+            if stopped():
+                raise InterruptedError
+            if actions and await _async_interruptible_sleep(0.18, switch):
+                raise InterruptedError
+            return await planner.bounded(lambda: planner.observe(not actions, exclude_rect), stopped, 2.95)
+
+        try:
+            if not planner.api_key():
+                return finish("unconfigured", "未配置纯文本模型密钥，请设置 FREEFALL_SLOW_API_KEY 或 DEEPSEEK_API_KEY。")
+            if live:
+                monitor = UserInputMonitor(switch, on_kill=self.cancel_session)
+                monitor.start()
+                if monitor.error:
+                    return finish("blocked", "Esc×2 急停监听不可用，未执行。")
+            if stopped():
+                raise InterruptedError
+            if drive:
+                ok, message = _open_drive(drive, live)
+                if not ok or not live:
+                    return finish("preview" if ok else "unavailable", message)
+                invalidate_cache(reason="drive")
+                actions.append(f"打开 {drive} 盘")
+                # Explorer may activate asynchronously. Never plan against the old window.
+                deadline = time.monotonic() + 1.5
+                while True:
+                    if stopped():
+                        raise InterruptedError
+                    try:
+                        _, title, _, cls = planner.foreground()
+                        if cls in planner.EXPLORER and re.search(rf"(?i){drive}\s*[:：盘]", title):
+                            break
+                    except planner.UnsafeWindow:
+                        pass
+                    if time.monotonic() >= deadline:
+                        return finish("pending", "已请求打开盘符，尚未确认目标窗口，未继续点击。")
+                    await asyncio.sleep(0.04)
+            view = await observe()
+            title = view.title
+            if drive and (view.window_class not in planner.EXPLORER or not re.search(rf"(?i){drive}\s*[:：盘]", title)):
+                raise planner.UnsafeWindow
+            previous = None
+            while len(actions) < self.max_steps:
+                if stopped():
+                    raise InterruptedError
+                current = Turn(task[:512], " → ".join(actions), goal, title, started)
+                turns = (*history[-2:], current)
+                raw = await planner.bounded(lambda: planner.request(self.config, turns, view),
+                                            stopped, planner.REQUEST_TIMEOUT)
+                action = planner.parse_action(raw, len(view.boxes))
+                if stopped():
+                    raise InterruptedError
+                kind = action["action"]
+                goal = action.get("active_goal") or goal
+                if kind == "done" or action.get("active_goal") == "done":
+                    return finish("done", action.get("reason") or "目标已完成。")
+                if not live:
+                    return finish("preview", f"[演练] {kind} {action.get('reason', '')}", action=kind)
+                signature = (kind, action[planner.FIELDS[kind]], view)
+                if signature == previous:
+                    return finish("pending", "界面未变化，已暂停重复操作，请补充位置或目标。")
+                previous = signature
+                await planner.act(action, view, switch, stopped, "\n".join(t.utterance for t in turns))
+                actions.append(f"{kind} {action[planner.FIELDS[kind]]}")
+                remember()
+                after = await observe()
+                if after.hwnd != view.hwnd and (kind not in {"open_path", "double_click_id"}
+                                                or after.window_class not in planner.EXPLORER):
+                    raise planner.UnsafeWindow
+                view, title = after, after.title
+                if goal and title.split(" - ")[0].strip().casefold() == goal.casefold():
+                    return finish("done", f"已到达「{goal}」。")
+            return finish("max_steps", f"已达到 {self.max_steps} 步上限，已暂停，可补充目标位置。")
+        except InterruptedError:
+            if switch.stopped:
+                self.memory.clear(epoch=epoch)
+            return finish("cancelled", "当前任务已中止。", cancelled=True)
+        except (TimeoutError, httpx.TimeoutException):
+            return finish("timeout", "观察或纯文本请求超时，已停止。")
+        except planner.InvalidAction:
+            return finish("invalid", "模型返回了无效或不安全的动作，已停止。")
+        except PermissionError:
+            return finish("blocked", "UIPI 或窗口权限阻止了操作。", uipi_blocked=True)
+        except planner.UnsafeWindow:
+            return finish("blocked", "前台窗口不可用或已变化，已停止。")
+        except httpx.HTTPError:
+            return finish("offline", "纯文本服务连接失败，请检查网络和配置。")
+        except Exception:
+            return finish("unavailable", "窗口观察或纯文本服务不可用，已停止。")
+        finally:
+            if monitor is not None:
+                monitor.stop()
+
+    async def run_screen_task(
+        self,
+        task: str,
+        *,
+        live: bool = False,
+        provider_spec: str | None = None,
+        decider_spec: str | None = None,
+        max_turns: int = 4,
+        on_log=None,
+        killswitch=None,
+        exclude_rect: tuple[float, float, float, float] | None = None,
+        ocr_wait_s: float = 0.0,
+        voice_cancelled: Callable[[], bool] | None = None,
+    ) -> AgentResult:
+        """Run local commands before text planning or explicitly selected vision.
+
+        Positive ocr_wait_s replaces the four-rescan cap with a polling deadline.
+        """
+        epoch = self.memory.begin()
+        try:
+            result = await self._route_screen(
+                task, epoch=epoch, live=live, provider_spec=provider_spec, decider_spec=decider_spec,
+                max_turns=max_turns, on_log=on_log, killswitch=killswitch, exclude_rect=exclude_rect,
+                ocr_wait_s=ocr_wait_s, voice_cancelled=voice_cancelled)
+            if result.ok and live and result.channel.startswith("instant-"):
+                intent = instant.match(task)
+                if not intent or intent.kind != "type":
+                    self.memory.record(task[:256], intent.kind if intent else result.channel,
+                                       hwnd_title=result.meta.get("target_window", ""), epoch=epoch)
+            return result
+        finally:
+            if killswitch is not None and killswitch.stopped:
+                self.memory.clear(epoch=epoch)
+
+    async def _route_screen(self, task, *, epoch, live, provider_spec, decider_spec, max_turns,
+                            on_log, killswitch, exclude_rect, ocr_wait_s, voice_cancelled):
+        from ..act.backend import make_input_backend
+        from ..act.executor import Executor
+        from ..act.interrupt import UserInputMonitor
+        from ..brain import Brain, BrainConfig
+        from ..capture.backends import make_backend
+        from ..capture.capturer import Capturer
+        from ..capture.displays import cursor_position, pick_display
+        from ..capture.gate import ChangeGate
+        from ..capture.ring import FrameRing
+        from ..clock import SessionClock
+        from ..commands import parse_line
+        from ..decide import get_decider
+        from ..providers import get_provider
+        from ..providers._http import aclose_all
+        from ..safety import KillSwitch, SafetyGate
+        from ..tasks import TaskStore
+        from ..telemetry import Telemetry
+
+        started = time.perf_counter()
+        logs: list[str] = []
+
+        def emit(msg: str) -> None:
+            logs.append(msg)
+            if on_log:
+                on_log(msg)
+
+        from ..voice_win import is_stop_voice_command
+
+        if instant.is_session_cancel(task) or is_stop_voice_command(task):
+            self.cancel_session()
+            if killswitch is not None:
+                killswitch.trigger("紧急停止")
+            return AgentResult(target="screen", ok=False, channel="instant-local", model="instant",
+                               error="已中止", meta={"cancelled": True, "interrupted": True})
+        if (killswitch and killswitch.stopped) or (voice_cancelled and voice_cancelled()):
+            return AgentResult(target="screen", ok=False, channel="instant-local", model="instant",
+                               error="已中止", meta={"cancelled": True})
+
+        # ---- Fast Path 0: Multi-step Chinese chain ("打开明日方舟，等5秒，点击开始游戏，然后点开始唤醒") ----
+        chain_steps = instant.split_chinese_chain(task)
+        if chain_steps is not None:
+            if any(instant.is_session_cancel(part) or is_stop_voice_command(part)
+                   or ((step := instant.match(part)) and step.kind == "stop")
+                   for part in chain_steps):
+                self.cancel_session()
+                if killswitch is not None:
+                    killswitch.trigger("紧急停止")
+                return AgentResult(target="screen", ok=False, channel="instant-chain", model="chain",
+                                   error="已中止", meta={"cancelled": True})
+            emit(f"⛓️ 多步连发命中 ({len(chain_steps)} 步)：{' → '.join(chain_steps)}")
+            step_outputs: list[str] = []
+            ks_chain = killswitch or KillSwitch()
+            for idx, step_text in enumerate(chain_steps, 1):
+                if ks_chain.stopped:
+                    return AgentResult(
+                        target="screen",
+                        ok=False,
+                        channel="instant-chain",
+                        model="chain",
+                        output="\n".join(step_outputs),
+                        error="已由用户急停中止连发队列",
+                        duration_sec=round(time.perf_counter() - started, 2),
+                        meta={"chain": True, "completed_steps": idx - 1, "total_steps": len(chain_steps)},
+                    )
+                emit(f"▶ 步骤 {idx}/{len(chain_steps)}：{step_text}")
+                step_res = await self.run_screen_task(
+                    step_text,
+                    live=live,
+                    provider_spec=provider_spec,
+                    decider_spec=decider_spec,
+                    max_turns=max_turns,
+                    on_log=on_log,
+                    killswitch=ks_chain,
+                    exclude_rect=exclude_rect,
+                    voice_cancelled=voice_cancelled,
+                    ocr_wait_s=12.0 if idx > 1 else 0.0,
+                )
+                step_outputs.append(f"[{idx}/{len(chain_steps)}] {step_text}: {step_res.output or step_res.error}")
+                if not step_res.ok:
+                    return AgentResult(
+                        target="screen",
+                        ok=False,
+                        channel=step_res.channel or "instant-chain",
+                        model=step_res.model or "chain",
+                        output="\n".join(step_outputs),
+                        error=step_res.error,
+                        duration_sec=round(time.perf_counter() - started, 2),
+                        meta={**step_res.meta, "chain": True, "failed_step": idx, "total_steps": len(chain_steps)},
+                    )
+                # Brief settle gap after UI actions so the next screen starts rendering cleanly
+                if idx < len(chain_steps) and not step_res.meta.get("waited"):
+                    if await _async_interruptible_sleep(_delay("MULTI_STEP_GAP", MULTI_STEP_GAP_MS), ks_chain):
+                        return AgentResult(
+                            target="screen",
+                            ok=False,
+                            channel="instant-chain",
+                            model="chain",
+                            output="\n".join(step_outputs),
+                            error="已由用户急停中止连发队列",
+                            duration_sec=round(time.perf_counter() - started, 2),
+                            meta={"chain": True, "completed_steps": idx, "total_steps": len(chain_steps)},
+                        )
+            return AgentResult(
+                target="screen",
+                ok=True,
+                channel="instant-chain",
+                model=f"chain ({len(chain_steps)} steps)",
+                output="\n".join(step_outputs),
+                duration_sec=round(time.perf_counter() - started, 2),
+                meta={"chain": True, "steps": len(chain_steps)},
+            )
+
+        # ---- Fast Path 1: 1ms local instant command (open app/shortcut/scroll/keys/click_text/wait) ----
+        intent = instant.match(task, is_final=True)
+
+        class ScreenExecutor(Executor):
+            async def execute(self, cmd, frame):
+                res = await super().execute(cmd, frame)
+                is_click = (intent is not None and intent.kind == "click") or cmd.verb == "click"
+                if live and is_click and getattr(self.backend, "invalidates_on_release", False) is not True:
+                    from ..capture.ocr_win import invalidate_cache
+
+                    invalidate_cache(reason="post_click")
+                return res
+
+        def local_result(ok, message, **meta):
+            emit(message)
+            return AgentResult(
+                target="screen", ok=ok, channel="instant-local", model="instant",
+                output=message if ok else "", error=None if ok else message, meta=meta,
+                duration_sec=round(time.perf_counter() - started, 3),
+            )
+
+        def aborted(channel="instant-local", model="instant"):
+            return AgentResult(
+                target="screen", ok=False, channel=channel, model=model,
+                error="急停、切窗或新语音已中止点击", meta={"cancelled": True},
+                duration_sec=round(time.perf_counter() - started, 3),
+            )
+
+        if intent and intent.kind == "stop":
+            self.cancel_session()
+            if killswitch is not None:
+                killswitch.trigger("紧急停止")
+            return aborted()
+        if instant.reject_pointer_phrase(task):
+            return local_result(False, "未执行，请确认指令", ocr=False)
+
+        if intent and intent.kind in {"popup_edge", "popup_close", "safe_back"}:
+            monitor = None
+            try:
+                guard = _ClickGuard(killswitch or KillSwitch(), voice_cancelled)
+                if live:
+                    monitor = UserInputMonitor(guard.switch, on_kill=self.cancel_session)
+                    monitor.start()
+                    if monitor.error:
+                        return local_result(False, "Esc×2 急停监听不可用，已阻止操作", blocked=True)
+                return await _run_popup(intent.kind, guard, live, exclude_rect, local_result, aborted)
+            except InterruptedError:
+                return aborted()
+            except Exception as exc:
+                return local_result(False, f"弹窗操作失败：{exc}", status="error")
+            finally:
+                if monitor is not None:
+                    monitor.stop()
+
+        if intent and intent.kind == "blind_click":
+            if not live:
+                return local_result(True, f"[演练] {task}")
+            if sys.platform != "win32":
+                return local_result(False, "盲点点击仅支持 Windows")
+            from .._win32 import get_blind_click_point, inspect_window_at
+
+            guard = _ClickGuard(killswitch or KillSwitch(), voice_cancelled)
+            executor = Executor(make_input_backend(live=True), SessionClock(), guard.switch, live=True)
+            try:
+                if guard.stopped:
+                    return aborted()
+                x, y = get_blind_click_point()
+                if guard.stopped:
+                    return aborted()
+                info = inspect_window_at(x, y)
+                if guard.stopped:
+                    return aborted()
+                if info.get("uipi_blocked"):
+                    return local_result(False, "UIPI 拦截了点击", uipi_blocked=True)
+                if info.get("self_window") or info.get("pid") == os.getpid():
+                    return local_result(False, "已阻止点击 Freefall 自身窗口", self_window=True)
+                guard.allow_hwnd(info.get("hwnd"))
+                if not await _post_click(executor, guard, x, y, intent.button, intent.count):
+                    return aborted()
+                return local_result(True, f"已执行{task} @ ({x}, {y})", x=x, y=y, clicks=intent.count)
+            finally:
+                executor.release_all()
+
+        if intent and intent.kind == "window_action":
+            if not live:
+                return local_result(True, f"[演练] {task}")
+            from .._win32 import execute_window_action, send_window_hotkey
+
+            res = execute_window_action(intent.text, send_hotkey=send_window_hotkey)
+            return local_result(res.ok, res.message, blocked=res.blocked, uipi_blocked=res.uipi_blocked)
+
+        smart = intent is not None and (intent.smart_double or intent.kind == "open")
+
+        async def slow(drive=None):
+            return await self._run_text(task, epoch, live, killswitch or KillSwitch(), voice_cancelled,
+                                        exclude_rect, drive)
+
+        if intent and intent.kind == "open_drive":
+            if self.memory.active_goal:
+                return await slow(intent.text)
+            return local_result(*_open_drive(intent.text, live))
+        if smart and (drive := instant.extract_drive_letter(intent.text)):
+            return local_result(*_open_drive(drive, live))
+
+        if intent is not None and intent.kind == "wait":
+            wait_s = max(0.2, intent.dx / 1000.0)
+            emit(f"⏱️ 等待 {wait_s:.1f} 秒...")
+            if live:
+                ks_w = killswitch or KillSwitch()
+                if await _async_interruptible_sleep(wait_s, ks_w):
+                    return AgentResult(
+                        target="screen",
+                        ok=False,
+                        channel="instant-local",
+                        model="instant (wait)",
+                        error="已由用户急停中止等待",
+                        duration_sec=round(time.perf_counter() - started, 2),
+                    )
+            return AgentResult(
+                target="screen",
+                ok=True,
+                channel="instant-local",
+                model="instant (wait)",
+                output=f"{'已等待' if live else '[演练] 将等待'} {wait_s:.1f} 秒",
+                duration_sec=round(time.perf_counter() - started, 2),
+                meta={"instant": True, "waited": True, "seconds": wait_s},
+            )
+
+        if instant.is_pending_verb_prefix(task) and not (intent and intent.kind in {"press", "click"}):
+            emit(f"⏸ 指令不完整「{task.strip()}」，请说出完整目标（跳过 OCR）")
+            return AgentResult(
+                target="screen",
+                ok=False,
+                channel="instant-local",
+                model="instant (0ms)",
+                error="指令不完整：请说出完整目标（例如「打开微信」）",
+                duration_sec=round(time.perf_counter() - started, 3),
+                meta={"incomplete": True, "ocr": False},
+            )
+
+        text_only = sys.platform == "win32" and not provider_spec
+        if text_only and instant.needs_text_plan(task) and (not intent or intent.kind in {"click_text", "open"}):
+            return await slow()
+
+        # Short bare labels try the local OCR path first.
+        bare_label: str | None = None
+        if intent is None and sys.platform == "win32":
+            from ..capture.ocr_win import SINGLE_CHAR_WHITELIST
+            cleaned = instant._clean(task).strip("《》「」『』\"'")
+            if len(cleaned) == 1 and cleaned not in SINGLE_CHAR_WHITELIST:
+                return local_result(False, "请说出更完整的目标", ocr=False)
+            if (
+                (2 <= len(cleaned) <= 10 or cleaned in SINGLE_CHAR_WHITELIST)
+                and "\n" not in cleaned
+                and not re.search(r"[？?]|(什么|怎么|为什么|多少|哪里|帮我查|帮我看|屏幕|描述|总结|翻译|写代码|重构)", cleaned)
+            ):
+                bare_label = cleaned
+
+        if intent is not None or bare_label is not None:
+            if intent is not None and intent.kind == "open":
+                emit(f"⚡ 毫秒快车道命中: open {intent.text!r} ({'实战' if live else '演练'})")
+                if not live:
+                    return AgentResult(
+                        target="screen",
+                        ok=True,
+                        channel="instant-local",
+                        model="instant (0ms)",
+                        output=f"[演练] 瞬时匹配：打开「{intent.text}」（切到实战模式即可 0.05s 直接打开）",
+                        duration_sec=round(time.perf_counter() - started, 3),
+                        meta={"instant": True, "live": False},
+                    )
+                ok, detail = open_windows_target(intent.text)
+                if ok:
+                    from ..capture.ocr_win import clear_ocr_cache
+
+                    clear_ocr_cache()
+                    return AgentResult(
+                        target="screen",
+                        ok=True,
+                        channel="instant-local",
+                        model="instant (0ms)",
+                        output=f"已立即打开：{detail}",
+                        duration_sec=round(time.perf_counter() - started, 3),
+                        meta={"instant": True, "live": True, "detail": detail},
+                    )
+                emit(f"本地快捷方式未直接命中「{intent.text}」({detail})，尝试本地中文 OCR...")
+                bare_label = intent.text
+
+            if (intent is not None and intent.kind == "click_text") or bare_label is not None:
+                target_label = intent.text if (intent is not None and intent.kind == "click_text") else bare_label
+                click_button = intent.button if (intent is not None and intent.kind == "click_text") else "left"
+                click_count = intent.count if (intent is not None and intent.kind == "click_text") else 1
+                assert target_label is not None
+                labels = []
+                if smart:
+                    match = resolve_app_target(target_label)
+                    if match:
+                        if intent.smart_double and match.path and os.path.isfile(match.path):
+                            if not live:
+                                return local_result(True, f"[演练] 将打开 {match.canonical_name}")
+                            return local_result(*_open_shortcut(match))
+                        labels.extend(match.ocr_candidates)
+                labels.append(target_label)
+                if intent and intent.kind == "open" and instant._clean(task).endswith("文件夹"):
+                    labels.append(target_label + "文件夹")
+                labels = list(dict.fromkeys(labels))
+                if sys.platform == "win32":
+                    from .._win32 import get_active_target_window_rect
+                    from ..capture.ocr_win import (
+                        SINGLE_CHAR_WHITELIST, image_rect, search_text, stretch_image_contrast, take_prefetched_match,
+                    )
+
+                    if len(target_label) == 1 and target_label not in SINGLE_CHAR_WHITELIST:
+                        return local_result(False, "请说出更完整的目标", ocr=False)
+                    cancelled = threading.Event()
+
+                    guard = _ClickGuard(killswitch or KillSwitch(), voice_cancelled)
+                    executor = Executor(make_input_backend(live=live), SessionClock(), guard.switch, live=live)
+                    ocr_aborted = partial(aborted, "instant-ocr", "windows-ocr (zh-CN)")
+                    # asyncio.run waits for its default pool even after cancellation.
+                    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="screen-ocr")
+                    try:
+                        if guard.stopped:
+                            return ocr_aborted()
+
+                        display = pick_display(0)
+                        cap_backend = make_backend("mss")
+                        # MSS can open a separate thread-local handle for one early frame.
+                        def recapture():
+                            from ..capture.backends import MSSBackend
+                            try:
+                                return make_backend("mss").grab(display, native_edge)
+                            finally:
+                                MSSBackend.close_current_thread_handle()
+
+                        # Capture at FULL native display resolution so Chinese game/UI fonts stay razor-sharp for OCR
+                        native_edge = max(int(display.width_pt), int(display.height_pt), 1920)
+                        cached = take_prefetched_match(guard.initial_hwnd, display, labels[0], exclude_rect)
+                        if cached:
+                            hit, (width, height) = cached
+                        else:
+                            hit = None
+                            img = cap_backend.grab(display, native_edge)
+                            width, height = img.width, img.height
+                            sx_scale = width / max(1.0, display.width_pt)
+                            img_exclude = image_rect(exclude_rect, display, (width, height))
+                            img_focus = image_rect(get_active_target_window_rect(), display, (width, height))
+                        if guard.stopped:
+                            return ocr_aborted()
+                        emit(f"🔍 本地极速找字：「{target_label}」...")
+                        ocr_deadline = time.monotonic() + ocr_wait_s if ocr_wait_s > 0 else None
+                        attempt = 0
+                        stretched = ocr_failed = False
+                        while hit is None:
+                            for label in labels:
+                                if guard.stopped:
+                                    return ocr_aborted()
+                                recognize = partial(
+                                    search_text, img, label, exclude_rect=img_exclude,
+                                    hwnd=guard.initial_hwnd, dpi_scale=getattr(display, "scale", sx_scale),
+                                    cancelled=cancelled.is_set,
+                                    recapture=recapture if (attempt == 0 and label == labels[-1]
+                                                             and getattr(cap_backend, "name", None) == "mss")
+                                    else None,
+                                    focus_rect=img_focus, bypass_cache=attempt > 0,
+                                )
+                                future = asyncio.get_running_loop().run_in_executor(pool, recognize)
+                                while not future.done():
+                                    if guard.stopped:
+                                        future.cancel()
+                                        return ocr_aborted()
+                                    await asyncio.wait([future], timeout=0.015)
+                                if guard.stopped:
+                                    if not future.cancelled():
+                                        future.exception()  # Discard a late failure as well as a late hit.
+                                    return ocr_aborted()
+                                try:
+                                    result = future.result()
+                                except TimeoutError:
+                                    return local_result(False, "识别超时，请重试", ocr=True, status="timeout")
+                                except Exception as ocr_exc:
+                                    emit("本地 OCR 暂不可用" if text_only else f"本地 OCR 暂不可用({ocr_exc})，回退 Codex 视觉")
+                                    ocr_failed = True
+                                    break
+                                if result.status in {"ambiguous", "timeout"}:
+                                    message = ("找到多个同名目标，请指定位置" if result.status == "ambiguous"
+                                               else "识别超时，请重试")
+                                    return local_result(False, message, ocr=True, status=result.status)
+                                hit = result.match
+                                if hit is not None:
+                                    break
+                            if hit is not None or ocr_failed or stretched:
+                                break
+                            if guard.stopped:
+                                return ocr_aborted()
+                            delay = OCR_RESCAN_INTERVAL_MS / 1000
+                            if ocr_deadline is not None:
+                                delay = min(delay, ocr_deadline - time.monotonic())
+                            elif attempt >= OCR_RESCAN_MAX_RETRIES:
+                                delay = 0
+                            attempt += 1
+                            if delay <= 0:
+                                img = stretch_image_contrast(img)
+                                stretched = True
+                            else:
+                                if await _async_interruptible_sleep(delay, guard):
+                                    return ocr_aborted()
+                                img = cap_backend.grab(display, native_edge)
+                                width, height = img.width, img.height
+                        if guard.stopped:
+                            return ocr_aborted()
+                        if hit is not None:
+                            sx = display.x + hit.x * (display.width_pt / max(1, width))
+                            sy = display.y + hit.y * (display.height_pt / max(1, height))
+                            meta = {
+                                "ocr": True, "x": int(sx), "y": int(sy), "matched": hit.matched_text,
+                                "ocr_ms": getattr(hit, "elapsed_ms", 0.0), "click_ms": 0.0,
+                                "tier": getattr(hit, "tier", ""), "cache_hit": getattr(hit, "cache_hit", False),
+                            }
+                            if not live:
+                                return AgentResult(
+                                    target="screen",
+                                    ok=True,
+                                    channel="instant-ocr",
+                                    model="windows-ocr (zh-CN)",
+                                    output=f"[演练] OCR 已命中「{hit.matched_text}」(匹配度 {hit.score}) @ ({int(sx)}, {int(sy)})",
+                                    duration_sec=round(time.perf_counter() - started, 3),
+                                    meta=meta,
+                                )
+                            from .._win32 import focus_window_at, inspect_window_at
+
+                            win_info = inspect_window_at(sx, sy)
+                            if guard.stopped:
+                                return ocr_aborted()
+                            if win_info.get("uipi_blocked"):
+                                win_title = win_info.get("title") or "目标窗口"
+                                return AgentResult(
+                                    target="screen",
+                                    ok=False,
+                                    channel="instant-ocr-uipi",
+                                    model="windows-ocr (zh-CN)",
+                                    error=(
+                                        f"已找到「{hit.matched_text}」@ ({int(sx)}, {int(sy)})，但「{win_title}」正在以管理员权限运行，"
+                                        "Windows 安全隔离（UIPI）拦截了点击。请点右上角【🛡️ 管理员重启】或双击「Freefall-Windows-管理员.bat」启动。"
+                                    ),
+                                    duration_sec=round(time.perf_counter() - started, 3),
+                                    meta={**meta, "uipi_blocked": True, "target_window": win_title},
+                                )
+
+                            # Activate target window (game/launcher) first so the first click isn't eaten by focus activation
+                            from .._win32 import decide_click_count_at
+
+                            decision = decide_click_count_at(
+                                round(sx), round(sy), requested_count=click_count, smart_double=smart,
+                            )
+                            click_count = decision.click_count
+                            meta["click_reason"] = decision.reason
+                            click_started = time.perf_counter()
+                            if guard.stopped:
+                                return ocr_aborted()
+                            guard.allow_hwnd(win_info.get("hwnd"))
+                            focus_window_at(sx, sy)
+                            if not await _post_click(executor, guard, sx, sy, click_button, click_count):
+                                return ocr_aborted()
+                            meta["click_ms"] = (time.perf_counter() - click_started) * 1000
+                            return AgentResult(
+                                target="screen",
+                                ok=True,
+                                channel="instant-ocr",
+                                model="windows-ocr (zh-CN)",
+                                output=f"已极速{'双击' if click_count == 2 else '点击'}「{hit.matched_text}」@ ({int(sx)}, {int(sy)})",
+                                duration_sec=round(time.perf_counter() - started, 3),
+                                meta={**meta, "clicks": click_count},
+                            )
+                        if text_only and intent and intent.kind == "click_text":
+                            return local_result(False, "本地 OCR 暂不可用" if ocr_failed else "未找到明确点击目标，未点击。",
+                                                ocr=True, status="miss")
+                        if not ocr_failed and not text_only:
+                            emit(f"本地 OCR 未在当前画面找到「{target_label}」，自动交由本地 Codex 视觉处理...")
+                    finally:
+                        cancelled.set()
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        executor.release_all()
+
+            if intent is not None and intent.kind not in ("open", "click_text"):
+                display = pick_display(0)
+                cx, cy = cursor_position()
+                px = (int(cx - display.x), int(cy - display.y))
+                try:
+                    lines = instant.plan(intent, int(display.width_pt), int(display.height_pt), px)
+                except Exception:
+                    lines = instant.plan(intent, int(display.width_pt), int(display.height_pt), None)
+                emit(f"⚡ 毫秒快车道命中: {' ; '.join(lines)} ({'实战' if live else '演练'})")
+                clock = SessionClock()
+                ks = killswitch or KillSwitch()
+                backend = make_input_backend(live=live)
+                if getattr(backend, "invalidates_on_release", False) is True:
+                    backend.killswitch = ks
+                executor = ScreenExecutor(backend, clock, ks, live=live)
+                from ..types import Frame
+
+                fake_frame = Frame(b"", int(display.width_pt), int(display.height_pt), 0.0, display=display)
+                try:
+                    for line in lines:
+                        cmd = parse_line(line)
+                        if cmd is not None:
+                            res = await executor.execute(cmd, fake_frame)
+                            if res.error:
+                                return AgentResult(
+                                    target="screen",
+                                    ok=False,
+                                    channel="instant-local",
+                                    model="instant (0ms)",
+                                    error=res.error,
+                                    duration_sec=round(time.perf_counter() - started, 3),
+                                )
+                    if live and intent.kind != "click":
+                        from ..capture.ocr_win import clear_ocr_cache
+
+                        clear_ocr_cache()
+                    return AgentResult(
+                        target="screen",
+                        ok=True,
+                        channel="instant-local",
+                        model="instant (0ms)",
+                        output=("已立即执行: " if live else "[演练] 瞬时指令: ") + " ; ".join(lines),
+                        duration_sec=round(time.perf_counter() - started, 3),
+                        meta={"instant": True, "live": live, "lines": lines},
+                    )
+                finally:
+                    executor.release_all()
+
+        if text_only:
+            return await slow()
+
+        # Legacy vision is opt-in via an explicit provider on Windows.
+        cfg = load_config(
+            overrides={
+                "provider": provider_spec or "chatgpt:",
+                "decider": decider_spec or "local",
+                "max_turns": max_turns,
+            }
+        )
+        clock = SessionClock()
+        ks = killswitch or KillSwitch()
+        tele = Telemetry(cfg.runs_dir, clock)
+        tasks_store = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
+        capturer = None
+        monitor = None
+        executor = None
+        try:
+            provider = get_provider(cfg.provider, cfg)
+            decider = get_decider(cfg.decider, cfg)
+            display = pick_display(cfg.display)
+            cap_backend = make_backend("mss")
+            ring = FrameRing(cfg.ring_size)
+            capturer = Capturer(
+                cap_backend,
+                display,
+                clock,
+                ring,
+                fps=cfg.fps,
+                max_edge=cfg.max_edge,
+                jpeg_quality=cfg.jpeg_quality,
+                gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
+            )
+            input_backend = make_input_backend(live=live)
+            if getattr(input_backend, "invalidates_on_release", False) is True:
+                input_backend.killswitch = ks
+            executor = ScreenExecutor(input_backend, clock, ks, live=live)
+            safety = SafetyGate(
+                decider,
+                threshold=cfg.risk_threshold,
+                timeout_s=cfg.risk_timeout_s,
+                mode=cfg.risk_check,
+                confirm=None,
+                live=live,
+                confirmations=False,
+            )
+
+            emit(
+                f"Freefall 视觉引擎启动 | 模式={'实战 Drive (双按 Esc 急停)' if live else '演练 Dry-run'} "
+                f"| 视觉={provider.name} | 屏幕={int(display.width_pt)}x{int(display.height_pt)}"
+            )
+            capturer.start()
+
+            bcfg = BrainConfig(
+                max_turns=cfg.max_turns,
+                max_seconds=cfg.max_seconds,
+                max_tokens=cfg.max_tokens,
+                frames_per_turn=cfg.frames_per_turn,
+                app_response_timeout_s=cfg.app_response_timeout_s,
+                coordinate_space=cfg.coordinate_space,
+                dry_run=not live,
+                show_events=False,
+            )
+            brain = Brain(
+                provider=provider,
+                decider=decider,
+                ring=ring,
+                executor=executor,
+                gate=safety,
+                clock=clock,
+                telemetry=tele,
+                tasks=tasks_store,
+                killswitch=ks,
+                printer=emit,
+                cursor=cursor_position,
+                ax_chain=None,
+                config=bcfg,
+            )
+
+            if live and sys.platform == "win32":
+                loop = asyncio.get_running_loop()
+
+                def on_kill():
+                    self.cancel_session()
+                    loop.call_soon_threadsafe(emit, "[急停] 检测到连按两次 Esc，立即停止")
+
+                monitor = UserInputMonitor(
+                    ks,
+                    on_user_input=lambda kind: loop.call_soon_threadsafe(brain.interrupt, f"user {kind}"),
+                    on_kill=on_kill,
+                ).start()
+                brain.user_idle = monitor.idle_for
+                if monitor.error:
+                    return AgentResult(
+                        target="screen",
+                        ok=False,
+                        channel="freefall-screen",
+                        model=provider.name,
+                        error=f"无法启动 Windows Esc×2 急停监听（{monitor.error}），已安全中止实战模式。",
+                        duration_sec=round(time.perf_counter() - started, 2),
+                    )
+
+            run_result = await brain.run(task)
+            summary = getattr(run_result, "summary", "") or ""
+            status = getattr(run_result, "status", "done")
+            run_err = getattr(run_result, "error", None)
+            ok = (not ks.stopped) and status in {"done", "asked", "max_turns", "unverified"}
+            return AgentResult(
+                target="screen",
+                ok=ok,
+                channel="freefall-screen",
+                model=provider.name,
+                output=(summary or "\n".join(logs[-12:])),
+                error="已由用户急停中止" if ks.stopped else run_err,
+                duration_sec=round(time.perf_counter() - started, 2),
+                meta={"decider": decider.name, "live": live, "status": status, "summary": summary},
+            )
+        except Exception as exc:
+            return AgentResult(
+                target="screen",
+                ok=False,
+                channel="freefall-screen",
+                model=provider_spec or "chatgpt:",
+                output="\n".join(logs[-10:]),
+                error=str(exc),
+                duration_sec=round(time.perf_counter() - started, 2),
+            )
+        finally:
+            if capturer is not None:
+                capturer.stop()
+            if monitor is not None:
+                monitor.stop()
+            if executor is not None:
+                executor.release_all()
+            tasks_store.close()
+            tele.close()
+            await chatgpt.close_all()
+            await aclose_all()
+
+    # ---- Unified dispatch ----
+    def dispatch(
+        self,
+        target: str,
+        prompt: str,
+        *,
+        cwd: str | None = None,
+        sandbox: str = "read-only",
+        deepseek_model: str = "deepseek-chat",
+        live: bool = False,
+        auto_send_agy_ui: bool = False,
+        on_log=None,
+        killswitch=None,
+        exclude_rect: tuple[float, float, float, float] | None = None,
+        ocr_wait_s: float = 0.0,
+        voice_cancelled: Callable[[], bool] | None = None,
+    ) -> AgentResult:
+        chosen = classify_target(prompt) if target == "auto" else target.lower()
+        if chosen == "codex":
+            return self.run_codex(prompt, cwd=cwd, sandbox=sandbox)
+        if chosen == "deepseek":
+            return self.run_deepseek(prompt, model=deepseek_model)
+        if chosen == "antigravity":
+            return self.run_antigravity(prompt, auto_send_ui=auto_send_agy_ui)
+        if chosen == "screen":
+            return asyncio.run(
+                self.run_screen_task(
+                    prompt,
+                    live=live,
+                    on_log=on_log,
+                    killswitch=killswitch,
+                    exclude_rect=exclude_rect,
+                    ocr_wait_s=ocr_wait_s,
+                    voice_cancelled=voice_cancelled,
+                )
+            )
+        return AgentResult(target=chosen, ok=False, error=f"未知目标: {chosen}")

@@ -837,10 +837,8 @@ def prefetch_active_window_ocr(ttl_s: float = 2.5, *, cancelled=None) -> bool:
     return True
 
 
-def take_prefetched_match(hwnd, display, query, exclude_rect=None):
-    """Consume one snapshot. A miss or ambiguity goes through all live OCR tiers."""
+def _take_prefetch(hwnd, display):
     global _prefetched
-    started = time.perf_counter()
     with _STATE:
         entry, _prefetched = _prefetched, None
         if entry is None and _prefetch_thread is not None:
@@ -850,8 +848,61 @@ def take_prefetched_match(hwnd, display, query, exclude_rect=None):
             or time.monotonic() - entry.timestamp >= entry.ttl_s):
         return None
     try:
-        if _foreground() != (hwnd, entry.rect):
-            return None
+        if _foreground() == (hwnd, entry.rect):
+            return entry, epoch
+    except Exception:
+        _LOG.debug("Foreground changed during prefetch lookup", exc_info=True)
+    return None
+
+
+def observe_window_boxes(hwnd, rect, *, use_prefetch=True, exclude_rect=None):
+    """Return only client-area text, with boxes in physical desktop coordinates."""
+    from .backends import MSSBackend, make_backend
+    from .displays import pick_display
+
+    left, top, right, bottom = rect
+    cached = _take_prefetch(hwnd, pick_display(0)) if use_prefetch else None
+    if cached:
+        entry, epoch = cached
+        display = entry.display
+        sx, sy = display.width_pt / entry.size[0], display.height_pt / entry.size[1]
+        boxes = [replace(box, bbox=tuple(round((display.x + v * sx) if i % 2 == 0 else (display.y + v * sy))
+                                         for i, v in enumerate(box.bbox))) for box in entry.ocr_result]
+        if epoch != _prefetch_epoch:
+            raise InterruptedError
+    else:
+        width, height = right - left, bottom - top
+        try:
+            image = make_backend("mss").grab_region(left, top, width, height, max(width, height))
+        finally:
+            MSSBackend.close_current_thread_handle()
+        if image.size != (width, height):
+            raise ValueError("Window resized")
+        boxes = _bounded(lambda: _read_region(image, rect, "winrt_roi", 1600), 2.5)
+        if isinstance(boxes, OCRResult):
+            raise TimeoutError
+    visible = []
+    for box in boxes:
+        x, y, r, b = box.bbox
+        if not (left <= x < r <= right and top <= y < b <= bottom):
+            continue
+        if exclude_rect and x < exclude_rect[2] and r > exclude_rect[0] and y < exclude_rect[3] and b > exclude_rect[1]:
+            continue
+        visible.append(box)
+    # WinRT often splits CJK labels into single characters. Prefer contiguous runs.
+    runs = stitch_wide_kerning_lines(visible)[len(visible):]
+    grouped = {bounds for run in runs for _, _, bounds in run.sub_spans}
+    return sorted(runs + [b for b in visible if b.bbox not in grouped], key=lambda b: (b.bbox[1], b.bbox[0]))
+
+
+def take_prefetched_match(hwnd, display, query, exclude_rect=None):
+    """Consume one snapshot. A miss or ambiguity goes through all live OCR tiers."""
+    started = time.perf_counter()
+    cached = _take_prefetch(hwnd, display)
+    if not cached:
+        return None
+    entry, epoch = cached
+    try:
         hit = match_ocr_boxes(query, list(entry.ocr_result), strict=True, focus=entry.focus,
                               tier=entry.ocr_result[0].tier,
                               exclude_rect=image_rect(exclude_rect, display, entry.size))

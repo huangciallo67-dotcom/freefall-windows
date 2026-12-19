@@ -240,6 +240,7 @@ def test_release_on_interrupt(rig):
 
 
 def test_ocr_error_falls_back(rig, monkeypatch):
+    import asyncio
     from freefall import providers, tasks, telemetry
 
     rig.find.side_effect = RuntimeError("offline")
@@ -248,7 +249,8 @@ def test_ocr_error_falls_back(rig, monkeypatch):
     monkeypatch.setattr(telemetry, "Telemetry", Mock())
     provider = Mock(side_effect=RuntimeError("vision stub"))
     monkeypatch.setattr(providers, "get_provider", provider)
-    res = rig.run()
+    res = asyncio.run(rig.controller.run_screen_task(
+        "点击设置", live=True, provider_spec="chatgpt:", killswitch=rig.switch, on_log=rig.logs.append))
     assert res.channel == "freefall-screen" and res.error == "vision stub"
     provider.assert_called_once()
     assert "本地 OCR 暂不可用(offline)，回退 Codex 视觉" in rig.logs

@@ -5,7 +5,7 @@ your Windows desktop (never blocks your screen!):
 - Press global hotkey F8 anywhere -> pops focus + opens Windows native Win+H voice dictation
 - Pause 1.5s after speaking -> auto-dispatches immediately!
 - Chinese/English instant commands ("打开明日方舟", "打开微信", "往下滚", "回到桌面") run in <50ms locally!
-- Complex visual tasks stream live to local Codex vision (`chatgpt:`) with Win32 SendInput + Esc x2 killswitch
+- Screen navigation uses local commands first, then a bounded text-only OCR planner.
 - Switch cleanly between Screen Control, Codex Coding, Antigravity (反重力), DeepSeek, or Auto routing
 - Click `📋 展开` only when you want the full log & settings drawer.
 """
@@ -31,7 +31,7 @@ from .agents.controller import (
 )
 from .config import load_config
 from .capture.ocr_win import cancel_prefetch, prefetch_active_window_ocr
-from .instant import is_complete_fast_command
+from .instant import is_complete_fast_command, is_session_cancel
 from .safety.killswitch import KillSwitch
 from .voice_win import (
     DEFAULT_EARLY_STOP_SILENCE_S, DEFAULT_END_SILENCE_S,
@@ -705,6 +705,7 @@ class FreefallWindowsApp:
 
     def _on_voice_escape(self) -> None:
         # Hook thread: signal immediately, leave Tk operations to the UI queue.
+        self.controller.memory.clear()
         if self._voice_listening or self.killswitch is not None:
             self._voice_generation += 1
             switch = self.killswitch
@@ -746,19 +747,7 @@ class FreefallWindowsApp:
         def _on_interim(text: str, is_final: bool, elapsed_ms: float) -> None:
             self.ui_queue.put(("interim", (text, is_final, elapsed_ms)))
 
-        if self._voice_monitor is None and sys.platform == "win32":
-            from .act.interrupt import UserInputMonitor
-            monitor = UserInputMonitor(KillSwitch(), on_kill=self._on_voice_escape)
-            self._voice_monitor = monitor
-
-            def start_monitor():
-                monitor.start()
-                if self._voice_monitor is not monitor:
-                    monitor.stop()
-                elif monitor.error:
-                    self.ui_queue.put(("log", (f"Esc×2 监听不可用：{monitor.error}\n", "warn")))
-
-            threading.Thread(target=start_monitor, name="voice-escape", daemon=True).start()
+        self._ensure_voice_monitor()
 
         def _listen_worker() -> None:
             try:
@@ -786,6 +775,22 @@ class FreefallWindowsApp:
 
         threading.Thread(target=_listen_worker, name="freefall-voice-listen", daemon=True).start()
 
+    def _ensure_voice_monitor(self):
+        if self._voice_monitor is not None or sys.platform != "win32":
+            return
+        from .act.interrupt import UserInputMonitor
+        monitor = UserInputMonitor(KillSwitch(), on_kill=self._on_voice_escape)
+        self._voice_monitor = monitor
+
+        def start_monitor():
+            monitor.start()
+            if self._voice_monitor is not monitor:
+                monitor.stop()
+            elif monitor.error:
+                self.ui_queue.put(("log", (f"Esc×2 监听不可用：{monitor.error}\n", "warn")))
+
+        threading.Thread(target=start_monitor, name="voice-escape", daemon=True).start()
+
     def _on_voice_done(self, vres: VoiceResult) -> None:
         self._voice_listening = False
         self._clear_interim_preview()
@@ -799,7 +804,11 @@ class FreefallWindowsApp:
             self.mic_btn.configure(text="🎤 F8 开说", bg="#1d4438", fg=OK, activebackground="#265949")
 
         if vres.ok and vres.text:
+            if is_session_cancel(vres.text):
+                self._emergency_stop()
+                return
             if is_stop_voice_command(vres.text):
+                self.controller.cancel_session()
                 self.continuous_voice_var.set(False)
                 self._cancel_rearm()
                 self.mic_btn.configure(text="🎤 F8 开说", bg="#1d4438", fg=OK, activebackground="#265949")
@@ -841,7 +850,7 @@ class FreefallWindowsApp:
 
     def _emergency_stop(self) -> None:
         self._voice_generation += 1
-        cancel_prefetch()
+        self.controller.cancel_session()
         self._cancel_rearm()
         self.continuous_voice_var.set(False)
         dropped = len(self.task_queue)
@@ -866,6 +875,9 @@ class FreefallWindowsApp:
             return
         self.prompt_entry.delete(0, "end")
 
+        if is_session_cancel(prompt):
+            self._emergency_stop()
+            return
         raw_target = self.target_var.get()
         chosen = classify_target(prompt) if raw_target == "auto" else raw_target
 
@@ -1000,7 +1012,8 @@ class FreefallWindowsApp:
             pass
 
         if (self._voice_monitor is not None and not self._voice_listening
-                and not self.running and not self.continuous_voice_var.get()):
+                and not self.running and not self.continuous_voice_var.get()
+                and not self.controller.memory.snapshot()):
             monitor, self._voice_monitor = self._voice_monitor, None
             threading.Thread(target=monitor.stop, daemon=True).start()
 
@@ -1034,6 +1047,8 @@ class FreefallWindowsApp:
         )
 
     def _on_done(self, res: AgentResult) -> None:
+        if self.controller.memory.snapshot():
+            self._ensure_voice_monitor()
         was_stopped = bool(self.killswitch is not None and self.killswitch.stopped)
         self.running = False
         self.killswitch = None
@@ -1116,7 +1131,7 @@ class FreefallWindowsApp:
 
     def _on_close(self) -> None:
         self._voice_generation += 1
-        cancel_prefetch()
+        self.controller.cancel_session()
         monitor, self._voice_monitor = self._voice_monitor, None
         if monitor is not None:
             monitor.stop()

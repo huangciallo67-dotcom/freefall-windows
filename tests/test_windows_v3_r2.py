@@ -230,6 +230,6 @@ def test_live_model_click_without_intent_invalidates_cache(monkeypatch):
 
     monkeypatch.setattr("freefall.brain.Brain", fake_brain)
     result = asyncio.run(controller.TriAgentController(config=Mock()).run_screen_task(
-        "请根据当前屏幕内容选择合适的按钮", live=True))
+        "请根据当前屏幕内容选择合适的按钮", live=True, provider_spec="chatgpt:"))
     assert result.ok and result.channel == "freefall-screen", result.error
     invalidate.assert_called_once_with(reason="post_click")

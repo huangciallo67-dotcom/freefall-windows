@@ -150,6 +150,24 @@ _POPUP_COMMANDS = {
 }
 
 
+def is_session_cancel(text: str) -> bool:
+    return _clean(text) in {"取消", "算了", "停下", "取消任务", "停止任务", "不用了"}
+
+
+def needs_text_plan(text: str) -> bool:
+    """Only explicit search / descriptive / referential language preempts a short label."""
+    s = _clean(text)
+    if s in {"查找", "搜索框", "页面查找"}:
+        return False
+    return bool(re.match(
+        r"^(?:搜索|搜一下|找|查找|寻找|定位到).+"
+        r"|^(?:打开|进入|点开|点击|点)(?:上次|之前|刚才|那个|它)"
+        r"|^(?:打开|进入).+(?:搜索|查找).+"
+        r"|^(?:继续|接着|上一个目标|刚才那个|还是那个)"
+        r"|^(?:请|帮我)?(?:根据|选择合适|看看|帮我看看|哪个|怎么|在哪里|哪里有)"
+        r"|^.+(?:在哪儿|在哪里|在哪个位置|在哪里打开)[?？]?$", s))
+
+
 def reject_pointer_phrase(text: str) -> bool:
     cleaned = _clean(text)
     compact = _COMMAND_SEPARATORS.sub("", cleaned)
@@ -436,6 +454,9 @@ def match(text: str, *, is_final: bool = True,
             return Intent("open", text=name)
 
     mct = _CN_CLICK_TEXT.match(s)
+    if mct and mct.group(2) in {"搜索", "搜索框", "搜索结果", "输入", "输入框"}:
+        return Intent("click_text", text=mct.group(2), count=2 if s.startswith("双击") else 1,
+                      button="right" if s.startswith("右") else "left")
     if mct and not re.search(r"(然后|并且|并|再|接着|搜索|输入|发给|告诉)", s):
         mod_click = mct.group(1) or ""
         label = mct.group(2).strip().strip("《》「」『』\"'")
