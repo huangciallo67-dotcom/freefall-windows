@@ -57,10 +57,10 @@ def foreground():
         raise PermissionError
     if not info.hwnd or not info.safe or info.root_class_name in {"ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"}:
         raise UnsafeWindow
-    rect = popup_client_rect(info.hwnd)
+    rect = popup_client_rect(info.root_hwnd)
     if not rect:
         raise UnsafeWindow
-    return info.hwnd, info.title, rect, info.root_class_name
+    return info.root_hwnd, info.title, rect, info.root_class_name
 
 
 def observe(use_prefetch, exclude_rect):
@@ -228,15 +228,20 @@ async def act(action, view, switch, stopped, *, task: str):
                 under = inspect_window_at(cx, cy)
                 if under.get("uipi_blocked"):
                     raise PermissionError
-                return (not stopped() and under.get("hwnd") == view.hwnd
-                        and abs(cx - x) <= 1 and abs(cy - y) <= 1)
+                if max(abs(cx - x), abs(cy - y)) > 6:
+                    raise UnsafeWindow("cursor_moved")
+                if under.get("hwnd") != view.hwnd:
+                    raise UnsafeWindow("occluded")
+                return not stopped()
 
             if not valid_point():
                 raise UnsafeWindow
             count = 2 if kind == "double_click_id" else 1
             if not await _post_click(executor, guard, x, y, "left", count,
                                      validate_point=lambda: valid_point(True)):
-                raise InterruptedError
+                if guard.reason == "uipi_blocked":
+                    raise PermissionError
+                raise InterruptedError(guard.reason)
             return
 
         if kind == "type_text":

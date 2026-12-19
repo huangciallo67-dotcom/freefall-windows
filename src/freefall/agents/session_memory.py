@@ -39,6 +39,12 @@ class SessionMemory:
         turns = self.snapshot()
         return turns[-1].active_goal if turns else ""
 
+    @property
+    def pending_open(self) -> str:
+        """Only explicit local open misses can authorize a later automatic double click."""
+        turns = self.snapshot()
+        return turns[-1].active_goal if turns and turns[-1].action_summary == "open_miss" else ""
+
     def begin(self) -> int:
         """A newer command supersedes late actions and writes from a previous turn."""
         with self._lock:

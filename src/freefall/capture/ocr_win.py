@@ -761,13 +761,14 @@ def _foreground():
         return None
     api = _window_api()
     actual = wintypes.RECT()
-    if api.IsIconic(c_void_p(info.hwnd)) or not api.GetWindowRect(info.hwnd, byref(actual)):
+    root = getattr(info, "root_hwnd", None) or info.hwnd
+    if api.IsIconic(c_void_p(root)) or not api.GetWindowRect(root, byref(actual)):
         return None
     # The live helper can fall back to another visible window. Don't cache that
     # window's pixels under the foreground handle.
     rect = get_active_target_window_rect()
     if rect == (actual.left, actual.top, actual.right, actual.bottom):
-        return info.hwnd, rect
+        return root, rect
     return None
 
 
@@ -917,7 +918,7 @@ def take_prefetched_match(hwnd, display, query, exclude_rect=None):
 
 
 def search_text(img, query, *, timeout_s=4.0, recapture=None, cancelled=None,
-                hwnd=None, dpi_scale=1.0, **kwargs) -> OCRResult:
+                hwnd=None, dpi_scale=1.0, timing=None, **kwargs) -> OCRResult:
     """Structured API. Keep the legacy hit/None interface for image-only callers."""
     q = _normalize(query)
     if not q or (len(q) == 1 and q not in SINGLE_CHAR_WHITELIST):
@@ -926,6 +927,7 @@ def search_text(img, query, *, timeout_s=4.0, recapture=None, cancelled=None,
     def scan(extra=False):
         _JOB.cancelled = cancelled
         _JOB.window = hwnd, dpi_scale
+        _JOB.timing = timing
         if cancelled and cancelled():
             return OCRResult("empty")
         frame = recapture() if extra else img
@@ -1008,12 +1010,20 @@ def find_text_on_image(
         boxes = None if bypass_cache else _OCR_CACHE.get(key, tier, digest)
         cached = boxes is not None
         if not cached:
+            timing = getattr(_JOB, "timing", None)
+            engine = "WinRT" if tier.startswith("winrt") else "RapidOCR"
+            if timing is not None:
+                timing["active"] = (engine, time.perf_counter())
             try:
                 boxes = _read_region(region, roi, tier, limit)
             except TimeoutError:
                 raise
             except Exception:
                 continue  # A missing language pack or runtime need not disable other tiers.
+            finally:
+                if timing is not None:
+                    _, begin = timing.pop("active")
+                    timing[engine] = timing.get(engine, 0.0) + (time.perf_counter() - begin) * 1000
             _OCR_CACHE.put(key, tier, digest, boxes, generation=generation)
         hit = match_ocr_boxes(query, boxes, min_score=min_score, exclude_rect=exclude_rect, tier=tier,
                               strict=True, focus=focus)

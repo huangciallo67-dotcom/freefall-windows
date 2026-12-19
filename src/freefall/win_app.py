@@ -182,6 +182,7 @@ class FreefallWindowsApp:
         self._voice_last_level_t = 0.0
         self._interim_active = False
         self._last_voice_metrics: VoiceMetrics | None = None
+        self._toast_until = 0.0
         self._last_toast_state: tuple[str, str] = ("", "")
         self._continuous_rearm_id: str | None = None
         self.task_queue: collections.deque[tuple[str, str]] = collections.deque()
@@ -566,6 +567,11 @@ class FreefallWindowsApp:
         self.pin_btn.configure(bg=BTN_ACTIVE if self.topmost else BTN_BG, fg=ACCENT if self.topmost else MUTED)
 
     def _set_toast(self, text: str, fg: str) -> None:
+        now = time.monotonic()
+        if fg in (ERR, WARN):
+            self._toast_until = now + 2.2
+        elif now < getattr(self, "_toast_until", 0):
+            return
         state = (text, fg)
         if state == self._last_toast_state:
             return
@@ -897,7 +903,8 @@ class FreefallWindowsApp:
         self.running = True
         q_suffix = f"(队列+{len(self.task_queue)})" if self.task_queue else ""
         self.send_btn.configure(state="disabled", text=f"执行中{q_suffix}")
-        self.toast_label.configure(text=f"⚡ 执行中 [{chosen}]：{prompt[:26]}", fg=ACCENT)
+        self._toast_until = 0.0
+        self._set_toast(f"⚡ 执行中 [{chosen}]：{prompt[:26]}", ACCENT)
         stamp = time.strftime("%H:%M:%S")
         self._append_log(f"[{stamp}] >>> [{chosen}] {prompt}\n", "accent")
 

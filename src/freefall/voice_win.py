@@ -499,7 +499,7 @@ class LocalVoiceEngine:
         on_speech_start: Callable[[], None] | None = None,
     ) -> VoiceResult:
         import numpy as np
-        from .instant import defer_preview, is_complete_fast_command
+        from .instant import _clean, defer_preview, is_complete_fast_command, split_chinese_chain
 
         if utterance_seq is None:
             utterance_seq = self._utterance_seq
@@ -629,7 +629,11 @@ class LocalVoiceEngine:
                             # A blind click may end recording early but must stay final-only.
                             deferred = defer_preview(preview.text)
                             complete = is_complete_fast_command(preview.text)
-                            if deferred and not complete:
+                            tail = (split_chinese_chain(preview.text) or [preview.text])[-1]
+                            short_target = re.fullmatch(
+                                r"(?:单击|点击|打开|关闭|双击|右击|右键|进入|启动|选中|点一下)\s*[\u3400-\u9fff]",
+                                _clean(tail))
+                            if short_target or (deferred and not complete):
                                 pending_verb_active = True
                                 candidate = early_stop_text = None
                             else:

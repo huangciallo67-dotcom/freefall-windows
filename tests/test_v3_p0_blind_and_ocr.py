@@ -1,4 +1,5 @@
 """Offline P0 contracts. No desktop, microphone or OCR runtime required."""
+import sys
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
@@ -21,7 +22,8 @@ from freefall.types import DisplayGeometry
 def test_exact_fast(word):
     assert not instant.is_pending_verb_prefix(word)
     assert instant.is_complete_fast_command(word)
-    assert instant.match(word).kind == "blind_click"
+    expected = "popup_edge" if sys.platform == "win32" and word == "点一下" else "blind_click"
+    assert instant.match(word).kind == expected
 
 
 @pytest.mark.parametrize("word", ["停止监听", "休息一下", "关闭监听"])
@@ -34,7 +36,7 @@ def test_pending():
     assert "点击" in instant.INCOMPLETE_PREFIXES
     assert not instant.is_complete_fast_command("点击")
     assert instant.match("打开") is None
-    assert instant.plan(instant.match("点击"), 800, 600, (7, 8)) == ["click 400 300"]
+    assert instant.match("点击") is None
     assert instant.split_chinese_chain("打开设置然后点击") == ["打开设置", "点击"]
     for text in ("点击", "打开设置然后点击", "点击这个", "打开一下"):
         assert instant.is_pending_verb_prefix(text)
@@ -161,6 +163,13 @@ def rig(monkeypatch):
     ("双击", "left", 2), ("右键", "right", 1),
 ])
 def test_blind(rig, text, button, count):
+    if text == "点击":
+        assert rig.run(text).meta["incomplete"]
+        rig.events.post.assert_not_called()
+        return
+    if text == "点一下":
+        assert instant.match(text).kind == "popup_edge"
+        return
     assert rig.run(text).ok
     rig.grab.assert_not_called()
     rig.find.assert_not_called()
@@ -169,7 +178,7 @@ def test_blind(rig, text, button, count):
     assert all((e.x, e.y) == (600, 360) for e in events)
     assert all(e.button == button for e in events[1:])
     delays = [c.args[0] for c in rig.sleep.await_args_list]
-    assert delays[:2] == [0.015, 0.018] and delays[-1] == 0.015
+    assert delays[:2] == [0.020, 0.045 if count == 2 else 0.050] and delays[-1] == 0.005
     if count == 2:
         assert 0 < delays[2] < win.get_double_click_interval_ms() / 1000 - delays[1]
     assert rig.events.clear.call_count == count
@@ -187,7 +196,7 @@ def test_retry(rig, misses):
     for i, c in enumerate(rig.find.call_args_list):
         assert c.args[0] is rig.images[i] and c.args[1] == "设置"
         assert c.kwargs == dict(focus_rect=ROI, exclude_rect=None, bypass_cache=i > 0)
-    assert [c.args[0] for c in rig.sleep.await_args_list] == [0.26] * min(4, misses) + [0.015, 0.018, 0.015]
+    assert [c.args[0] for c in rig.sleep.await_args_list] == [0.10] * min(4, misses) + [0.020, 0.050, 0.005]
     if misses == 5:
         rig.stretch.assert_called_once_with(rig.images[4])
     else:

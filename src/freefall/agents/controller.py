@@ -33,13 +33,14 @@ from ..config import Config, load_config
 from ..providers import chatgpt
 from .session_memory import SessionMemory, Turn
 
-CLICK_MOVE_SETTLE_MS = 15
-CLICK_HOLD_MS = 18
-CLICK_POST_MS = 15
+CLICK_MOVE_SETTLE_MS = 20
+CLICK_HOLD_MS = 50
+CLICK_POST_MS = 5
 MULTI_STEP_GAP_MS = 120
 WAIT_POLL_MS = 120
 OCR_RESCAN_MAX_RETRIES = 4
 OCR_RESCAN_INTERVAL_MS = 260
+OCR_FAST_BUDGET_S = 1.8
 
 
 def _delay(name: str, default_ms: int) -> float:
@@ -82,7 +83,10 @@ class _ClickGuard:
         self.switch = switch
         self.voice_cancelled = voice_cancelled
         self.inspect = inspect_foreground_window
-        self.initial_hwnd = self.inspect().hwnd
+        self.initial = self.inspect()
+        self.raw_hwnd = self.initial.hwnd
+        self.initial_hwnd = getattr(self.initial, "root_hwnd", None) or self.initial.hwnd
+        self.reason = ""
         self.cancelled = False
         self.target_hwnd = None
 
@@ -91,16 +95,25 @@ class _ClickGuard:
 
     @property
     def stopped(self):
-        if self.cancelled or self.switch.stopped or (self.voice_cancelled and self.voice_cancelled()):
-            self.cancelled = True
+        if self.cancelled:
+            return True
+        if self.switch.stopped:
+            self.reason = "emergency_stop"
+        elif self.voice_cancelled and self.voice_cancelled():
+            self.reason = "voice_cancelled"
         else:
-            current = self.inspect().hwnd
+            info = self.inspect()
+            current = getattr(info, "root_hwnd", None) or info.hwnd
+            if info.hwnd != self.raw_hwnd and info.hwnd != current:
+                from .._win32 import root_window
+                current = root_window(info.hwnd)
             if current != self.initial_hwnd:
                 if self.target_hwnd and current == self.target_hwnd:
                     self.initial_hwnd = current
                     self.target_hwnd = None
                 else:
-                    self.cancelled = True
+                    self.reason = "window_changed"
+        self.cancelled = bool(self.reason)
         return self.cancelled
 
 
@@ -112,19 +125,22 @@ async def _post_click(executor, guard, x, y, button, count, *, validate_point=No
     wb = executor.backend
     if getattr(wb, "invalidates_on_release", False) is True:
         wb.killswitch = guard.switch
+        wb.expected_hwnd = guard.target_hwnd or guard.initial_hwnd
     if guard.stopped:
         return False
     wb.post(OSEvent(kind="mouse_move", x=x, y=y))
     if await _async_interruptible_sleep(_delay("CLICK_MOVE", CLICK_MOVE_SETTLE_MS), guard):
         return False
-    hold = _delay("CLICK_HOLD", CLICK_HOLD_MS)
+    # Leave a distinct release interval even with the shortest double-click cadence.
+    hold = _delay("CLICK_HOLD", 45 if count > 1 else CLICK_HOLD_MS)
     for index in range(count):
         if guard.stopped or (validate_point is not None and not validate_point()):
             return False
         executor.held.button = button
         try:
             wb.post(OSEvent(kind="mouse_down", x=x, y=y, button=button, reposition=False))
-        except (InterruptedError, PermissionError):
+        except (InterruptedError, PermissionError) as exc:
+            guard.reason = "uipi_blocked" if isinstance(exc, PermissionError) else str(exc) or "interrupted"
             executor.held.button = None
             return False
         try:
@@ -137,7 +153,7 @@ async def _post_click(executor, guard, x, y, button, count, *, validate_point=No
                 clear_ocr_cache()
         if index + 1 < count:
             # The down-to-down budget includes the first press.
-            delay = max(0.0, get_double_click_interval_ms() * 0.8 / 1000 - hold)
+            delay = max(0.003, get_double_click_interval_ms() * 0.8 / 1000 - hold)
         else:
             delay = _delay("CLICK_POST", CLICK_POST_MS)
         if await _async_interruptible_sleep(delay, guard):
@@ -176,13 +192,13 @@ async def _run_popup(kind, guard, live, exclude_rect, result, aborted):
     from ..clock import SessionClock
 
     info = guard.inspect()
-    if guard.stopped or info.hwnd != guard.initial_hwnd:
+    if guard.stopped or info.root_hwnd != guard.initial_hwnd:
         return aborted()
     if info.uipi_blocked:
         return result(False, "UIPI 拦截了前台窗口操作", uipi_blocked=True)
     if not info.hwnd or not info.safe:
         return result(False, "没有可安全操作的前台窗口", blocked=True)
-    rect = popup_client_rect(info.hwnd)
+    rect = popup_client_rect(info.root_hwnd)
     if not rect:
         return result(False, "前台窗口已最小化或没有可见客户区", blocked=True)
     prefix = "" if live else "[演练] "
@@ -220,18 +236,26 @@ async def _run_popup(kind, guard, live, exclude_rect, result, aborted):
         return result(False, message + "，未点击", status="miss")
     x, y = point
     if exclude_rect and exclude_rect[0] <= x < exclude_rect[2] and exclude_rect[1] <= y < exclude_rect[3]:
-        return result(False, "目标被 Freefall 遮挡，未点击", blocked=True)
+        return result(False, "目标被 Freefall 遮挡，未点击", blocked=True, reason="occluded")
     target = inspect_window_at(x, y)
     if target.get("uipi_blocked"):
         return result(False, "UIPI 拦截了点击", uipi_blocked=True)
-    if target.get("hwnd") != info.root_hwnd or popup_client_rect(info.hwnd) != rect:
-        return result(False, "窗口已移动或目标被遮挡，未点击", blocked=True)
+    if target.get("hwnd") != info.root_hwnd or popup_client_rect(info.root_hwnd) != rect:
+        return result(False, "窗口已移动或目标被遮挡，未点击", blocked=True,
+                      reason="occluded" if target.get("hwnd") != info.root_hwnd else "window_changed")
 
     def still_on_target():
         cx, cy = cursor_position()
         under = inspect_window_at(cx, cy)
-        return (abs(cx - x) <= 1 and abs(cy - y) <= 1 and not under.get("uipi_blocked")
-                and under.get("hwnd") == info.root_hwnd and popup_client_rect(info.hwnd) == rect)
+        if under.get("uipi_blocked"):
+            guard.reason = "uipi_blocked"
+        elif max(abs(cx - x), abs(cy - y)) > 6:
+            guard.reason = "cursor_moved"
+        elif under.get("hwnd") != info.root_hwnd:
+            guard.reason = "occluded"
+        elif popup_client_rect(info.root_hwnd) != rect:
+            guard.reason = "window_changed"
+        return not guard.reason
 
     if live:
         executor = Executor(make_input_backend(live=True), SessionClock(), guard.switch, live=True)
@@ -262,8 +286,6 @@ _SAFE_WIN_APPS: dict[str, list[str]] = {
     "计算器": ["calc.exe"],
     "explorer": ["explorer.exe"],
     "文件资源管理器": ["explorer.exe"],
-    "我的电脑": ["explorer.exe"],
-    "此电脑": ["explorer.exe"],
     "paint": ["mspaint.exe"],
     "画图": ["mspaint.exe"],
     "edge": ["msedge.exe"],
@@ -580,6 +602,14 @@ def open_windows_target(name: str) -> tuple[bool, str]:
 
     if drive := instant.extract_drive_letter(clean):
         return _open_drive(drive, True)
+
+    if key in {"此电脑", "我的电脑"}:
+        try:
+            subprocess.Popen(["explorer.exe", "shell:MyComputerFolder"], stdin=subprocess.DEVNULL,
+                             creationflags=subprocess.CREATE_NO_WINDOW)
+            return True, "打开此电脑"
+        except OSError as exc:
+            return False, f"无法打开此电脑 {exc}"
 
     # 1. Known user folders
     if key in _COMMON_WIN_FOLDERS:
@@ -1041,7 +1071,7 @@ class TriAgentController:
         self.memory.clear()
         cancel_prefetch()
 
-    async def _run_text(self, task, epoch, live, switch, voice_cancelled, exclude_rect, drive=None):
+    async def _run_text(self, task, epoch, live, switch, voice_cancelled, exclude_rect, drive=None, directory=None):
         import httpx
         from ..act.interrupt import UserInputMonitor
         from ..capture.ocr_win import invalidate_cache
@@ -1050,6 +1080,7 @@ class TriAgentController:
         started = time.monotonic()
         history = self.memory.snapshot()
         goal = history[-1].active_goal if history else ""
+        resume = bool((drive or directory) and goal and self.memory.pending_open == goal)
         search = re.match(r"^(?:搜索|查找|找一下|寻找|找找|找到|搜一下|找)(.+)", instant._clean(task))
         if search:
             goal = search[1].removesuffix("文件夹")
@@ -1058,7 +1089,8 @@ class TriAgentController:
         monitor = None
 
         def stopped():
-            return switch.stopped or not self.memory.current(epoch) or (voice_cancelled and voice_cancelled())
+            return (switch.stopped or not self.memory.current(epoch) or (voice_cancelled and voice_cancelled())
+                    or (resume and self.memory.pending_open != goal))
 
         def remember():
             self.memory.record(task[:512], " → ".join(actions), goal, title, epoch=epoch)
@@ -1067,9 +1099,10 @@ class TriAgentController:
             ok = status in {"done", "preview", "pending"}
             if status == "done":
                 self.memory.clear(epoch=epoch)
-            elif actions and live and status in {"pending", "max_steps"}:
+            elif not resume and actions and live and status in {"pending", "max_steps"}:
                 remember()
-            return AgentResult(target="screen", channel="slow-text", model=planner.model_name(), ok=ok,
+            return AgentResult(target="screen", channel="local-resume" if resume else "slow-text",
+                               model="windows-ocr" if resume else planner.model_name(), ok=ok,
                                output=message if ok else "", error=None if ok else message,
                                duration_sec=round(time.monotonic() - started, 3),
                                meta={"status": status, "steps": len(actions), **meta})
@@ -1082,7 +1115,7 @@ class TriAgentController:
             return await planner.bounded(lambda: planner.observe(not actions, exclude_rect), stopped, 2.95)
 
         try:
-            if not planner.api_key():
+            if not resume and not planner.api_key():
                 return finish("unconfigured", "未配置纯文本模型密钥，请设置 FREEFALL_SLOW_API_KEY 或 DEEPSEEK_API_KEY。")
             if live:
                 monitor = UserInputMonitor(switch, on_kill=self.cancel_session)
@@ -1091,12 +1124,24 @@ class TriAgentController:
                     return finish("blocked", "Esc×2 急停监听不可用，未执行。")
             if stopped():
                 raise InterruptedError
-            if drive:
-                ok, message = _open_drive(drive, live)
-                if not ok or not live:
-                    return finish("preview" if ok else "unavailable", message)
-                invalidate_cache(reason="drive")
-                actions.append(f"打开 {drive} 盘")
+            if drive or directory:
+                def destination(cls, title):
+                    if cls not in planner.EXPLORER:
+                        return False
+                    if drive:
+                        return bool(re.search(rf"(?i)(?<![a-z]){drive}\s*[:：盘]", title))
+                    name = Path(directory).name or directory
+                    return title.removesuffix(" - 文件资源管理器").removesuffix(" - File Explorer").casefold() in {
+                        name.casefold(), directory.casefold()}
+
+                if drive:
+                    ok, message = _open_drive(drive, live)
+                    if not ok or not live:
+                        return finish("preview" if ok else "unavailable", message)
+                    invalidate_cache(reason="drive")
+                actions.append(f"打开 {drive} 盘" if drive else f"进入 {directory}")
+                if resume and len(actions) >= self.max_steps:
+                    return finish("max_steps", "已达到步骤上限，未继续点击。")
                 # Explorer may activate asynchronously. Never plan against the old window.
                 deadline = time.monotonic() + 1.5
                 while True:
@@ -1104,17 +1149,28 @@ class TriAgentController:
                         raise InterruptedError
                     try:
                         _, title, _, cls = planner.foreground()
-                        if cls in planner.EXPLORER and re.search(rf"(?i){drive}\s*[:：盘]", title):
+                        if destination(cls, title):
                             break
                     except planner.UnsafeWindow:
                         pass
                     if time.monotonic() >= deadline:
-                        return finish("pending", "已请求打开盘符，尚未确认目标窗口，未继续点击。")
+                        return finish("pending", "已请求打开目录，尚未确认目标窗口，未继续点击。")
                     await asyncio.sleep(0.04)
             view = await observe()
             title = view.title
-            if drive and (view.window_class not in planner.EXPLORER or not re.search(rf"(?i){drive}\s*[:：盘]", title)):
+            if (drive or directory) and not destination(view.window_class, title):
                 raise planner.UnsafeWindow
+            if resume:
+                matches = [i for i, box in enumerate(view.boxes, 1)
+                           if box.text.strip().casefold() == goal.casefold()]
+                if len(matches) != 1:
+                    return finish("pending", f"未找到唯一的「{goal}」，未继续点击。")
+                if stopped():
+                    raise InterruptedError
+                await planner.act({"action": "double_click_id", "id": matches[0]},
+                                  view, switch, stopped, task=task)
+                actions.append(f"双击 {goal}")
+                return finish("done", f"已双击「{goal}」。")
             previous = None
             while len(actions) < self.max_steps:
                 if stopped():
@@ -1147,18 +1203,20 @@ class TriAgentController:
                 if goal and title.split(" - ")[0].strip().casefold() == goal.casefold():
                     return finish("done", f"已到达「{goal}」。")
             return finish("max_steps", f"已达到 {self.max_steps} 步上限，已暂停，可补充目标位置。")
-        except InterruptedError:
+        except InterruptedError as exc:
             if switch.stopped:
                 self.memory.clear(epoch=epoch)
-            return finish("cancelled", "当前任务已中止。", cancelled=True)
+            reason = "emergency_stop" if switch.stopped else str(exc) or "cancelled"
+            return finish("cancelled", f"当前任务已中止 [{reason}]", cancelled=True, reason=reason)
         except (TimeoutError, httpx.TimeoutException):
             return finish("timeout", "观察或纯文本请求超时，已停止。")
         except planner.InvalidAction:
             return finish("invalid", "模型返回了无效或不安全的动作，已停止。")
         except PermissionError:
-            return finish("blocked", "UIPI 或窗口权限阻止了操作。", uipi_blocked=True)
-        except planner.UnsafeWindow:
-            return finish("blocked", "前台窗口不可用或已变化，已停止。")
+            return finish("blocked", "窗口权限阻止了操作 [uipi_blocked]", uipi_blocked=True)
+        except planner.UnsafeWindow as exc:
+            reason = str(exc) or "window_changed"
+            return finish("blocked", f"前台窗口不可用或已变化，已停止 [{reason}]", reason=reason)
         except httpx.HTTPError:
             return finish("offline", "纯文本服务连接失败，请检查网络和配置。")
         except Exception:
@@ -1183,9 +1241,10 @@ class TriAgentController:
     ) -> AgentResult:
         """Run local commands before text planning or explicitly selected vision.
 
-        Positive ocr_wait_s replaces the four-rescan cap with a polling deadline.
+        Positive ocr_wait_s replaces the default fast budget with a polling deadline.
         """
         epoch = self.memory.begin()
+        pending = self.memory.pending_open
         try:
             result = await self._route_screen(
                 task, epoch=epoch, live=live, provider_spec=provider_spec, decider_spec=decider_spec,
@@ -1193,6 +1252,18 @@ class TriAgentController:
                 ocr_wait_s=ocr_wait_s, voice_cancelled=voice_cancelled)
             if result.ok and live and result.channel.startswith("instant-"):
                 intent = instant.match(task)
+                if pending and self.memory.current(epoch) and self.memory.pending_open == pending and intent:
+                    detail = result.meta.get("detail", "")
+                    if detail.startswith("Opened folder "):
+                        directory = detail.removeprefix("Opened folder ")
+                    elif result.meta.get("click_reason") in {"explorer_list", "desktop_icon"} and result.meta.get("clicks") == 2:
+                        directory = intent.text
+                    else:
+                        directory = None
+                    if directory and Path(directory).name.casefold() != pending.casefold():
+                        from ..safety import KillSwitch
+                        return await self._run_text(task, epoch, live, killswitch or KillSwitch(),
+                                                    voice_cancelled, exclude_rect, directory=directory)
                 if not intent or intent.kind != "type":
                     self.memory.record(task[:256], intent.kind if intent else result.channel,
                                        hwnd_title=result.meta.get("target_window", ""), epoch=epoch)
@@ -1238,8 +1309,10 @@ class TriAgentController:
             return AgentResult(target="screen", ok=False, channel="instant-local", model="instant",
                                error="已中止", meta={"cancelled": True, "interrupted": True})
         if (killswitch and killswitch.stopped) or (voice_cancelled and voice_cancelled()):
+            reason = "emergency_stop" if killswitch and killswitch.stopped else "voice_cancelled"
+            emit(f"已中止 [{reason}]")
             return AgentResult(target="screen", ok=False, channel="instant-local", model="instant",
-                               error="已中止", meta={"cancelled": True})
+                               error=f"已中止 [{reason}]", meta={"cancelled": True, "reason": reason})
 
         # ---- Fast Path 0: Multi-step Chinese chain ("打开明日方舟，等5秒，点击开始游戏，然后点开始唤醒") ----
         chain_steps = instant.split_chinese_chain(task)
@@ -1318,6 +1391,10 @@ class TriAgentController:
         # ---- Fast Path 1: 1ms local instant command (open app/shortcut/scroll/keys/click_text/wait) ----
         intent = instant.match(task, is_final=True)
 
+        # Polite variants of 点一下 retain the generic parser's final-only semantics.
+        if sys.platform == "win32" and instant._clean(task) == "点一下":
+            intent = instant.Intent("popup_edge")
+
         class ScreenExecutor(Executor):
             async def execute(self, cmd, frame):
                 res = await super().execute(cmd, frame)
@@ -1329,17 +1406,24 @@ class TriAgentController:
                 return res
 
         def local_result(ok, message, **meta):
-            emit(message)
+            reason = "uipi_blocked" if meta.get("uipi_blocked") else meta.get("reason")
+            emit(f"{message} [{reason}]" if reason else message)
             return AgentResult(
                 target="screen", ok=ok, channel="instant-local", model="instant",
                 output=message if ok else "", error=None if ok else message, meta=meta,
                 duration_sec=round(time.perf_counter() - started, 3),
             )
 
+        guard = None
+
         def aborted(channel="instant-local", model="instant"):
+            reason = (guard.reason if guard else "") or "interrupted"
+            message = ("急停中止点击" if reason == "emergency_stop" else "点击中止") + f" [{reason}]"
+            emit(message)
             return AgentResult(
                 target="screen", ok=False, channel=channel, model=model,
-                error="急停、切窗或新语音已中止点击", meta={"cancelled": True},
+                error=message, meta={"cancelled": True, "reason": reason,
+                                                    "uipi_blocked": reason == "uipi_blocked"},
                 duration_sec=round(time.perf_counter() - started, 3),
             )
 
@@ -1416,11 +1500,11 @@ class TriAgentController:
             return await self._run_text(task, epoch, live, killswitch or KillSwitch(), voice_cancelled,
                                         exclude_rect, drive)
 
-        if intent and intent.kind == "open_drive":
+        drive = intent.text if intent and intent.kind == "open_drive" else (
+            instant.extract_drive_letter(intent.text) if smart else None)
+        if drive:
             if self.memory.active_goal:
-                return await slow(intent.text)
-            return local_result(*_open_drive(intent.text, live))
-        if smart and (drive := instant.extract_drive_letter(intent.text)):
+                return await slow(drive)
             return local_result(*_open_drive(drive, live))
 
         if intent is not None and intent.kind == "wait":
@@ -1448,13 +1532,13 @@ class TriAgentController:
             )
 
         if instant.is_pending_verb_prefix(task) and not (intent and intent.kind in {"press", "click"}):
-            emit(f"⏸ 指令不完整「{task.strip()}」，请说出完整目标（跳过 OCR）")
+            emit(f"⏸ 指令不完整「{task.strip()}」，可说：关弹窗/点叉号/随便点（跳过 OCR）")
             return AgentResult(
                 target="screen",
                 ok=False,
                 channel="instant-local",
                 model="instant (0ms)",
-                error="指令不完整：请说出完整目标（例如「打开微信」）",
+                error="指令不完整，可说：关弹窗/点叉号/随便点",
                 duration_sec=round(time.perf_counter() - started, 3),
                 meta={"incomplete": True, "ocr": False},
             )
@@ -1532,7 +1616,7 @@ class TriAgentController:
                 if sys.platform == "win32":
                     from .._win32 import get_active_target_window_rect
                     from ..capture.ocr_win import (
-                        SINGLE_CHAR_WHITELIST, image_rect, search_text, stretch_image_contrast, take_prefetched_match,
+                        SINGLE_CHAR_WHITELIST, compute_frame_hash, image_rect, search_text, stretch_image_contrast, take_prefetched_match,
                     )
 
                     if len(target_label) == 1 and target_label not in SINGLE_CHAR_WHITELIST:
@@ -1541,8 +1625,21 @@ class TriAgentController:
 
                     guard = _ClickGuard(killswitch or KillSwitch(), voice_cancelled)
                     executor = Executor(make_input_backend(live=live), SessionClock(), guard.switch, live=live)
+
+                    def missed_open():
+                        info = guard.initial
+                        if (live and intent and intent.kind == "open" and not guard.stopped
+                                and not getattr(info, "uipi_blocked", False)
+                                and getattr(info, "root_class_name", "") in {
+                                    "CabinetWClass", "ExploreWClass", "Progman", "WorkerW"}):
+                            self.memory.record(task[:256], "open_miss", target_label, getattr(info, "title", ""), epoch=epoch)
+                            return local_result(False, f"未找到「{target_label}」，切换目录后将继续查找。",
+                                                ocr=True, status="miss", active_goal=target_label)
+                        return None
+
                     ocr_aborted = partial(aborted, "instant-ocr", "windows-ocr (zh-CN)")
                     # asyncio.run waits for its default pool even after cancellation.
+                    timing = None
                     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="screen-ocr")
                     try:
                         if guard.stopped:
@@ -1550,17 +1647,12 @@ class TriAgentController:
 
                         display = pick_display(0)
                         cap_backend = make_backend("mss")
-                        # MSS can open a separate thread-local handle for one early frame.
-                        def recapture():
-                            from ..capture.backends import MSSBackend
-                            try:
-                                return make_backend("mss").grab(display, native_edge)
-                            finally:
-                                MSSBackend.close_current_thread_handle()
-
                         # Capture at FULL native display resolution so Chinese game/UI fonts stay razor-sharp for OCR
                         native_edge = max(int(display.width_pt), int(display.height_pt), 1920)
+                        search_start = time.perf_counter()
+                        timing = {"WinRT": 0.0, "RapidOCR": 0.0}
                         cached = take_prefetched_match(guard.initial_hwnd, display, labels[0], exclude_rect)
+                        emit(f"OCR 预热{'命中' if cached else '未命中'} {(time.perf_counter()-search_start)*1000:.1f}ms")
                         if cached:
                             hit, (width, height) = cached
                         else:
@@ -1574,19 +1666,21 @@ class TriAgentController:
                             return ocr_aborted()
                         emit(f"🔍 本地极速找字：「{target_label}」...")
                         ocr_deadline = time.monotonic() + ocr_wait_s if ocr_wait_s > 0 else None
+                        budget_end = search_start + OCR_FAST_BUDGET_S
                         attempt = 0
                         stretched = ocr_failed = False
                         while hit is None:
                             for label in labels:
                                 if guard.stopped:
                                     return ocr_aborted()
+                                remaining = 4.0 if ocr_deadline else budget_end - time.perf_counter()
+                                if remaining <= 0:
+                                    return missed_open() or local_result(False, "识别超时，请重试", ocr=True, status="timeout")
                                 recognize = partial(
                                     search_text, img, label, exclude_rect=img_exclude,
                                     hwnd=guard.initial_hwnd, dpi_scale=getattr(display, "scale", sx_scale),
                                     cancelled=cancelled.is_set,
-                                    recapture=recapture if (attempt == 0 and label == labels[-1]
-                                                             and getattr(cap_backend, "name", None) == "mss")
-                                    else None,
+                                    timing=timing, timeout_s=remaining,
                                     focus_rect=img_focus, bypass_cache=attempt > 0,
                                 )
                                 future = asyncio.get_running_loop().run_in_executor(pool, recognize)
@@ -1607,6 +1701,8 @@ class TriAgentController:
                                     emit("本地 OCR 暂不可用" if text_only else f"本地 OCR 暂不可用({ocr_exc})，回退 Codex 视觉")
                                     ocr_failed = True
                                     break
+                                if result.status == "timeout" and (pending_result := missed_open()):
+                                    return pending_result
                                 if result.status in {"ambiguous", "timeout"}:
                                     message = ("找到多个同名目标，请指定位置" if result.status == "ambiguous"
                                                else "识别超时，请重试")
@@ -1623,6 +1719,8 @@ class TriAgentController:
                                 delay = min(delay, ocr_deadline - time.monotonic())
                             elif attempt >= OCR_RESCAN_MAX_RETRIES:
                                 delay = 0
+                            else:
+                                delay = min(0.1, budget_end - time.perf_counter())
                             attempt += 1
                             if delay <= 0:
                                 img = stretch_image_contrast(img)
@@ -1630,7 +1728,13 @@ class TriAgentController:
                             else:
                                 if await _async_interruptible_sleep(delay, guard):
                                     return ocr_aborted()
-                                img = cap_backend.grab(display, native_edge)
+                                fresh = cap_backend.grab(display, native_edge)
+                                if (not ocr_deadline and fresh.size == img.size
+                                        and compute_frame_hash(fresh) == compute_frame_hash(img)):
+                                    # No new evidence. Only try the contrast pass, once.
+                                    fresh = stretch_image_contrast(fresh)
+                                    stretched = True
+                                img = fresh
                                 width, height = img.width, img.height
                         if guard.stopped:
                             return ocr_aborted()
@@ -1639,7 +1743,7 @@ class TriAgentController:
                             sy = display.y + hit.y * (display.height_pt / max(1, height))
                             meta = {
                                 "ocr": True, "x": int(sx), "y": int(sy), "matched": hit.matched_text,
-                                "ocr_ms": getattr(hit, "elapsed_ms", 0.0), "click_ms": 0.0,
+                                "ocr_ms": (time.perf_counter() - search_start) * 1000, "click_ms": 0.0,
                                 "tier": getattr(hit, "tier", ""), "cache_hit": getattr(hit, "cache_hit", False),
                             }
                             if not live:
@@ -1658,6 +1762,7 @@ class TriAgentController:
                             if guard.stopped:
                                 return ocr_aborted()
                             if win_info.get("uipi_blocked"):
+                                emit("点击中止 [uipi_blocked]")
                                 win_title = win_info.get("title") or "目标窗口"
                                 return AgentResult(
                                     target="screen",
@@ -1669,7 +1774,7 @@ class TriAgentController:
                                         "Windows 安全隔离（UIPI）拦截了点击。请点右上角【🛡️ 管理员重启】或双击「Freefall-Windows-管理员.bat」启动。"
                                     ),
                                     duration_sec=round(time.perf_counter() - started, 3),
-                                    meta={**meta, "uipi_blocked": True, "target_window": win_title},
+                                    meta={**meta, "uipi_blocked": True, "reason": "uipi_blocked", "target_window": win_title},
                                 )
 
                             # Activate target window (game/launcher) first so the first click isn't eaten by focus activation
@@ -1697,6 +1802,8 @@ class TriAgentController:
                                 duration_sec=round(time.perf_counter() - started, 3),
                                 meta={**meta, "clicks": click_count},
                             )
+                        if not ocr_failed and (pending_result := missed_open()):
+                            return pending_result
                         if text_only and intent and intent.kind == "click_text":
                             return local_result(False, "本地 OCR 暂不可用" if ocr_failed else "未找到明确点击目标，未点击。",
                                                 ocr=True, status="miss")
@@ -1706,6 +1813,13 @@ class TriAgentController:
                         cancelled.set()
                         pool.shutdown(wait=False, cancel_futures=True)
                         executor.release_all()
+                        if timing:
+                            # A timed-out native call can still finish on its detached worker.
+                            timing = timing.copy()
+                            active = timing.get("active")
+                            if active:
+                                timing[active[0]] += (time.perf_counter() - active[1]) * 1000
+                            emit(f"OCR WinRT={timing['WinRT']:.1f}ms 兜底 RapidOCR={timing['RapidOCR']:.1f}ms")
 
             if intent is not None and intent.kind not in ("open", "click_text"):
                 display = pick_display(0)

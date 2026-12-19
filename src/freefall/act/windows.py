@@ -184,7 +184,7 @@ class WindowsBackend:
         vk = VK_NAMES["escape"]
         down, up = self._vk_inputs(vk, False), self._vk_inputs(vk, True)
         if self.killswitch is not None and self.killswitch.stopped:
-            raise InterruptedError("Input stopped")
+            raise InterruptedError("emergency_stop")
         try:
             self._dispatch(down + up)
         except OSError:
@@ -213,11 +213,18 @@ class WindowsBackend:
                     if not self._user32.GetCursorPos(ctypes.byref(point)):
                         raise ctypes.WinError(ctypes.get_last_error())
                     x, y = point.x, point.y
-                if inspect_window_at(x, y).get("uipi_blocked"):
+                under = inspect_window_at(x, y)
+                if under.get("uipi_blocked"):
                     raise PermissionError("UIPI blocked mouse input")
+                expected = getattr(self, "expected_hwnd", None)
+                if not e.reposition and e.x is not None and e.y is not None:
+                    if max(abs(x - e.x), abs(y - e.y)) > 6:
+                        raise InterruptedError("cursor_moved")
+                    if expected and under.get("hwnd") != expected:
+                        raise InterruptedError("occluded")
                 switch = getattr(self, "killswitch", None)
                 if switch is not None and switch.stopped:
-                    raise InterruptedError("Input stopped")
+                    raise InterruptedError("emergency_stop")
                 inputs.append(_mouse_input(BUTTON_DOWN[e.button]))
             elif e.kind == "mouse_up":
                 if e.button not in BUTTON_UP:

@@ -144,7 +144,8 @@ _POINTER_ALIASES = {"左键", "点两下", "右击", "点右键"}
 _POINTER_WORDS = _BLIND_CLICKS.keys() | _POINTER_ALIASES
 
 _POPUP_COMMANDS = {
-    **dict.fromkeys(("点窗外", "点空白", "点边缘", "点击窗外", "点击空白", "点击边缘"), "popup_edge"),
+    **dict.fromkeys(("点窗外", "点空白", "点边缘", "点击窗外", "点击空白", "点击边缘",
+                     "点击任意", "点击任意位置", "点击任意方向", "点任意位置", "随便点"), "popup_edge"),
     **dict.fromkeys(("点叉号", "点关闭图标", "点击叉号", "点击关闭图标", "关弹窗", "关闭弹窗"), "popup_close"),
     **dict.fromkeys(("按返回", "退一下", "安全返回"), "safe_back"),
 }
@@ -214,7 +215,9 @@ def match(text: str, *, is_final: bool = True,
     if reject_pointer_phrase(text):
         return None
     if s == "点击":
-        return _BLIND_CLICKS["单击"] if is_final else None
+        return None
+    if sys.platform == "win32" and text.strip(" 。！!?？") == "点一下":
+        return Intent("popup_edge") if is_final else None
     if s in _BLIND_CLICKS:
         return _BLIND_CLICKS[s] if is_final else None
     if s in _POINTER_ALIASES and not is_final:
@@ -453,7 +456,7 @@ def match(text: str, *, is_final: bool = True,
     mo = _CN_OPEN.match(s)
     if mo and not _CN_MULTI_STEP.search(s):
         name = mo.group(1).strip().strip("《》「」『』\"'")
-        name = re.sub(r"^(?:一下|一个|那个|这个|我的)\s*", "", name).strip()
+        name = re.sub(r"^(?:一下|一个|那个|这个)\s*", "", name).strip()
         if drive := extract_drive_letter(name):
             return Intent("open_drive", text=drive)
         name = re.sub(r"(?:软件|应用|程序|游戏|文件夹|窗口|网页|网站)$", "", name).strip()

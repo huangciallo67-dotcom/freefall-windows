@@ -419,6 +419,13 @@ def decide_click_count_at(x: int, y: int, *, requested_count: int = 1, smart_dou
     return decision(1, "default_single")
 
 
+def root_window(hwnd):
+    """Resolve a possibly stale child handle again before using a captured frame."""
+    if not hwnd or sys.platform != "win32":
+        return hwnd
+    return _window_api().GetAncestor(hwnd, _GA_ROOT) or hwnd
+
+
 def inspect_foreground_window() -> ForegroundWindowInfo:
     api = _window_api() if sys.platform == "win32" else None
     hwnd = api.GetForegroundWindow() if api else 0
