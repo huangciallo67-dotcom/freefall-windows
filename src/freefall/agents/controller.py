@@ -1234,7 +1234,9 @@ class TriAgentController:
                 labels = list(dict.fromkeys(labels))
                 if sys.platform == "win32":
                     from .._win32 import get_active_target_window_rect
-                    from ..capture.ocr_win import SINGLE_CHAR_WHITELIST, search_text, stretch_image_contrast
+                    from ..capture.ocr_win import (
+                        SINGLE_CHAR_WHITELIST, image_rect, search_text, stretch_image_contrast, take_prefetched_match,
+                    )
 
                     if len(target_label) == 1 and target_label not in SINGLE_CHAR_WHITELIST:
                         return local_result(False, "请说出更完整的目标", ocr=False)
@@ -1261,36 +1263,23 @@ class TriAgentController:
 
                         # Capture at FULL native display resolution so Chinese game/UI fonts stay razor-sharp for OCR
                         native_edge = max(int(display.width_pt), int(display.height_pt), 1920)
-                        img = cap_backend.grab(display, native_edge)
-                        sx_scale = img.width / max(1.0, display.width_pt)
-                        sy_scale = img.height / max(1.0, display.height_pt)
-                        img_exclude = None
-                        if exclude_rect is not None:
-                            ex1, ey1, ex2, ey2 = exclude_rect
-                            img_exclude = (
-                                (ex1 - display.x) * sx_scale,
-                                (ey1 - display.y) * sy_scale,
-                                (ex2 - display.x) * sx_scale,
-                                (ey2 - display.y) * sy_scale,
-                            )
-                        fg_rect = get_active_target_window_rect()
-                        img_focus = None
-                        if fg_rect is not None:
-                            fx1, fy1, fx2, fy2 = fg_rect
-                            img_focus = (
-                                (fx1 - display.x) * sx_scale,
-                                (fy1 - display.y) * sy_scale,
-                                (fx2 - display.x) * sx_scale,
-                                (fy2 - display.y) * sy_scale,
-                            )
+                        cached = take_prefetched_match(guard.initial_hwnd, display, labels[0], exclude_rect)
+                        if cached:
+                            hit, (width, height) = cached
+                        else:
+                            hit = None
+                            img = cap_backend.grab(display, native_edge)
+                            width, height = img.width, img.height
+                            sx_scale = width / max(1.0, display.width_pt)
+                            img_exclude = image_rect(exclude_rect, display, (width, height))
+                            img_focus = image_rect(get_active_target_window_rect(), display, (width, height))
                         if guard.stopped:
                             return ocr_aborted()
                         emit(f"🔍 本地极速找字：「{target_label}」...")
-                        hit = None
                         ocr_deadline = time.monotonic() + ocr_wait_s if ocr_wait_s > 0 else None
                         attempt = 0
                         stretched = ocr_failed = False
-                        while True:
+                        while hit is None:
                             for label in labels:
                                 if guard.stopped:
                                     return ocr_aborted()
@@ -1345,11 +1334,12 @@ class TriAgentController:
                                 if await _async_interruptible_sleep(delay, guard):
                                     return ocr_aborted()
                                 img = cap_backend.grab(display, native_edge)
+                                width, height = img.width, img.height
                         if guard.stopped:
                             return ocr_aborted()
                         if hit is not None:
-                            sx = display.x + hit.x * (display.width_pt / max(1, img.width))
-                            sy = display.y + hit.y * (display.height_pt / max(1, img.height))
+                            sx = display.x + hit.x * (display.width_pt / max(1, width))
+                            sy = display.y + hit.y * (display.height_pt / max(1, height))
                             meta = {
                                 "ocr": True, "x": int(sx), "y": int(sy), "matched": hit.matched_text,
                                 "ocr_ms": getattr(hit, "elapsed_ms", 0.0), "click_ms": 0.0,
@@ -1543,11 +1533,18 @@ class TriAgentController:
             )
 
             if live and sys.platform == "win32":
+                from ..capture.ocr_win import cancel_prefetch
+
                 loop = asyncio.get_running_loop()
+
+                def on_kill():
+                    cancel_prefetch()
+                    loop.call_soon_threadsafe(emit, "[急停] 检测到连按两次 Esc，立即停止")
+
                 monitor = UserInputMonitor(
                     ks,
                     on_user_input=lambda kind: loop.call_soon_threadsafe(brain.interrupt, f"user {kind}"),
-                    on_kill=lambda: loop.call_soon_threadsafe(emit, "[急停] 检测到连按两次 Esc，立即停止"),
+                    on_kill=on_kill,
                 ).start()
                 brain.user_idle = monitor.idle_for
                 if monitor.error:

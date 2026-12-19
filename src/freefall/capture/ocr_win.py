@@ -5,6 +5,7 @@ import atexit
 import difflib
 import hashlib
 import json
+import logging
 import re
 import os
 import subprocess
@@ -216,11 +217,41 @@ class OCRFrameCache:
 
 
 _OCR_CACHE = OCRFrameCache()
+_LOG = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _Prefetch:
+    hwnd: int
+    timestamp: float
+    ttl_s: float
+    display: Any
+    rect: Rect
+    size: tuple[int, int]
+    focus: Rect
+    ocr_result: tuple[OCRBox, ...]
+
+
+_prefetched: _Prefetch | None = None
+_prefetch_thread: threading.Thread | None = None
+_prefetch_token: threading.Event | None = None
+_prefetch_epoch = 0
+
+
+def cancel_prefetch() -> None:
+    global _prefetched, _prefetch_epoch
+    with _STATE:
+        _prefetch_epoch += 1
+        _prefetched = None
+        if _prefetch_token is not None:
+            _prefetch_token.set()  # Wake the owner, never join a native call on Esc.
 
 
 def invalidate_cache(hwnd=None, reason="click") -> None:
     # Even a local click can change a full-screen fallback in another window.
-    _OCR_CACHE.clear()
+    with _STATE:
+        cancel_prefetch()
+        _OCR_CACHE.clear()
 
 
 def clear_ocr_cache() -> None:
@@ -543,22 +574,36 @@ def _worker():
 
 @atexit.register
 def _shutdown():
+    cancel_prefetch()
+    with _STATE:
+        pending = _prefetch_thread
+    if pending and pending.is_alive():
+        pending.join(timeout=0.25)
     with _STATE:
         worker = _WORKER
     worker.close()
 
 
-def _bounded(fn, timeout_s):
+def _bounded(fn, timeout_s, *, prefetch_epoch=None):
     """One owner per engine. Never hold the state lock over native calls or pipe I/O."""
     global _ACTIVE, _WORKER, _RAPID_FAST, _RAPID_HI, _RAPID_UNAVAILABLE
+    global _prefetch_token
     deadline = time.monotonic() + timeout_s
     token = threading.Event()
     with _IDLE:
+        if prefetch_epoch is not None:
+            if _ACTIVE is not None or prefetch_epoch != _prefetch_epoch:
+                return OCRResult("timeout")
+        elif _prefetch_token is not None:
+            # Live OCR has priority over speculative work.
+            cancel_prefetch()
         if not _IDLE.wait_for(lambda: _ACTIVE is None, timeout=max(0, timeout_s)):
             return OCRResult("timeout")
         if time.monotonic() >= deadline:
             return OCRResult("timeout")
         _ACTIVE = token
+        if prefetch_epoch is not None:
+            _prefetch_token = token
         generation = _OCR_CACHE.generation
 
     result = OCRResult("timeout")
@@ -581,13 +626,21 @@ def _bounded(fn, timeout_s):
         threading.Thread(target=run, daemon=True, name="ocr-pass").start()
     except RuntimeError:
         with _STATE:
+            _prefetch_token = None
             _ACTIVE = None
             _IDLE.notify_all()
         return OCRResult("timeout")
     finished = token.wait(max(0, deadline - time.monotonic()))
     with _STATE:
+        _prefetch_token = None
         _ACTIVE = None
         _IDLE.notify_all()
+        if prefetch_epoch is not None and (not finished or prefetch_epoch != _prefetch_epoch
+                                           or isinstance(result, OCRResult)):
+            # Detach the interrupted pipe before another job can read its response.
+            old, _WORKER = _WORKER, _WindowsOCRWorker()
+            threading.Thread(target=old.close, daemon=True).start()
+            return OCRResult("timeout")
         if not finished or (isinstance(result, OCRResult) and result.status == "timeout"):
             old, _WORKER = _WORKER, _WindowsOCRWorker()
             _RAPID_FAST = _RAPID_HI = None
@@ -687,6 +740,129 @@ def _read_region(image: Image.Image, roi: Rect, tier: str, limit: int) -> list[O
                     roi[0] + round(x2 * sx), roi[1] + round(y2 * sy))
         box.tier = tier
     return boxes
+
+
+def image_rect(rect, display, size):
+    if rect is None:
+        return None
+    sx = size[0] / max(1.0, display.width_pt)
+    sy = size[1] / max(1.0, display.height_pt)
+    x1, y1, x2, y2 = rect
+    return ((x1 - display.x) * sx, (y1 - display.y) * sy,
+            (x2 - display.x) * sx, (y2 - display.y) * sy)
+
+
+def _foreground():
+    from ctypes import byref, c_void_p, wintypes
+    from .._win32 import _window_api, get_active_target_window_rect, inspect_foreground_window
+
+    info = inspect_foreground_window()
+    if not info.hwnd or not info.safe or info.uipi_blocked:
+        return None
+    api = _window_api()
+    actual = wintypes.RECT()
+    if api.IsIconic(c_void_p(info.hwnd)) or not api.GetWindowRect(info.hwnd, byref(actual)):
+        return None
+    # The live helper can fall back to another visible window. Don't cache that
+    # window's pixels under the foreground handle.
+    rect = get_active_target_window_rect()
+    if rect == (actual.left, actual.top, actual.right, actual.bottom):
+        return info.hwnd, rect
+    return None
+
+
+def _capture_prefetch(epoch, ttl_s):
+    from .backends import MSSBackend, make_backend
+    from .displays import pick_display
+
+    target = _foreground()
+    if not target or epoch != _prefetch_epoch:
+        _LOG.debug("OCR prefetch skipped: unavailable foreground or cancelled")
+        return None
+    hwnd, rect = target
+    display = pick_display(0)
+    timestamp = time.monotonic()
+    try:
+        img = make_backend("mss").grab(display, max(int(display.width_pt), int(display.height_pt), 1920))
+    finally:
+        MSSBackend.close_current_thread_handle()
+    if epoch != _prefetch_epoch or target != _foreground():
+        return None
+    x1, y1, x2, y2 = map(round, image_rect(rect, display, img.size))
+    focus = max(0, x1), max(0, y1), min(img.width, x2), min(img.height, y2)
+    if focus[2] <= focus[0] or focus[3] <= focus[1]:
+        return None
+    full = focus == (0, 0, img.width, img.height)
+    region = img if full else img.crop(focus)
+    tier = "winrt_full" if full else "winrt_roi"
+    boxes = _bounded(lambda: _read_region(region, focus, tier, 1600),
+                     min(2.5, ttl_s), prefetch_epoch=epoch)
+    if isinstance(boxes, OCRResult) or not boxes:
+        _LOG.debug("OCR prefetch empty, busy or interrupted")
+        return None
+    return _Prefetch(hwnd, timestamp, ttl_s, display, rect, img.size, focus, tuple(boxes))
+
+
+def prefetch_active_window_ocr(ttl_s: float = 2.5, *, cancelled=None) -> bool:
+    """Submit at most one capture. Never queue work behind the preceding utterance."""
+    global _prefetch_thread
+
+    def run():
+        global _prefetched, _prefetch_thread
+        try:
+            entry = _capture_prefetch(epoch, ttl_s)
+            with _STATE:
+                if epoch == _prefetch_epoch:
+                    _prefetched = entry
+        except Exception:
+            _LOG.debug("Foreground OCR prefetch failed", exc_info=True)
+        finally:
+            with _STATE:
+                _prefetch_thread = None
+
+    with _STATE:
+        if _prefetch_thread is not None or (cancelled and cancelled()):
+            return False
+        cancel_prefetch()
+        epoch = _prefetch_epoch
+        thread = threading.Thread(target=run, name="freefall-ocr-prefetch", daemon=True)
+        _prefetch_thread = thread
+    try:
+        thread.start()
+    except RuntimeError:
+        with _STATE:
+            _prefetch_thread = None
+        _LOG.debug("Cannot start OCR prefetch", exc_info=True)
+        return False
+    return True
+
+
+def take_prefetched_match(hwnd, display, query, exclude_rect=None):
+    """Consume one snapshot. A miss or ambiguity goes through all live OCR tiers."""
+    global _prefetched
+    started = time.perf_counter()
+    with _STATE:
+        entry, _prefetched = _prefetched, None
+        if entry is None and _prefetch_thread is not None:
+            cancel_prefetch()
+        epoch = _prefetch_epoch
+    if (not entry or entry.hwnd != hwnd or entry.display != display
+            or time.monotonic() - entry.timestamp >= entry.ttl_s):
+        return None
+    try:
+        if _foreground() != (hwnd, entry.rect):
+            return None
+        hit = match_ocr_boxes(query, list(entry.ocr_result), strict=True, focus=entry.focus,
+                              tier=entry.ocr_result[0].tier,
+                              exclude_rect=image_rect(exclude_rect, display, entry.size))
+        with _STATE:
+            if not hit or epoch != _prefetch_epoch or time.monotonic() - entry.timestamp >= entry.ttl_s:
+                return None
+        _LOG.debug("Foreground OCR prefetch hit hwnd=%s", hwnd)
+        return replace(hit, cache_hit=True, elapsed_ms=(time.perf_counter() - started) * 1000), entry.size
+    except Exception:
+        _LOG.debug("OCR prefetch lookup failed", exc_info=True)
+    return None
 
 
 def search_text(img, query, *, timeout_s=4.0, recapture=None, cancelled=None,

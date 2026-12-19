@@ -16,6 +16,7 @@ from __future__ import annotations
 import atexit
 import collections
 import os
+import logging
 import re
 import subprocess
 import sys
@@ -435,6 +436,7 @@ class LocalVoiceEngine:
         pending_verb_end_silence_s: float = PENDING_VERB_END_SILENCE_S,
         max_record_s: float = 14.0,
         on_level: Callable[[float, bool], None] | None = None,
+        on_speech_start: Callable[[], None] | None = None,
         on_interim: InterimCallback | None = None,
         fast_command_matcher: FastCommandMatcher | None = None,
         warm_stream: WarmMicStream | None = None,
@@ -465,6 +467,7 @@ class LocalVoiceEngine:
                     on_level=on_level, notify=notify, utterance_seq=utterance_seq, matcher=fast_command_matcher,
                     speculate=on_interim is not None or fast_command_matcher is not None,
                     warm_stream=warm_stream, replay_pre_roll=replay_pre_roll, stats=stats,
+                    on_speech_start=on_speech_start,
                 )
             elif sys.platform == "win32":
                 result = self._listen_sapi(initial_silence_s=initial_silence_s, end_silence_s=end_silence_s)
@@ -493,6 +496,7 @@ class LocalVoiceEngine:
         on_level: Callable[[float, bool], None] | None, notify: InterimCallback,
         matcher: FastCommandMatcher | None, speculate: bool,
         warm_stream: WarmMicStream | None, replay_pre_roll: bool, stats: dict[str, Any], utterance_seq: int | None = None,
+        on_speech_start: Callable[[], None] | None = None,
     ) -> VoiceResult:
         import numpy as np
         from .instant import defer_preview, is_complete_fast_command
@@ -581,6 +585,12 @@ class LocalVoiceEngine:
                         continue
                     speech_start = time.monotonic()
                     frames.extend(history)
+                    # This transition happens once per utterance. Only submit work here.
+                    if on_speech_start and utterance_seq == self._utterance_seq and not self._stop_event.is_set():
+                        try:
+                            on_speech_start()
+                        except Exception:
+                            logging.getLogger(__name__).debug("Speech start callback failed", exc_info=True)
                     lead = len(frames) - streak
                     locked_noise_floor = noise_floor
                     locked_onset_rms = threshold

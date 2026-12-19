@@ -61,6 +61,134 @@ def screen(monkeypatch):
     return ctrl.TriAgentController(Config()), mouse
 
 
+@pytest.mark.parametrize("case", ["hit", "switched", "expired", "failure", "moved", "click"])
+def test_prefetch_route(screen, monkeypatch, case):
+    controller, mouse = screen
+    from freefall.capture.backends import make_backend
+    from types import SimpleNamespace
+
+    capture = make_backend("mss")
+    info = SimpleNamespace(hwnd=17)
+    rect = (-1000, 200, -500, 600)
+    monkeypatch.setattr("freefall._win32.inspect_foreground_window", lambda: info)
+    monkeypatch.setattr(ocr, "_foreground", lambda: (info.hwnd, rect))
+    winrt = Mock(wraps=ocr._run_winrt_pass)
+    monkeypatch.setattr(ocr, "_run_winrt_pass", winrt)
+    if case == "failure":
+        winrt.side_effect = PermissionError()
+    assert ocr.prefetch_active_window_ocr()
+    worker = ocr._prefetch_thread
+    if worker:
+        worker.join(2)
+        assert not worker.is_alive()
+    assert winrt.call_count == 1
+    winrt.side_effect = None
+    if case == "switched":
+        info.hwnd += 1
+    elif case == "expired":
+        from dataclasses import replace
+        entry = ocr._prefetched
+        ocr._prefetched = replace(entry, timestamp=entry.timestamp - 2.5)
+    elif case == "moved":
+        rect = (-900, 200, -400, 600)
+    elif case == "click":
+        ocr.invalidate_cache()
+    result = asyncio.run(controller.run_screen_task("点击确定", live=False))
+    assert result.ok and result.meta["cache_hit"] == (case == "hit")
+    assert (result.meta["x"], result.meta["y"]) == (-900, 250)
+    assert capture.grab.call_count == winrt.call_count == (1 if case == "hit" else 2)
+    mouse.post.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["escape", "live"])
+def test_prefetch_busy_and_cancel_during_native_call(screen, monkeypatch, action):
+    from freefall.act.interrupt import ESC_KEYCODE, UserInputMonitor
+    from freefall.win_app import FreefallWindowsApp
+    from freefall.capture.displays import pick_display
+
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    monkeypatch.setattr(ocr, "_foreground", lambda: (17, (-1000, 200, -500, 600)))
+    original = ocr._run_winrt_pass
+
+    def slow(img):
+        entered.set()
+        try:
+            assert release.wait(3)
+            return original(img)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(ocr, "_run_winrt_pass", slow)
+    try:
+        assert ocr.prefetch_active_window_ocr() and entered.wait(1)
+        worker = ocr._prefetch_thread
+        assert not ocr.prefetch_active_window_ocr()
+        if action == "escape":
+            app = Mock(_voice_listening=True, _voice_generation=1, killswitch=KillSwitch())
+            monitor = UserInputMonitor(KillSwitch(), on_kill=lambda: FreefallWindowsApp._on_voice_escape(app))
+            monitor.handle("key_down", ESC_KEYCODE, False, 1.0)
+            assert not app.killswitch.stopped
+            monitor.handle("key_down", ESC_KEYCODE, False, 1.3)
+            assert app.killswitch.stopped and app._voice_generation == 2
+            app.voice_engine.stop_listening.assert_called_once()
+        else:
+            assert ocr.take_prefetched_match(17, pick_display(0), "确定") is None
+            monkeypatch.setattr(ocr, "_run_winrt_pass", original)
+            assert asyncio.run(screen[0].run_screen_task("点击确定", live=False)).ok
+        worker.join(1)
+        assert not worker.is_alive() and not finished.is_set()
+    finally:
+        release.set()
+    assert finished.wait(1)
+    assert ocr._prefetched is None and ocr._ACTIVE is None
+
+
+def test_prefetch_racing_readers_and_invalidation(screen, monkeypatch):
+    from freefall.capture.displays import pick_display
+
+    monkeypatch.setattr(ocr, "_foreground", lambda: (17, (-1000, 200, -500, 600)))
+    barrier = threading.Barrier(9, timeout=3)
+    results = []
+
+    def consume():
+        barrier.wait()
+        results.append(ocr.take_prefetched_match(17, pick_display(0), "确定"))
+
+    assert ocr.prefetch_active_window_ocr()
+    worker = ocr._prefetch_thread
+    if worker:
+        worker.join(1)
+    assert ocr._prefetched is not None
+    readers = [threading.Thread(target=consume, daemon=True) for _ in range(8)]
+    for thread in readers:
+        thread.start()
+    barrier.wait()
+    ocr.invalidate_cache()
+    for thread in readers:
+        thread.join(1)
+        assert not thread.is_alive()
+    assert len(results) == 8 and sum(bool(hit) for hit in results) <= 1
+    assert ocr._prefetched is None
+
+
+@pytest.mark.parametrize("state", ["absent", "minimized", "uipi"])
+def test_unavailable_foreground_skips_capture(screen, monkeypatch, state):
+    from freefall.capture.backends import make_backend
+
+    info = Mock(hwnd=0 if state == "absent" else 17, safe=True, uipi_blocked=state == "uipi")
+    monkeypatch.setattr("freefall._win32.inspect_foreground_window", lambda: info)
+    api = Mock()
+    api.IsIconic.return_value = state == "minimized"
+    monkeypatch.setattr("freefall._win32._window_api", lambda: api)
+    assert ocr.prefetch_active_window_ocr()
+    worker = ocr._prefetch_thread
+    if worker:
+        worker.join(1)
+        assert not worker.is_alive()
+    make_backend("mss").grab.assert_not_called()
+    assert ocr._prefetched is None
+
+
 def test_fast_click_timing_and_roi_coordinate_mapping(screen):
     controller, mouse = screen
     for _ in range(2):

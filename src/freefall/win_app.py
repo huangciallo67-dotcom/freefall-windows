@@ -30,6 +30,7 @@ from .agents.controller import (
     set_windows_clipboard,
 )
 from .config import load_config
+from .capture.ocr_win import cancel_prefetch, prefetch_active_window_ocr
 from .instant import is_complete_fast_command
 from .safety.killswitch import KillSwitch
 from .voice_win import (
@@ -215,6 +216,7 @@ class FreefallWindowsApp:
         threading.Thread(target=_warm_voice, name="freefall-voice-warmup", daemon=True).start()
 
         self.hotkey = _GlobalHotkeyListener(lambda: self.ui_queue.put(("hotkey_voice", None)))
+        self._voice_monitor = None
         if enable_hotkey:
             self.hotkey.start()
             if not self.hotkey.active:
@@ -701,12 +703,25 @@ class FreefallWindowsApp:
         self._cancel_rearm()
         self._start_voice_listen(continuous=self.continuous_voice_var.get(), silent_cue=False)
 
+    def _on_voice_escape(self) -> None:
+        # Hook thread: signal immediately, leave Tk operations to the UI queue.
+        if self._voice_listening or self.killswitch is not None:
+            self._voice_generation += 1
+            switch = self.killswitch
+            if switch is not None:
+                switch.trigger("Esc pressed twice")
+            self.voice_engine.stop_listening()
+            self.ui_queue.put(("voice_escape", None))
+        cancel_prefetch()
+
     def _start_voice_listen(self, *, continuous: bool = False, silent_cue: bool = False) -> None:
         if self._voice_listening:
             return
         # Direct in-app microphone capture (WarmMicStream + SenseVoice local ONNX / offline SAPI fallback):
         # works in Administrator mode and never steals focus from games!
         self._voice_generation += 1
+        generation = self._voice_generation
+        cancel_prefetch()
         self._voice_listening = True
         self._voice_last_level_t = 0.0
         self._last_voice_metrics = None
@@ -731,15 +746,33 @@ class FreefallWindowsApp:
         def _on_interim(text: str, is_final: bool, elapsed_ms: float) -> None:
             self.ui_queue.put(("interim", (text, is_final, elapsed_ms)))
 
+        if self._voice_monitor is None and sys.platform == "win32":
+            from .act.interrupt import UserInputMonitor
+            monitor = UserInputMonitor(KillSwitch(), on_kill=self._on_voice_escape)
+            self._voice_monitor = monitor
+
+            def start_monitor():
+                monitor.start()
+                if self._voice_monitor is not monitor:
+                    monitor.stop()
+                elif monitor.error:
+                    self.ui_queue.put(("log", (f"Esc×2 监听不可用：{monitor.error}\n", "warn")))
+
+            threading.Thread(target=start_monitor, name="voice-escape", daemon=True).start()
+
         def _listen_worker() -> None:
             try:
                 warm = self.voice_engine.ensure_warm_mic()
+                if generation != self._voice_generation:
+                    return
                 vres = self.voice_engine.listen_once(
                     initial_silence_s=45.0 if continuous else 6.5,
                     end_silence_s=DEFAULT_END_SILENCE_S,
                     early_stop_silence_s=DEFAULT_EARLY_STOP_SILENCE_S,
                     max_record_s=16.0,
                     on_level=_on_level,
+                    on_speech_start=lambda: prefetch_active_window_ocr(
+                        cancelled=lambda: generation != self._voice_generation),
                     on_interim=_on_interim,
                     fast_command_matcher=is_complete_fast_command,
                     warm_stream=warm,
@@ -749,7 +782,7 @@ class FreefallWindowsApp:
                 vres = VoiceResult(ok=False, engine="error", error=f"语音识别异常：{exc}")
             if not continuous:
                 beep_cue(False)
-            self.ui_queue.put(("voice_done", vres))
+            self.ui_queue.put(("voice_done", vres, generation))
 
         threading.Thread(target=_listen_worker, name="freefall-voice-listen", daemon=True).start()
 
@@ -757,6 +790,9 @@ class FreefallWindowsApp:
         self._voice_listening = False
         self._clear_interim_preview()
         in_cont = self.continuous_voice_var.get()
+        if (not vres.ok or not vres.text or is_stop_voice_command(vres.text)
+                or (in_cont and is_filler_noise(vres.text))):
+            cancel_prefetch()
         if in_cont:
             self.mic_btn.configure(text="🔁 连续待命", bg="#3d3518", fg=ACCENT, activebackground="#524720")
         else:
@@ -804,6 +840,8 @@ class FreefallWindowsApp:
                 self._append_log(f"[语音] {err}\n", "warn")
 
     def _emergency_stop(self) -> None:
+        self._voice_generation += 1
+        cancel_prefetch()
         self._cancel_rearm()
         self.continuous_voice_var.set(False)
         dropped = len(self.task_queue)
@@ -932,7 +970,11 @@ class FreefallWindowsApp:
                                 f"就绪 · 语音引擎({backend}) · 按 F8 直接开说",
                                 ACCENT,
                             )
+                elif kind == "voice_escape":
+                    self._emergency_stop()
                 elif kind == "voice_done":
+                    if item[2] != self._voice_generation:
+                        continue
                     latest_level = None
                     latest_interim = None
                     self._on_voice_done(payload)
@@ -956,6 +998,11 @@ class FreefallWindowsApp:
                     self._on_done(payload)
         except queue.Empty:
             pass
+
+        if (self._voice_monitor is not None and not self._voice_listening
+                and not self.running and not self.continuous_voice_var.get()):
+            monitor, self._voice_monitor = self._voice_monitor, None
+            threading.Thread(target=monitor.stop, daemon=True).start()
 
         if latest_interim is not None:
             self._set_interim_preview(latest_interim[0], latest_interim[1])
@@ -1068,6 +1115,11 @@ class FreefallWindowsApp:
         self._append_log("[MCP 配置已复制]\n" + snippet + "\n", "ok")
 
     def _on_close(self) -> None:
+        self._voice_generation += 1
+        cancel_prefetch()
+        monitor, self._voice_monitor = self._voice_monitor, None
+        if monitor is not None:
+            monitor.stop()
         self._cancel_rearm()
         self.continuous_voice_var.set(False)
         self.task_queue.clear()

@@ -40,6 +40,15 @@ def listen(frames, text, *, floor=lambda: 0.002, **kwargs):
     return result, engine.transcribe_samples
 
 
+def test_speech_start_once_despite_short_pauses():
+    start = Mock()
+    quiet, speech = tone(0), tone(900)
+    frames = [speech] * 2 + [quiet] * 3 + ([speech] * 6 + [quiet] * 4) * 3 + [quiet] * 30
+    for count in (1, 2):
+        result, _ = listen(frames, "确定", on_speech_start=start)
+        assert result.ok and start.call_count == count
+
+
 def test_vad_rejects_keyboard_impulse_and_low_freq_fan():
     quiet = tone(0)
     for noise in ([tone(900)] + [quiet] * 20, [tone(100)] * 21):
