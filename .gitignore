@@ -13,3 +13,5 @@ build/
 dist/
 .pytest_cache/
 *.sqlite
+
+聊天备份/
