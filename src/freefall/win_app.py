@@ -26,7 +26,6 @@ from ._win32 import ensure_dpi_aware, is_process_elevated, relaunch_as_admin
 from .agents.controller import (
     AgentResult,
     TriAgentController,
-    classify_target,
     set_windows_clipboard,
 )
 from .config import load_config
@@ -879,7 +878,7 @@ class FreefallWindowsApp:
             self._emergency_stop()
             return
         raw_target = self.target_var.get()
-        chosen = classify_target(prompt) if raw_target == "auto" else raw_target
+        chosen = self.controller.classify_target(prompt) if raw_target == "auto" else raw_target
 
         # Non-blocking FIFO queue: accept follow-up voice/text commands while current task is running!
         if self.running:

@@ -650,13 +650,18 @@ _CODEX_PATTERNS = re.compile(
 )
 
 
-def classify_target(task: str) -> str:
+def classify_target(task: str, *, has_active_goal: bool = False) -> str:
     """Choose the best execution engine for a task: screen | antigravity | deepseek | codex."""
     text = task.strip()
     if _ANTIGRAVITY_PATTERNS.search(text):
         return "antigravity"
+    if instant.is_continuation(text):
+        if _CODEX_PATTERNS.search(text):
+            return "codex"
+        if _DEEPSEEK_PATTERNS.search(text):
+            return "deepseek"
     if (_SCREEN_PATTERNS.search(text) or instant.match(text) is not None
-            or instant.needs_text_plan(text) or instant.is_session_cancel(text)):
+            or instant.needs_text_plan(text, has_active_goal=has_active_goal) or instant.is_session_cancel(text)):
         return "screen"
     if _CODEX_PATTERNS.search(text):
         return "codex"
@@ -1131,7 +1136,7 @@ class TriAgentController:
                 if signature == previous:
                     return finish("pending", "界面未变化，已暂停重复操作，请补充位置或目标。")
                 previous = signature
-                await planner.act(action, view, switch, stopped, "\n".join(t.utterance for t in turns))
+                await planner.act(action, view, switch, stopped, task=task)
                 actions.append(f"{kind} {action[planner.FIELDS[kind]]}")
                 remember()
                 after = await observe()
@@ -1397,8 +1402,12 @@ class TriAgentController:
             if not live:
                 return local_result(True, f"[演练] {task}")
             from .._win32 import execute_window_action, send_window_hotkey
+            from ..capture.ocr_win import invalidate_cache
 
-            res = execute_window_action(intent.text, send_hotkey=send_window_hotkey)
+            try:
+                res = execute_window_action(intent.text, send_hotkey=send_window_hotkey)
+            finally:
+                invalidate_cache(reason="window_action")
             return local_result(res.ok, res.message, blocked=res.blocked, uipi_blocked=res.uipi_blocked)
 
         smart = intent is not None and (intent.smart_double or intent.kind == "open")
@@ -1451,6 +1460,10 @@ class TriAgentController:
             )
 
         text_only = sys.platform == "win32" and not provider_spec
+        if text_only and instant.is_continuation(task):
+            if self.classify_target(task) != "screen":
+                return local_result(False, "没有可继续的屏幕目标，请明确要执行的屏幕操作。", incomplete=True)
+            return await slow()
         if text_only and instant.needs_text_plan(task) and (not intent or intent.kind in {"click_text", "open"}):
             return await slow()
 
@@ -1883,6 +1896,9 @@ class TriAgentController:
             await aclose_all()
 
     # ---- Unified dispatch ----
+    def classify_target(self, task: str) -> str:
+        return classify_target(task, has_active_goal=bool(self.memory.active_goal))
+
     def dispatch(
         self,
         target: str,
@@ -1899,7 +1915,7 @@ class TriAgentController:
         ocr_wait_s: float = 0.0,
         voice_cancelled: Callable[[], bool] | None = None,
     ) -> AgentResult:
-        chosen = classify_target(prompt) if target == "auto" else target.lower()
+        chosen = self.classify_target(prompt) if target == "auto" else target.lower()
         if chosen == "codex":
             return self.run_codex(prompt, cwd=cwd, sandbox=sandbox)
         if chosen == "deepseek":

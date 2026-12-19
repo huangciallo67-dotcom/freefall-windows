@@ -154,16 +154,23 @@ def is_session_cancel(text: str) -> bool:
     return _clean(text) in {"取消", "算了", "停下", "取消任务", "停止任务", "不用了"}
 
 
-def needs_text_plan(text: str) -> bool:
+def is_continuation(text: str) -> bool:
+    return _clean(text).startswith(("继续", "接着"))
+
+
+def needs_text_plan(text: str, *, has_active_goal: bool = False) -> bool:
     """Only explicit search / descriptive / referential language preempts a short label."""
     s = _clean(text)
+    if is_continuation(s):
+        rest = s[2:].lstrip(" ，,")
+        return has_active_goal or bool(re.match(r"^(?:搜索|查找|找|寻找|定位|屏幕|滚|滑)", rest) or match(rest))
     if s in {"查找", "搜索框", "页面查找"}:
         return False
     return bool(re.match(
         r"^(?:搜索|搜一下|找|查找|寻找|定位到).+"
         r"|^(?:打开|进入|点开|点击|点)(?:上次|之前|刚才|那个|它)"
         r"|^(?:打开|进入).+(?:搜索|查找).+"
-        r"|^(?:继续|接着|上一个目标|刚才那个|还是那个)"
+        r"|^(?:上一个目标|刚才那个|还是那个)"
         r"|^(?:请|帮我)?(?:根据|选择合适|看看|帮我看看|哪个|怎么|在哪里|哪里有)"
         r"|^.+(?:在哪儿|在哪里|在哪个位置|在哪里打开)[?？]?$", s))
 

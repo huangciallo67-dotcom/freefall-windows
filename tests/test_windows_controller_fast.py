@@ -100,6 +100,44 @@ def test_prefetch_route(screen, monkeypatch, case):
     mouse.post.assert_not_called()
 
 
+@pytest.mark.parametrize("ok", [True, False])
+def test_live_window_action_discards_both_ocr_caches(screen, monkeypatch, ok):
+    from types import SimpleNamespace
+    from freefall.capture.backends import make_backend
+
+    app, _ = screen
+    capture = make_backend("mss")
+    monkeypatch.setattr("freefall._win32.inspect_foreground_window", lambda: SimpleNamespace(hwnd=17))
+    monkeypatch.setattr(ocr, "_foreground", lambda: (17, (-1000, 200, -500, 600)))
+    execute = Mock(return_value=SimpleNamespace(ok=ok, message="tab", blocked=False, uipi_blocked=False))
+    monkeypatch.setattr("freefall._win32.execute_window_action", execute)
+    winrt = Mock(wraps=ocr._run_winrt_pass)
+    monkeypatch.setattr(ocr, "_run_winrt_pass", winrt)
+
+    # Identical pixels and HWND would hit the frame cache even without prefetch.
+    assert app.dispatch("screen", "点击确定").meta["x"] == -900
+    assert app.dispatch("screen", "点击确定").meta["cache_hit"]
+    assert ocr.prefetch_active_window_ocr()
+    worker = ocr._prefetch_thread
+    if worker:
+        worker.join(2)
+    assert ocr._prefetched is not None
+    generation = ocr._OCR_CACHE.generation
+    assert app.dispatch("screen", "关闭标签页").ok
+    execute.assert_not_called()
+    assert ocr._prefetched is not None and ocr._OCR_CACHE.generation == generation
+
+    capture.grab.reset_mock()
+    winrt.reset_mock()
+    winrt.return_value = [ocr.OCRBox("确定", (270, 60, 330, 90))]
+    assert app.dispatch("screen", "关闭标签页", live=True).ok is ok
+    execute.assert_called_once()
+    assert ocr._prefetched is None and ocr._OCR_CACHE.generation > generation
+    hit = app.dispatch("screen", "点击确定")
+    assert hit.ok and not hit.meta["cache_hit"] and hit.meta["x"] == -800
+    assert capture.grab.call_count == winrt.call_count == 1
+
+
 @pytest.mark.parametrize("action", ["escape", "live"])
 def test_prefetch_busy_and_cancel_during_native_call(screen, monkeypatch, action):
     from freefall.act.interrupt import ESC_KEYCODE, UserInputMonitor

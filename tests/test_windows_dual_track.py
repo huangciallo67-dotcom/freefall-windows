@@ -146,6 +146,49 @@ def test_fast_routes_do_not_request_even_with_key(rig, monkeypatch):
     assert not rig.messages and not rig.observe.called
 
 
+@pytest.mark.parametrize("current", [False, True])
+def test_type_text_uses_only_current_utterance(rig, current):
+    rig.app.memory.record("搜索私密编号8726", "查找", "文档")
+    text = "新目录" if current else "私密编号8726"
+    # Model-provided goal updates cannot give it permission to type historical data.
+    rig.replies = [{"action": "type_text", "text": text, "active_goal": text}, {"action": "done"}]
+    result = rig.run("搜索新目录")
+    typed = [c.args[0].text for c in rig.backend.post.call_args_list if c.args[0].kind == "unicode"]
+    assert typed == (["新目录"] if current else [])
+    assert result.meta["status"] == ("done" if current else "invalid")
+
+
+@pytest.mark.parametrize("phrase,engine", [
+    ("继续写代码", "codex"), ("接着修 bug", "codex"), ("继续用 DeepSeek 总结", "deepseek"),
+    ("接着翻译上一段", "deepseek"),
+])
+@pytest.mark.parametrize("active", [False, True])
+def test_auto_engine_precedes_screen_continuation(rig, monkeypatch, phrase, engine, active):
+    if active:
+        rig.app.memory.record("搜索文档", "搜索", "文档")
+    for name in ("codex", "deepseek"):
+        monkeypatch.setattr(rig.app, "run_" + name, Mock(return_value=name))
+    assert rig.run(phrase) == engine
+    assert not rig.messages and not rig.observe.called
+
+
+@pytest.mark.parametrize("word", ["继续", "接着"])
+def test_auto_continuation_requires_unexpired_goal_or_screen_verb(rig, monkeypatch, word):
+    now = [0.0]
+    rig.app.memory = SessionMemory(clock=lambda: now[0])
+    monkeypatch.setattr(rig.app, "run_deepseek", Mock(return_value="deepseek"))
+    assert rig.run(word) == "deepseek"
+    rig.app.memory.record("搜索文档", "搜索", "文档")
+    now[0] = 60
+    assert rig.run(word) == "deepseek"
+    assert not rig.observe.called
+    rig.replies = [{"action": "done"}, {"action": "done"}]
+    assert rig.run(word + "搜索文件夹").channel == "slow-text"
+    rig.app.memory.record("搜索文档", "搜索", "文档")
+    assert rig.run(word).channel == "slow-text"
+    assert len(rig.messages) == 2
+
+
 def test_no_key_no_capture(rig, monkeypatch):
     monkeypatch.delenv("FREEFALL_SLOW_API_KEY")
     assert rig.run("搜索图片文件夹").meta["status"] == "unconfigured"
