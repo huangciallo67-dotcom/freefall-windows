@@ -140,6 +140,8 @@ class WindowsBackend:
 
     def __init__(self) -> None:
         ensure_dpi_aware()
+        self.invalidates_on_release = True
+        self.killswitch = None
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
         self._user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
         self._user32.SendInput.restype = wintypes.UINT
@@ -190,6 +192,19 @@ class WindowsBackend:
             if e.kind == "mouse_down":
                 if e.button not in BUTTON_DOWN:
                     raise ValueError(f"unknown mouse button {e.button!r}")
+                from .._win32 import inspect_window_at
+
+                x, y = e.x, e.y
+                if x is None or y is None or not e.reposition:
+                    point = wintypes.POINT()
+                    if not self._user32.GetCursorPos(ctypes.byref(point)):
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    x, y = point.x, point.y
+                if inspect_window_at(x, y).get("uipi_blocked"):
+                    raise PermissionError("UIPI blocked mouse input")
+                switch = getattr(self, "killswitch", None)
+                if switch is not None and switch.stopped:
+                    raise InterruptedError("Input stopped")
                 inputs.append(_mouse_input(BUTTON_DOWN[e.button]))
             elif e.kind == "mouse_up":
                 if e.button not in BUTTON_UP:
@@ -204,6 +219,9 @@ class WindowsBackend:
                 if e.dx:
                     inputs.append(_mouse_input(MOUSEEVENTF_HWHEEL, data=-e.dx * WHEEL_DELTA))
             self._dispatch(inputs)
+            if e.kind == "mouse_up":
+                from ..capture.ocr_win import invalidate_cache
+                invalidate_cache(reason="post_click")
             return
         if e.kind in {"key_down", "key_up"}:
             vk = VK_NAMES.get(e.key or "")  # already canonicalized by the parser

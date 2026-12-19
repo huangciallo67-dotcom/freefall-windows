@@ -313,6 +313,7 @@ class LocalVoiceEngine:
     def __init__(self, model_dir: Path | None = None) -> None:
         self.model_dir = model_dir or default_model_dir()
         self._lock = threading.Lock()
+        self._utterance_seq = 0
         self._infer_lock = threading.Lock()
         self._threads = 0
         self._mic_lock = threading.Lock()
@@ -441,12 +442,15 @@ class LocalVoiceEngine:
         metrics_out: dict[str, Any] | None = None,
     ) -> VoiceResult:
         started = time.perf_counter()
-        self._stop_event.clear()
-        self._listening = True
+        with self._lock:
+            self._utterance_seq += 1
+            utterance_seq = self._utterance_seq
+            self._stop_event.clear()
+            self._listening = True
         stats = {}
 
         def notify(text: str, final: bool, elapsed: float) -> None:
-            if on_interim:
+            if on_interim and utterance_seq == self._utterance_seq:
                 try:
                     on_interim(text, final, elapsed)
                 except Exception:
@@ -458,7 +462,7 @@ class LocalVoiceEngine:
                     initial_silence_s=initial_silence_s, end_silence_s=end_silence_s,
                     early_stop_silence_s=early_stop_silence_s, max_record_s=max_record_s,
                     pending_verb_end_silence_s=pending_verb_end_silence_s,
-                    on_level=on_level, notify=notify, matcher=fast_command_matcher,
+                    on_level=on_level, notify=notify, utterance_seq=utterance_seq, matcher=fast_command_matcher,
                     speculate=on_interim is not None or fast_command_matcher is not None,
                     warm_stream=warm_stream, replay_pre_roll=replay_pre_roll, stats=stats,
                 )
@@ -466,6 +470,8 @@ class LocalVoiceEngine:
                 result = self._listen_sapi(initial_silence_s=initial_silence_s, end_silence_s=end_silence_s)
             else:
                 result = VoiceResult(ok=False, engine="unavailable", error=self._load_error or "本地语音识别不可用")
+            if utterance_seq != self._utterance_seq:
+                return VoiceResult(ok=False, engine=result.engine, error="录音已被替换")
             metrics = VoiceMetrics(
                 **stats, total_ms=(time.perf_counter() - started) * 1000,
                 asr_ms=result.infer_sec * 1000, threads=self._threads,
@@ -477,17 +483,22 @@ class LocalVoiceEngine:
                 notify(result.text, True, metrics.total_ms)
             return replace(result, metrics=metrics)
         finally:
-            self._listening = False
+            with self._lock:
+                if utterance_seq == self._utterance_seq:
+                    self._listening = False
 
     def _listen_sensevoice(
         self, *, initial_silence_s: float, end_silence_s: float,
         early_stop_silence_s: float, pending_verb_end_silence_s: float, max_record_s: float,
         on_level: Callable[[float, bool], None] | None, notify: InterimCallback,
         matcher: FastCommandMatcher | None, speculate: bool,
-        warm_stream: WarmMicStream | None, replay_pre_roll: bool, stats: dict[str, Any],
+        warm_stream: WarmMicStream | None, replay_pre_roll: bool, stats: dict[str, Any], utterance_seq: int | None = None,
     ) -> VoiceResult:
         import numpy as np
-        from .instant import is_complete_fast_command, is_pending_verb_prefix
+        from .instant import defer_preview, is_complete_fast_command
+
+        if utterance_seq is None:
+            utterance_seq = self._utterance_seq
 
         def failure(message: str) -> VoiceResult:
             return VoiceResult(ok=False, engine="sensevoice-local", error=message)
@@ -497,7 +508,7 @@ class LocalVoiceEngine:
         pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="voice-preview") if speculate else None
         future = candidate = None
         tail_ms = silence = streak = last_voice = voiced_ms = 0
-        voice_rev = last_preview_voice_ms = 0
+        speech_version = last_preview_voice_ms = 0
         last_pause_preview_voice_ms = submitted_rev = -1
         preview_seq = last_applied_seq = submitted_seq = 0
         pending_verb_active = False
@@ -526,6 +537,8 @@ class LocalVoiceEngine:
             waiting = 0
             speech_start = None
             while not self._stop_event.is_set():
+                if utterance_seq != self._utterance_seq:
+                    return failure("录音已被替换")
                 if speech_start is None:
                     if max(time.monotonic() - started, waiting * CHUNK_MS / 1000) >= initial_silence_s:
                         return failure("未检测到说话（请靠近麦克风重试）")
@@ -586,7 +599,7 @@ class LocalVoiceEngine:
                 # Keep weak frames for decoding without moving the fast/pending endpoint.
                 tail_ms = 0 if strong_voiced else tail_ms + CHUNK_MS
                 if strong_voiced:
-                    voice_rev += 1
+                    speech_version += 1
                     voiced_ms += CHUNK_MS
                     early_stop_text = base_crossing_t = None
                     candidate = None
@@ -599,19 +612,23 @@ class LocalVoiceEngine:
                     except Exception:
                         preview = None
                     future = None
-                    if submitted_seq >= last_applied_seq:
+                    if (utterance_seq == self._utterance_seq and submitted_rev == speech_version
+                            and submitted_seq > last_applied_seq):
                         last_applied_seq = submitted_seq
                         if preview and preview.ok:
-                            notify(preview.text, False, (time.perf_counter() - preview_start) * 1000)
-                            # A stale prefix can extend a pause, but cannot authorize stopping.
-                            if is_pending_verb_prefix(preview.text):
+                            # A blind click may end recording early but must stay final-only.
+                            deferred = defer_preview(preview.text)
+                            complete = is_complete_fast_command(preview.text)
+                            if deferred and not complete:
                                 pending_verb_active = True
-                                candidate = None
-                            elif submitted_rev == voice_rev:
+                                candidate = early_stop_text = None
+                            else:
+                                if not deferred:
+                                    notify(preview.text, False, (time.perf_counter() - preview_start) * 1000)
                                 pending_verb_active = False
                                 candidate = None
                                 try:
-                                    if is_complete_fast_command(preview.text) and (not matcher or matcher(preview.text)):
+                                    if complete and (not matcher or matcher(preview.text)):
                                         candidate = preview
                                         early_stop_text = preview.text
                                 except Exception:
@@ -620,17 +637,17 @@ class LocalVoiceEngine:
                 if pool and future is None:
                     new_voice = voiced_ms - last_preview_voice_ms >= PREVIEW_NEW_VOICE_MS
                     pause_flush = (tail_ms >= PREVIEW_SILENCE_MS and voiced_ms > 0
-                                   and last_pause_preview_voice_ms != voice_rev)
-                    if new_voice or pause_flush:
+                                   and last_pause_preview_voice_ms != speech_version)
+                    if new_voice or (pause_flush and not (pending_verb_active and submitted_rev == speech_version)):
                         preview_start = time.perf_counter()
                         audio = trim_trailing_silence(np.concatenate(frames), threshold)
                         future = pool.submit(self.transcribe_samples, audio)
                         preview_seq += 1
                         submitted_seq = preview_seq
-                        submitted_rev = voice_rev
+                        submitted_rev = speech_version
                         last_preview_voice_ms = voiced_ms
                         if pause_flush:
-                            last_pause_preview_voice_ms = voice_rev
+                            last_pause_preview_voice_ms = speech_version
 
                 effective_end_s = (max(end_silence_s, pending_verb_end_silence_s)
                                    if pending_verb_active else end_silence_s)
@@ -647,7 +664,7 @@ class LocalVoiceEngine:
                 if silence >= effective_end_s * 1000 and speech_ms >= 300:
                     if base_crossing_t is None:
                         base_crossing_t = time.monotonic()
-                    if (not pending_verb_active and future is not None and submitted_rev == voice_rev
+                    if (not pending_verb_active and future is not None and submitted_rev == speech_version
                             and time.monotonic() - base_crossing_t < PREVIEW_INFLIGHT_GRACE_S):
                         continue
                     break

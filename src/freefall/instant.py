@@ -113,7 +113,9 @@ def _clean(text: str) -> str:
     s = re.sub(r"\s+please$", "", s, flags=re.I)
     s = s.rstrip(" .!。！？，,")
     s = re.sub(r"(?:吧|啊|呀|哦|哈|呢)$", "", s)
-    return s.rstrip(" .!。！？，,").strip()
+    s = s.rstrip(" .!。！？，,").strip()
+    compact = re.sub(r"[ \t　]+", "", s)
+    return compact if compact in _BLIND_CLICKS or compact == "点击" else s
 
 
 def _quoted(s: str) -> str | None:
@@ -125,9 +127,8 @@ def _quoted(s: str) -> str | None:
     return None
 
 
-# Bare 点击 is a final intent too, but remains pending during preview.
+# Bare 点击 waits for a possible target before final dispatch.
 _BLIND_CLICKS = {
-    "点击": Intent("blind_click"),
     "单击": Intent("blind_click"),
     "点一下": Intent("blind_click"),
     "双击": Intent("blind_click", count=2),
@@ -135,7 +136,32 @@ _BLIND_CLICKS = {
 }
 
 
-def match(text: str, *, last_scroll: tuple[float, int, int] | None = None, now: float | None = None) -> Intent | None:
+_MISHEARD_CLICKS = frozenset({
+    "单机", "单鸡", "单集", "单级", "单季", "双机", "双鸡", "双季", "双极", "双集", "双级",
+    "邮件", "又见", "右健", "右建", "有件", "油煎", "右箭", "右肩",
+})
+_POINTER_ALIASES = {"左键", "点两下", "右击", "点右键"}
+_POINTER_WORDS = _BLIND_CLICKS.keys() | _POINTER_ALIASES
+
+
+def reject_pointer_phrase(text: str) -> bool:
+    cleaned = _clean(text)
+    compact = _COMMAND_SEPARATORS.sub("", cleaned)
+    return compact in _MISHEARD_CLICKS or (
+        compact in _POINTER_WORDS and cleaned != compact
+    )
+
+
+def defer_preview(text: str) -> bool:
+    tail = (split_chinese_chain(text) or [text])[-1]
+    word = _clean(tail)
+    return (_pending_word(tail) or reject_pointer_phrase(tail)
+            or word in _POINTER_WORDS
+            or word in {"单", "双", "右"} or bool(_CLICK.fullmatch(word)))
+
+
+def match(text: str, *, is_final: bool = True,
+          last_scroll: tuple[float, int, int] | None = None, now: float | None = None) -> Intent | None:
     """The instant command `text` asks for, or None (send it to the model).
 
     `last_scroll` is (time, dx, dy) of the last scroll that ran in this
@@ -146,10 +172,24 @@ def match(text: str, *, last_scroll: tuple[float, int, int] | None = None, now: 
     s = _clean(text)
     if not s:
         return None
-    if s in _BLIND_CLICKS:
-        return _BLIND_CLICKS[s]
+    if re.fullmatch(r"esc(?:\s*(?:×|x|\*)\s*2|\s*esc)|急停|紧急停止", s, re.I):
+        return Intent("stop")
     if s in _WINDOW_ACTIONS:
         return Intent("window_action", text=_WINDOW_ACTIONS[s])
+    if s in {"退出", "取消", "返回", "按返回"}:
+        return Intent("press", keys=("escape",))
+    if reject_pointer_phrase(text):
+        return None
+    if s == "点击":
+        return _BLIND_CLICKS["单击"] if is_final else None
+    if s in _BLIND_CLICKS:
+        return _BLIND_CLICKS[s] if is_final else None
+    if s in _POINTER_ALIASES and not is_final:
+        return None
+    if s not in _POINTER_ALIASES and s != "查找" and _pending_word(text):
+        return None
+    if not is_final and s == "查找":
+        return None
     low = s.lower()
     verb, _, rest = s.partition(" ")
     verb = verb.lower()
@@ -220,6 +260,8 @@ def match(text: str, *, last_scroll: tuple[float, int, int] | None = None, now: 
 
     m = _CLICK.match(low)
     if m:
+        if not is_final or text.strip().lower() != low:
+            return None
         word = m.group(1).replace("-", "").replace(" ", "")
         if word == "doubleclick":
             return Intent("click", count=2)
@@ -288,10 +330,6 @@ def match(text: str, *, last_scroll: tuple[float, int, int] | None = None, now: 
         "任务视图": ("cmd", "tab") if sys.platform == "win32" else ("control", "up"),
         "全屏": ("f11",),
         "退出全屏": ("f11",),
-        "返回": ("escape",),
-        "取消": ("escape",),
-        "退出": ("escape",),
-        "按返回": ("escape",),
         # 编辑、剪贴板、确认与媒体
         "复制": (mod, "c"),
         "拷贝": (mod, "c"),
@@ -342,9 +380,9 @@ def match(text: str, *, last_scroll: tuple[float, int, int] | None = None, now: 
     }
     if s in cn_shortcuts:
         return Intent("press", keys=cn_shortcuts[s])
-    if s in {"左键", "按一下"}:
+    if s == "左键":
         return Intent("click")
-    if s in {"双击一下", "点两下"}:
+    if s == "点两下":
         return Intent("click", count=2)
     if s in {"右击", "点右键"}:
         return Intent("click", button="right")
@@ -414,8 +452,8 @@ def match(text: str, *, last_scroll: tuple[float, int, int] | None = None, now: 
 
 INCOMPLETE_PREFIXES: frozenset[str] = frozenset({
     "进入", "退出", "运行", "查找", "关闭", "关掉", "切换", "切换到",
-    "点", "点击", "点一下", "点开", "双击", "右击", "右键", "按一下", "右键点击",
-    "双击点击", "打开", "启动", "开启", "输入", "打字", "搜索", "帮我", "请", "然后",
+    "切到", "呼出", "键入", "选择", "选中", "选一下", "按下", "单击", "点", "点击", "点一下", "点开", "双击", "右击", "右键", "按一下", "右键点击",
+    "右击点击", "双击点击", "右键点", "双击点", "右击点", "打开", "启动", "开启", "输入", "打字", "搜索", "帮我", "请", "然后",
 })
 _INCOMPLETE_PREFIXES = INCOMPLETE_PREFIXES
 _BARE_FILLER_TARGETS = frozenset({"一下", "下", "一个", "个", "这个", "那个"})
@@ -426,13 +464,17 @@ def is_pending_verb_prefix(text: str) -> bool:
     """Check both forms because cleaning can remove a standalone polite prefix."""
     if not isinstance(text, str):
         return False
-    from .voice_win import is_stop_voice_command
-
     parts = split_chinese_chain(text)
     if parts:
         text = parts[-1]
+    return _pending_word(text)
+
+
+def _pending_word(text: str) -> bool:
+    from .voice_win import is_stop_voice_command
+
     cleaned = _clean(text)
-    if is_stop_voice_command(text) or (cleaned in _BLIND_CLICKS and cleaned != "点击"):
+    if is_stop_voice_command(text) or cleaned in _BLIND_CLICKS or cleaned in _WINDOW_ACTIONS:
         return False
     compact_raw = _COMMAND_SEPARATORS.sub("", text)
     if not compact_raw:
@@ -451,15 +493,17 @@ def is_complete_fast_command(text: str) -> bool:
     """Conservative endpoint gate for speculative recognition."""
     if not isinstance(text, str) or len(text) > MAX_OPEN_CHARS + 32:
         return False
-    if is_pending_verb_prefix(text) or len(_COMMAND_SEPARATORS.sub("", text)) < 2:
+    if _clean(text) in _BLIND_CLICKS:
+        return True
+    if defer_preview(text) or len(_COMMAND_SEPARATORS.sub("", text)) < 2:
         return False
-    intent = match(text)
-    if intent is None or intent.kind == "click":
+    intent = match(text, is_final=False)
+    if intent is None or intent.kind in {"click", "blind_click"}:
         return False
     if intent.kind in {"click_text", "open", "type"}:
         target = re.sub(r"[\s。！？，,；;：:、.!?]+", "", intent.text)
         return len(target) >= 2 and target not in INCOMPLETE_PREFIXES and target not in _BARE_FILLER_TARGETS
-    return intent.kind in {"blind_click", "press", "scroll", "wait", "open_drive", "window_action"}
+    return intent.kind in {"stop", "press", "scroll", "wait", "open_drive", "window_action"}
 
 
 def _scaled(v: int, k: float) -> int:
@@ -483,6 +527,8 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
         pointer = None
     x, y = pointer if pointer is not None else (width // 2, height // 2)
     k = intent.kind
+    if k == "stop":
+        return []
     if k == "scroll":
         return [f"scroll {x} {y} {intent.dx} {intent.dy}"]
     if k == "repeat":

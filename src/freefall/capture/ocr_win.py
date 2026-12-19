@@ -143,7 +143,19 @@ class OCRMatch:
                 round(self.x + self.width / 2), round(self.y + self.height / 2))
 
 
-CONFIRM_SINGLE_CHAR_WHITELIST = frozenset({"是", "否", "好"})
+@dataclass(frozen=True)
+class OCRResult:
+    status: str
+    match: OCRMatch | None = None
+
+
+class _Ambiguous(Exception):
+    pass
+
+
+_STATE = threading.RLock()
+_IDLE = threading.Condition(_STATE)
+SINGLE_CHAR_WHITELIST = CONFIRM_SINGLE_CHAR_WHITELIST = frozenset({"是", "否", "好"})
 
 
 def stretch_image_contrast(img: Image.Image) -> Image.Image:
@@ -165,7 +177,7 @@ class OCRFrameCache:
     def __init__(self, ttl_s: float = 2.5, max_entries: int = 8):
         self.ttl_s = ttl_s
         self.max_entries = max_entries
-        self._lock = threading.RLock()
+        self._lock = _STATE
         self._entries = OrderedDict()
         self._generation = 0
 
@@ -206,8 +218,13 @@ class OCRFrameCache:
 _OCR_CACHE = OCRFrameCache()
 
 
-def clear_ocr_cache() -> None:
+def invalidate_cache(hwnd=None, reason="click") -> None:
+    # Even a local click can change a full-screen fallback in another window.
     _OCR_CACHE.clear()
+
+
+def clear_ocr_cache() -> None:
+    invalidate_cache()
 
 
 
@@ -313,15 +330,22 @@ def _pinyin_keys(text: str) -> tuple[str, str]:
 
 def match_ocr_boxes(target: str, boxes: list[OCRBox], *, min_score: float = 0.72,
                     exclude_rect=None, allow_pinyin: bool = True, allow_stitch: bool = True,
-                    tier: str = "", elapsed_ms: float = 0.0) -> OCRMatch | None:
+                    tier: str = "", elapsed_ms: float = 0.0, strict: bool = False, focus=None) -> OCRMatch | None:
     q = _normalize(target)
     if not q or not boxes:
         return None
     best = None
+    rank = (-1.0, False)
+    tied = False
+
+    def resolve():
+        if tied and strict:
+            raise _Ambiguous
+        return None if tied else best
 
     def consider(box, rect, kind, score):
-        nonlocal best
-        if score < min_score or (best and score <= best.score):
+        nonlocal best, rank, tied
+        if score < min_score:
             return
         x1, y1, x2, y2 = rect
         cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
@@ -329,16 +353,25 @@ def match_ocr_boxes(target: str, boxes: list[OCRBox], *, min_score: float = 0.72
             left, top, right, bottom = exclude_rect
             if left <= cx <= right and top <= cy <= bottom:
                 return
+        inside = bool(focus and focus[0] <= cx < focus[2] and focus[1] <= cy < focus[3])
+        current = (round(score, 3), inside)
+        if current == rank and best:
+            tied |= best.center != (round(cx), round(cy))
+            return
+        if current < rank:
+            return
+        rank, tied = current, False
         best = OCRMatch(target, box.text, round(score, 3), cx, cy, max(1, x2 - x1),
                         max(1, y2 - y1), kind, tier or box.tier, elapsed_ms)
 
     # Confirmation characters must occupy their own button, never a substring.
-    if q in CONFIRM_SINGLE_CHAR_WHITELIST:
+    if len(q) == 1:
         for box in boxes:
             raw = box.text.strip()
-            if len(raw) <= 4 and raw.strip("[]()（）【】").strip() == q:
+            if raw == q or (q in CONFIRM_SINGLE_CHAR_WHITELIST and
+                            raw in (f"[{q}]", f"({q})", f"（{q}）", f"【{q}】")):
                 consider(box, box.bbox, "exact", 1.0)
-        return best
+        return resolve()
 
     candidates = stitch_wide_kerning_lines(boxes) if allow_stitch else boxes
     for box in candidates:
@@ -348,14 +381,12 @@ def match_ocr_boxes(target: str, boxes: list[OCRBox], *, min_score: float = 0.72
                 consider(box, box.bbox, "stitched_exact", 0.95)
             else:
                 consider(box, box.bbox, "exact", 1.0)
-                if best and best.score == 1.0:
-                    return best
         elif q in norm:
-            start = norm.index(q)
-            rect = _substring_bbox(box, start, start + len(q), len(norm))
-            consider(box, rect, "substring", max(0.88, 0.96 - 0.02 * (len(norm) - len(q))))
+            for occurrence in re.finditer(re.escape(q), norm):
+                rect = _substring_bbox(box, occurrence.start(), occurrence.end(), len(norm))
+                consider(box, rect, "substring", max(0.88, 0.96 - 0.02 * (len(norm) - len(q))))
     if best or len(q) < 2:
-        return best
+        return resolve()
 
     py, fuzzy = _pinyin_keys(q) if allow_pinyin and re.search("[一-鿿]", q) else ("", "")
     for box in candidates:
@@ -374,7 +405,7 @@ def match_ocr_boxes(target: str, boxes: list[OCRBox], *, min_score: float = 0.72
                 consider(box, box.bbox, "pinyin_fuzzy", ratio * 0.90)
         ratio = difflib.SequenceMatcher(None, q, norm).ratio()
         consider(box, box.bbox, "fuzzy", min(0.87, ratio))
-    return best
+    return resolve()
 
 
 def _legacy_match(query, boxes, min_score, exclude_rect):
@@ -416,56 +447,70 @@ def match_rapidocr_boxes(
 
 class _WindowsOCRWorker:
     def __init__(self) -> None:
-        self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         self._script_path: Path | None = None
-        atexit.register(self.close)
 
     def _ensure_started(self) -> subprocess.Popen[str]:
-        if self._proc is not None and self._proc.poll() is None:
-            return self._proc
-        if self._script_path is None or not self._script_path.is_file():
+        with _STATE:
+            if self is not _worker():
+                raise TimeoutError
+            if self._proc is not None and self._proc.poll() is None:
+                return self._proc
+            script = self._script_path
+        if script is None or not script.is_file():
             fd, name = tempfile.mkstemp(prefix="freefall_ocr_", suffix=".ps1")
-            os.close(fd)
-            self._script_path = Path(name)
-            self._script_path.write_text(_WORKER_PS, encoding="utf-8-sig")
+            script = Path(name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8-sig") as out:
+                    out.write(_WORKER_PS)
+                with _STATE:
+                    if self is not _worker():
+                        raise TimeoutError
+                    self._script_path = script
+            except Exception:
+                script.unlink(missing_ok=True)
+                raise
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        self._proc = subprocess.Popen(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(self._script_path)],
+        proc = subprocess.Popen(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",
             creationflags=creation_flags,
         )
-        assert self._proc.stdout is not None
-        ready_line = self._proc.stdout.readline()
+        with _STATE:
+            if self is not _WORKER or _JOB.token is not _ACTIVE:
+                proc.kill()
+                raise TimeoutError
+            self._proc = proc
+        assert proc.stdout is not None
+        ready_line = proc.stdout.readline()
         if '"ready":true' not in ready_line:
-            err = self._proc.stderr.read() if self._proc.stderr else ""
             self.close()
-            raise RuntimeError(f"Windows OCR worker failed to start: {ready_line.strip()} {err.strip()}")
-        return self._proc
+            raise RuntimeError(f"Windows OCR worker failed to start: {ready_line.strip()}")
+        return proc
 
     def recognize_file(self, image_path: Path) -> list[dict[str, Any]]:
-        with self._lock:
-            proc = self._ensure_started()
-            assert proc.stdin is not None and proc.stdout is not None
-            proc.stdin.write(json.dumps({"path": str(image_path)}, ensure_ascii=False) + "\n")
-            proc.stdin.flush()
-            resp_line = proc.stdout.readline()
-            if not resp_line:
-                self.close()
-                raise RuntimeError("Windows OCR worker exited unexpectedly")
-            data = json.loads(resp_line)
-            if not data.get("ok"):
-                raise RuntimeError(str(data.get("error") or "OCR failed"))
-            return data.get("lines") or []
+        proc = self._ensure_started()
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(json.dumps({"path": str(image_path)}, ensure_ascii=False) + "\n")
+        proc.stdin.flush()
+        resp_line = proc.stdout.readline()
+        if not resp_line:
+            self.close()
+            raise RuntimeError("Windows OCR worker exited unexpectedly")
+        data = json.loads(resp_line)
+        if not data.get("ok"):
+            raise RuntimeError(str(data.get("error") or "OCR failed"))
+        return data.get("lines") or []
 
     def close(self) -> None:
-        proc = self._proc
-        self._proc = None
+        with _STATE:
+            proc, self._proc = self._proc, None
+            script, self._script_path = self._script_path, None
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
@@ -475,64 +520,128 @@ class _WindowsOCRWorker:
                     proc.kill()
                 except Exception:
                     pass
-        if self._script_path is not None:
+        if script is not None:
             try:
-                self._script_path.unlink(missing_ok=True)
+                script.unlink(missing_ok=True)
             except OSError:
                 pass
-            self._script_path = None
 
 
 _WORKER = _WindowsOCRWorker()
-_RAPID_LOCK = threading.Lock()
-_RAPID_FAST = None
-_RAPID_HI = None
+_RAPID_FAST = _RAPID_HI = None
 _RAPID_UNAVAILABLE = False
+_ACTIVE = None
+_JOB = threading.local()
+
+
+def _worker():
+    with _STATE:
+        if _ACTIVE is None or getattr(_JOB, "token", None) is not _ACTIVE:
+            raise TimeoutError
+        return _WORKER
+
+
+@atexit.register
+def _shutdown():
+    with _STATE:
+        worker = _WORKER
+    worker.close()
+
+
+def _bounded(fn, timeout_s):
+    """One owner per engine. Never hold the state lock over native calls or pipe I/O."""
+    global _ACTIVE, _WORKER, _RAPID_FAST, _RAPID_HI, _RAPID_UNAVAILABLE
+    deadline = time.monotonic() + timeout_s
+    token = threading.Event()
+    with _IDLE:
+        if not _IDLE.wait_for(lambda: _ACTIVE is None, timeout=max(0, timeout_s)):
+            return OCRResult("timeout")
+        if time.monotonic() >= deadline:
+            return OCRResult("timeout")
+        _ACTIVE = token
+        generation = _OCR_CACHE.generation
+
+    result = OCRResult("timeout")
+
+    def run():
+        nonlocal result
+        _JOB.token = token
+        try:
+            result = fn()
+        except _Ambiguous:
+            result = OCRResult("ambiguous")
+        except TimeoutError:
+            pass
+        except BaseException as exc:
+            result = exc
+        finally:
+            token.set()
+
+    try:
+        threading.Thread(target=run, daemon=True, name="ocr-pass").start()
+    except RuntimeError:
+        with _STATE:
+            _ACTIVE = None
+            _IDLE.notify_all()
+        return OCRResult("timeout")
+    finished = token.wait(max(0, deadline - time.monotonic()))
+    with _STATE:
+        _ACTIVE = None
+        _IDLE.notify_all()
+        if not finished or (isinstance(result, OCRResult) and result.status == "timeout"):
+            old, _WORKER = _WORKER, _WindowsOCRWorker()
+            _RAPID_FAST = _RAPID_HI = None
+            _RAPID_UNAVAILABLE = False
+            invalidate_cache(reason="timeout")
+            threading.Thread(target=old.close, daemon=True).start()
+            return OCRResult("timeout")
+        if generation != _OCR_CACHE.generation:
+            return OCRResult("timeout")
+    if isinstance(result, BaseException):
+        raise result
+    return result
 
 
 def _get_rapid_ocr(high_res: bool = False):
     global _RAPID_FAST, _RAPID_HI, _RAPID_UNAVAILABLE
-    if _RAPID_UNAVAILABLE:
-        return None
-    cached = _RAPID_HI if high_res else _RAPID_FAST
-    if cached is not None:
-        return cached
-    with _RAPID_LOCK:
+    with _STATE:
+        owner = _worker()  # _bounded grants this job exclusive initialization.
+        generation = _OCR_CACHE.generation
         cached = _RAPID_HI if high_res else _RAPID_FAST
-        if cached is not None:
+        if cached is not None or _RAPID_UNAVAILABLE:
             return cached
-        if _RAPID_UNAVAILABLE:
-            return None
-        try:
-            from rapidocr_onnxruntime import RapidOCR
-
-            threads = min(12, max(4, (os.cpu_count() or 8) // 2 or 4))
-            engine = RapidOCR(
-                use_cls=False,
-                det_limit_side_len=1152 if high_res else 736,
-                intra_op_num_threads=threads,
-                rec_batch_num=6,
-            )
-            if high_res:
-                _RAPID_HI = engine
-            else:
-                _RAPID_FAST = engine
-            return engine
-        except Exception:
-            _RAPID_UNAVAILABLE = True
-            return None
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+        engine = RapidOCR(
+            use_cls=False, det_limit_side_len=1152 if high_res else 736,
+            intra_op_num_threads=min(12, max(4, (os.cpu_count() or 8) // 2)), rec_batch_num=6,
+        )
+    except Exception:
+        with _STATE:
+            if owner is _WORKER and generation == _OCR_CACHE.generation:
+                _RAPID_UNAVAILABLE = True
+        return None
+    with _STATE:
+        if owner is not _WORKER or generation != _OCR_CACHE.generation:
+            raise TimeoutError
+        if high_res:
+            _RAPID_HI = engine
+        else:
+            _RAPID_FAST = engine
+    return engine
 
 
 def warm_up_ocr() -> None:
-    """Called on the application's background warm-up thread."""
-    if sys.platform != "win32":
-        return
-    try:
-        with _WORKER._lock:
-            _WORKER._ensure_started()
-    except Exception:
-        pass
-    _get_rapid_ocr(high_res=False)
+    def warm():
+        try:
+            _worker()._ensure_started()
+        except Exception:
+            pass
+        _get_rapid_ocr()
+        return OCRResult("empty")
+
+    if sys.platform == "win32":
+        _bounded(warm, 8.0)
 
 
 def _run_winrt_pass(img: Image.Image) -> list[OCRBox]:
@@ -541,7 +650,7 @@ def _run_winrt_pass(img: Image.Image) -> list[OCRBox]:
     try:
         with os.fdopen(fd, "wb") as out:
             img.save(out, format="BMP")
-        return _win_boxes(_WORKER.recognize_file(path))
+        return _win_boxes(_worker().recognize_file(path))
     finally:
         try:
             path.unlink(missing_ok=True)
@@ -580,6 +689,46 @@ def _read_region(image: Image.Image, roi: Rect, tier: str, limit: int) -> list[O
     return boxes
 
 
+def search_text(img, query, *, timeout_s=4.0, recapture=None, cancelled=None,
+                hwnd=None, dpi_scale=1.0, **kwargs) -> OCRResult:
+    """Structured API. Keep the legacy hit/None interface for image-only callers."""
+    q = _normalize(query)
+    if not q or (len(q) == 1 and q not in SINGLE_CHAR_WHITELIST):
+        return OCRResult("empty")
+
+    def scan(extra=False):
+        _JOB.cancelled = cancelled
+        _JOB.window = hwnd, dpi_scale
+        if cancelled and cancelled():
+            return OCRResult("empty")
+        frame = recapture() if extra else img
+        if cancelled and cancelled():
+            return OCRResult("empty")
+        if generation != _OCR_CACHE.generation:
+            return OCRResult("timeout")
+        if extra:
+            if frame.size != img.size:
+                return OCRResult("timeout")
+            kwargs["bypass_cache"] = True
+        hit = find_text_on_image(frame, query, **kwargs)
+        if isinstance(hit, OCRResult):
+            return hit
+        if getattr(hit, "status", None) in {"timeout", "ambiguous", "empty"}:
+            return OCRResult(hit.status)
+        return OCRResult("ok", hit) if hit else OCRResult("empty")
+
+    deadline = time.monotonic() + timeout_s
+    generation = _OCR_CACHE.generation
+    result = _bounded(scan, timeout_s)
+    if result.status == "empty" and recapture and not (cancelled and cancelled()):
+        # A miss contributes no candidate. Merge one fresh frame into that empty set.
+        remaining = min(0.145, deadline - time.monotonic())
+        if remaining <= 0 or generation != _OCR_CACHE.generation:
+            return OCRResult("timeout")
+        result = _bounded(lambda: scan(True), remaining)
+    return result
+
+
 def find_text_on_image(
     img: Image.Image,
     query: str,
@@ -588,9 +737,16 @@ def find_text_on_image(
     exclude_rect: tuple[float, float, float, float] | None = None,
     focus_rect: tuple[float, float, float, float] | None = None,
     bypass_cache: bool = False,
+    hwnd=None, dpi_scale=1.0, mode="default", timeout_s=4.0,
 ) -> OCRMatch | None:
     """Exhaust the active window before searching the full frame."""
-    if sys.platform != "win32" or not _normalize(query):
+    if not hasattr(_JOB, "token"):
+        return search_text(img, query, timeout_s=timeout_s, min_score=min_score,
+                           exclude_rect=exclude_rect, focus_rect=focus_rect, bypass_cache=bypass_cache,
+                           hwnd=hwnd, dpi_scale=dpi_scale, mode=mode).match
+    hwnd, dpi_scale = getattr(_JOB, "window", (hwnd, dpi_scale))
+    q = _normalize(query)
+    if sys.platform != "win32" or not q or (len(q) == 1 and q not in SINGLE_CHAR_WHITELIST):
         return None
     started = time.perf_counter()
     full = (0, 0, img.width, img.height)
@@ -607,24 +763,33 @@ def find_text_on_image(
                        ("rapid_high", focus, 1600)])
     passes.extend([("winrt_full", full, 1600), ("rapid_fast", full, 1280),
                    ("rapid_high", full, 1600)])
-    generation = _OCR_CACHE.generation
+    with _STATE:
+        _worker()
+        generation = _OCR_CACHE.generation
     regions = {}
     for tier, roi, limit in passes:
+        _worker()
+        if _JOB.cancelled and _JOB.cancelled():
+            return None
         if roi not in regions:
             region = img if roi == full else img.crop(roi)
             regions[roi] = region, compute_frame_hash(region)
         region, digest = regions[roi]
         # Isolate even empty full-screen passes by focus and exclusion.
-        key = (roi, focus_rect, exclude_rect)
+        key = (hwnd, roi, dpi_scale, mode, generation)
+        digest = (digest, focus_rect, exclude_rect, limit)
         boxes = None if bypass_cache else _OCR_CACHE.get(key, tier, digest)
         cached = boxes is not None
         if not cached:
             try:
                 boxes = _read_region(region, roi, tier, limit)
+            except TimeoutError:
+                raise
             except Exception:
                 continue  # A missing language pack or runtime need not disable other tiers.
             _OCR_CACHE.put(key, tier, digest, boxes, generation=generation)
-        hit = match_ocr_boxes(query, boxes, min_score=min_score, exclude_rect=exclude_rect, tier=tier)
+        hit = match_ocr_boxes(query, boxes, min_score=min_score, exclude_rect=exclude_rect, tier=tier,
+                              strict=True, focus=focus)
         if hit:
             return replace(hit, elapsed_ms=(time.perf_counter() - started) * 1000, cache_hit=cached)
     return None

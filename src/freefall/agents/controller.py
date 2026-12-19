@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -108,6 +109,8 @@ async def _post_click(executor, guard, x, y, button, count):
     from ..capture.ocr_win import clear_ocr_cache
 
     wb = executor.backend
+    if getattr(wb, "invalidates_on_release", False) is True:
+        wb.killswitch = guard.switch
     if guard.stopped:
         return False
     wb.post(OSEvent(kind="mouse_move", x=x, y=y))
@@ -118,13 +121,19 @@ async def _post_click(executor, guard, x, y, button, count):
         if guard.stopped:
             return False
         executor.held.button = button
-        wb.post(OSEvent(kind="mouse_down", x=x, y=y, button=button, reposition=False))
-        if await _async_interruptible_sleep(hold, guard):
-            clear_ocr_cache()
-            return False  # Outer finally releases the held button.
-        wb.post(OSEvent(kind="mouse_up", x=x, y=y, button=button, reposition=False))
-        executor.held.button = None
-        clear_ocr_cache()
+        try:
+            wb.post(OSEvent(kind="mouse_down", x=x, y=y, button=button, reposition=False))
+        except (InterruptedError, PermissionError):
+            executor.held.button = None
+            return False
+        try:
+            if await _async_interruptible_sleep(hold, guard):
+                return False
+            wb.post(OSEvent(kind="mouse_up", x=x, y=y, button=button, reposition=False))
+            executor.held.button = None
+        finally:
+            if executor.held.button or getattr(wb, "invalidates_on_release", False) is not True:
+                clear_ocr_cache()
         if index + 1 < count:
             # The down-to-down budget includes the first press.
             delay = max(0.0, get_double_click_interval_ms() * 0.8 / 1000 - hold)
@@ -963,9 +972,26 @@ class TriAgentController:
             if on_log:
                 on_log(msg)
 
+        from ..voice_win import is_stop_voice_command
+
+        if is_stop_voice_command(task):
+            if killswitch is not None:
+                killswitch.trigger("紧急停止")
+            return AgentResult(target="screen", ok=False, channel="instant-local", model="instant",
+                               error="已中止", meta={"cancelled": True, "interrupted": True})
+        if (killswitch and killswitch.stopped) or (voice_cancelled and voice_cancelled()):
+            return AgentResult(target="screen", ok=False, channel="instant-local", model="instant",
+                               error="已中止", meta={"cancelled": True})
+
         # ---- Fast Path 0: Multi-step Chinese chain ("打开明日方舟，等5秒，点击开始游戏，然后点开始唤醒") ----
         chain_steps = instant.split_chinese_chain(task)
         if chain_steps is not None:
+            if any(is_stop_voice_command(part) or ((step := instant.match(part)) and step.kind == "stop")
+                   for part in chain_steps):
+                if killswitch is not None:
+                    killswitch.trigger("紧急停止")
+                return AgentResult(target="screen", ok=False, channel="instant-chain", model="chain",
+                                   error="已中止", meta={"cancelled": True})
             emit(f"⛓️ 多步连发命中 ({len(chain_steps)} 步)：{' → '.join(chain_steps)}")
             step_outputs: list[str] = []
             ks_chain = killswitch or KillSwitch()
@@ -1030,7 +1056,17 @@ class TriAgentController:
             )
 
         # ---- Fast Path 1: 1ms local instant command (open app/shortcut/scroll/keys/click_text/wait) ----
-        intent = instant.match(task)
+        intent = instant.match(task, is_final=True)
+
+        class ScreenExecutor(Executor):
+            async def execute(self, cmd, frame):
+                res = await super().execute(cmd, frame)
+                is_click = (intent is not None and intent.kind == "click") or cmd.verb == "click"
+                if live and is_click and getattr(self.backend, "invalidates_on_release", False) is not True:
+                    from ..capture.ocr_win import invalidate_cache
+
+                    invalidate_cache(reason="post_click")
+                return res
 
         def local_result(ok, message, **meta):
             emit(message)
@@ -1046,6 +1082,13 @@ class TriAgentController:
                 error="急停、切窗或新语音已中止点击", meta={"cancelled": True},
                 duration_sec=round(time.perf_counter() - started, 3),
             )
+
+        if intent and intent.kind == "stop":
+            if killswitch is not None:
+                killswitch.trigger("紧急停止")
+            return aborted()
+        if instant.reject_pointer_phrase(task):
+            return local_result(False, "未执行，请确认指令", ocr=False)
 
         if intent and intent.kind == "blind_click":
             if not live:
@@ -1114,7 +1157,7 @@ class TriAgentController:
                 meta={"instant": True, "waited": True, "seconds": wait_s},
             )
 
-        if intent is None and instant.is_pending_verb_prefix(task):
+        if instant.is_pending_verb_prefix(task) and not (intent and intent.kind in {"press", "click"}):
             emit(f"⏸ 指令不完整「{task.strip()}」，请说出完整目标（跳过 OCR）")
             return AgentResult(
                 target="screen",
@@ -1130,9 +1173,12 @@ class TriAgentController:
         # Try fast offline OCR (PaddleOCR RapidOCR / Windows OCR) first before invoking Codex vision!
         bare_label: str | None = None
         if intent is None and sys.platform == "win32":
+            from ..capture.ocr_win import SINGLE_CHAR_WHITELIST
             cleaned = instant._clean(task).strip("《》「」『』\"'")
+            if len(cleaned) == 1 and cleaned not in SINGLE_CHAR_WHITELIST:
+                return local_result(False, "请说出更完整的目标", ocr=False)
             if (
-                2 <= len(cleaned) <= 10
+                (2 <= len(cleaned) <= 10 or cleaned in SINGLE_CHAR_WHITELIST)
                 and "\n" not in cleaned
                 and not re.search(r"[？?]|(什么|怎么|为什么|多少|哪里|帮我查|帮我看|屏幕|描述|总结|翻译|写代码|重构)", cleaned)
             ):
@@ -1188,7 +1234,11 @@ class TriAgentController:
                 labels = list(dict.fromkeys(labels))
                 if sys.platform == "win32":
                     from .._win32 import get_active_target_window_rect
-                    from ..capture.ocr_win import find_text_on_image, stretch_image_contrast
+                    from ..capture.ocr_win import SINGLE_CHAR_WHITELIST, search_text, stretch_image_contrast
+
+                    if len(target_label) == 1 and target_label not in SINGLE_CHAR_WHITELIST:
+                        return local_result(False, "请说出更完整的目标", ocr=False)
+                    cancelled = threading.Event()
 
                     guard = _ClickGuard(killswitch or KillSwitch(), voice_cancelled)
                     executor = Executor(make_input_backend(live=live), SessionClock(), guard.switch, live=live)
@@ -1201,6 +1251,14 @@ class TriAgentController:
 
                         display = pick_display(0)
                         cap_backend = make_backend("mss")
+                        # MSS can open a separate thread-local handle for one early frame.
+                        def recapture():
+                            from ..capture.backends import MSSBackend
+                            try:
+                                return make_backend("mss").grab(display, native_edge)
+                            finally:
+                                MSSBackend.close_current_thread_handle()
+
                         # Capture at FULL native display resolution so Chinese game/UI fonts stay razor-sharp for OCR
                         native_edge = max(int(display.width_pt), int(display.height_pt), 1920)
                         img = cap_backend.grab(display, native_edge)
@@ -1237,7 +1295,12 @@ class TriAgentController:
                                 if guard.stopped:
                                     return ocr_aborted()
                                 recognize = partial(
-                                    find_text_on_image, img, label, exclude_rect=img_exclude,
+                                    search_text, img, label, exclude_rect=img_exclude,
+                                    hwnd=guard.initial_hwnd, dpi_scale=getattr(display, "scale", sx_scale),
+                                    cancelled=cancelled.is_set,
+                                    recapture=recapture if (attempt == 0 and label == labels[-1]
+                                                             and getattr(cap_backend, "name", None) == "mss")
+                                    else None,
                                     focus_rect=img_focus, bypass_cache=attempt > 0,
                                 )
                                 future = asyncio.get_running_loop().run_in_executor(pool, recognize)
@@ -1251,11 +1314,18 @@ class TriAgentController:
                                         future.exception()  # Discard a late failure as well as a late hit.
                                     return ocr_aborted()
                                 try:
-                                    hit = future.result()
+                                    result = future.result()
+                                except TimeoutError:
+                                    return local_result(False, "识别超时，请重试", ocr=True, status="timeout")
                                 except Exception as ocr_exc:
                                     emit(f"本地 OCR 暂不可用({ocr_exc})，回退 Codex 视觉")
                                     ocr_failed = True
                                     break
+                                if result.status in {"ambiguous", "timeout"}:
+                                    message = ("找到多个同名目标，请指定位置" if result.status == "ambiguous"
+                                               else "识别超时，请重试")
+                                    return local_result(False, message, ocr=True, status=result.status)
+                                hit = result.match
                                 if hit is not None:
                                     break
                             if hit is not None or ocr_failed or stretched:
@@ -1343,6 +1413,7 @@ class TriAgentController:
                         if not ocr_failed:
                             emit(f"本地 OCR 未在当前画面找到「{target_label}」，自动交由本地 Codex 视觉处理...")
                     finally:
+                        cancelled.set()
                         pool.shutdown(wait=False, cancel_futures=True)
                         executor.release_all()
 
@@ -1357,7 +1428,10 @@ class TriAgentController:
                 emit(f"⚡ 毫秒快车道命中: {' ; '.join(lines)} ({'实战' if live else '演练'})")
                 clock = SessionClock()
                 ks = killswitch or KillSwitch()
-                executor = Executor(make_input_backend(live=live), clock, ks, live=live)
+                backend = make_input_backend(live=live)
+                if getattr(backend, "invalidates_on_release", False) is True:
+                    backend.killswitch = ks
+                executor = ScreenExecutor(backend, clock, ks, live=live)
                 from ..types import Frame
 
                 fake_frame = Frame(b"", int(display.width_pt), int(display.height_pt), 0.0, display=display)
@@ -1375,7 +1449,7 @@ class TriAgentController:
                                     error=res.error,
                                     duration_sec=round(time.perf_counter() - started, 3),
                                 )
-                    if live:
+                    if live and intent.kind != "click":
                         from ..capture.ocr_win import clear_ocr_cache
 
                         clear_ocr_cache()
@@ -1423,7 +1497,9 @@ class TriAgentController:
                 gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
             )
             input_backend = make_input_backend(live=live)
-            executor = Executor(input_backend, clock, ks, live=live)
+            if getattr(input_backend, "invalidates_on_release", False) is True:
+                input_backend.killswitch = ks
+            executor = ScreenExecutor(input_backend, clock, ks, live=live)
             safety = SafetyGate(
                 decider,
                 threshold=cfg.risk_threshold,
