@@ -454,7 +454,8 @@ def test_open_my_world_after_half_second_pause(monkeypatch, explorer):
     ({"action": "type_text", "text": "private-name"}, "unapproved_text"),
     ({"action": "press_key", "key": "alt+f4"}, "blocked_key"),
 ])
-def test_planner_rejection_is_specific_and_private(explorer, raw, code):
+def test_planner_rejection_is_specific_and_private(explorer, monkeypatch, raw, code):
+    monkeypatch.setenv("FREEFALL_SLOW_API_KEY", "mock-token-only")
     explorer.replies = [raw]
     logs = []
     result = explorer.app.dispatch("auto", "找一下文档", live=True, killswitch=explorer.switch, on_log=logs.append)
