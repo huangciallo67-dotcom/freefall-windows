@@ -103,7 +103,7 @@ class _ClickGuard:
         return self.cancelled
 
 
-async def _post_click(executor, guard, x, y, button, count):
+async def _post_click(executor, guard, x, y, button, count, *, validate_point=None):
     from .._win32 import get_double_click_interval_ms
     from ..act.events import OSEvent
     from ..capture.ocr_win import clear_ocr_cache
@@ -118,7 +118,7 @@ async def _post_click(executor, guard, x, y, button, count):
         return False
     hold = _delay("CLICK_HOLD", CLICK_HOLD_MS)
     for index in range(count):
-        if guard.stopped:
+        if guard.stopped or (validate_point is not None and not validate_point()):
             return False
         executor.held.button = button
         try:
@@ -142,6 +142,104 @@ async def _post_click(executor, guard, x, y, button, count):
         if await _async_interruptible_sleep(delay, guard):
             return False
     return not guard.stopped
+
+
+def _popup_target(kind, rect):
+    from ..capture.backends import MSSBackend, make_backend
+    from ..capture.icon_match import find_blank_edge, find_close_icon
+
+    left, top, right, bottom = rect
+    width, height = right - left, bottom - top
+    try:
+        frame = make_backend("mss").grab_region(left, top, width, height, max(width, height))
+    finally:
+        MSSBackend.close_current_thread_handle()
+    if frame.size != (width, height):
+        raise ValueError("抓屏尺寸与窗口不一致")
+    if kind == "popup_edge":
+        return find_blank_edge(frame, (left, top)), {}
+    match = find_close_icon(frame, (left, top))
+    if match is None:
+        return None, {}
+    return match.center, {"score": match.score, "bbox": match.bbox}
+
+
+async def _run_popup(kind, guard, live, exclude_rect, result, aborted):
+    from .._win32 import inspect_window_at
+    from ..act.backend import make_input_backend
+    from ..act.executor import Executor
+    from ..capture.displays import cursor_position
+    from ..capture.displays_win import popup_client_rect
+    from ..capture.icon_match import MIN_CLIENT_HEIGHT, MIN_CLIENT_WIDTH
+    from ..capture.ocr_win import invalidate_cache
+    from ..clock import SessionClock
+
+    info = guard.inspect()
+    if guard.stopped or info.hwnd != guard.initial_hwnd:
+        return aborted()
+    if info.uipi_blocked:
+        return result(False, "UIPI 拦截了前台窗口操作", uipi_blocked=True)
+    if not info.hwnd or not info.safe:
+        return result(False, "没有可安全操作的前台窗口", blocked=True)
+    rect = popup_client_rect(info.hwnd)
+    if not rect:
+        return result(False, "前台窗口已最小化或没有可见客户区", blocked=True)
+    prefix = "" if live else "[演练] "
+    if kind == "safe_back":
+        if live:
+            backend = make_input_backend(live=True)
+            backend.killswitch = guard.switch
+            if guard.stopped:
+                return aborted()
+            backend.safe_back()
+            invalidate_cache(reason="safe_back")
+        return result(True, prefix + "安全返回（Esc）", instant=True, keys=["escape"])
+
+    if rect[2] - rect[0] < MIN_CLIENT_WIDTH or rect[3] - rect[1] < MIN_CLIENT_HEIGHT:
+        return result(False, "前台窗口过小，无法安全点击", status="too_small")
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="popup")
+    try:
+        future = asyncio.get_running_loop().run_in_executor(pool, _popup_target, kind, rect)
+        deadline = time.monotonic() + 2.0
+        while not future.done():
+            if guard.stopped:
+                future.cancel()
+                return aborted()
+            if time.monotonic() >= deadline:
+                future.cancel()
+                return result(False, "弹窗定位超时，未点击", status="timeout")
+            await asyncio.wait([future], timeout=0.015)
+        point, meta = future.result()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    if guard.stopped:
+        return aborted()
+    if point is None:
+        message = "未找到安全的边缘空白区" if kind == "popup_edge" else "未可靠识别关闭图标"
+        return result(False, message + "，未点击", status="miss")
+    x, y = point
+    if exclude_rect and exclude_rect[0] <= x < exclude_rect[2] and exclude_rect[1] <= y < exclude_rect[3]:
+        return result(False, "目标被 Freefall 遮挡，未点击", blocked=True)
+    target = inspect_window_at(x, y)
+    if target.get("uipi_blocked"):
+        return result(False, "UIPI 拦截了点击", uipi_blocked=True)
+    if target.get("hwnd") != info.root_hwnd or popup_client_rect(info.hwnd) != rect:
+        return result(False, "窗口已移动或目标被遮挡，未点击", blocked=True)
+
+    def still_on_target():
+        cx, cy = cursor_position()
+        under = inspect_window_at(cx, cy)
+        return (abs(cx - x) <= 1 and abs(cy - y) <= 1 and not under.get("uipi_blocked")
+                and under.get("hwnd") == info.root_hwnd and popup_client_rect(info.hwnd) == rect)
+
+    if live:
+        executor = Executor(make_input_backend(live=True), SessionClock(), guard.switch, live=True)
+        try:
+            if not await _post_click(executor, guard, x, y, "left", 1, validate_point=still_on_target):
+                return aborted()
+        finally:
+            executor.release_all()
+    return result(True, f"{prefix}点击 ({x}, {y})", instant=True, x=x, y=y, **meta)
 
 
 _COMMON_WIN_FOLDERS: dict[str, Path] = {
@@ -1089,6 +1187,26 @@ class TriAgentController:
             return aborted()
         if instant.reject_pointer_phrase(task):
             return local_result(False, "未执行，请确认指令", ocr=False)
+
+        if intent and intent.kind in {"popup_edge", "popup_close", "safe_back"}:
+            from ..capture.ocr_win import cancel_prefetch
+
+            monitor = None
+            try:
+                guard = _ClickGuard(killswitch or KillSwitch(), voice_cancelled)
+                if live:
+                    monitor = UserInputMonitor(guard.switch, on_kill=cancel_prefetch)
+                    monitor.start()
+                    if monitor.error:
+                        return local_result(False, "Esc×2 急停监听不可用，已阻止操作", blocked=True)
+                return await _run_popup(intent.kind, guard, live, exclude_rect, local_result, aborted)
+            except InterruptedError:
+                return aborted()
+            except Exception as exc:
+                return local_result(False, f"弹窗操作失败：{exc}", status="error")
+            finally:
+                if monitor is not None:
+                    monitor.stop()
 
         if intent and intent.kind == "blind_click":
             if not live:

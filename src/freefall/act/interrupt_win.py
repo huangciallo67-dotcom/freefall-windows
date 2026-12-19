@@ -119,7 +119,10 @@ def run_hook(monitor) -> None:
                 parsed = key_event(int(wparam), KBDLLHOOKSTRUCT.from_address(int(lparam)))
                 if parsed:
                     kind, keycode, tagged = parsed
-                    monitor.handle(kind, keycode, tagged)
+                    # Never feed our own Esc into the double-tap detector. Do not
+                    # reset its pending physical first tap or suppress later keys.
+                    if not tagged:
+                        monitor.handle(kind, keycode, tagged)
             except Exception:
                 pass
         return user32.CallNextHookEx(None, n_code, wparam, lparam)

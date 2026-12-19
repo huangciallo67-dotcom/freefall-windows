@@ -143,6 +143,12 @@ _MISHEARD_CLICKS = frozenset({
 _POINTER_ALIASES = {"左键", "点两下", "右击", "点右键"}
 _POINTER_WORDS = _BLIND_CLICKS.keys() | _POINTER_ALIASES
 
+_POPUP_COMMANDS = {
+    **dict.fromkeys(("点窗外", "点空白", "点边缘", "点击窗外", "点击空白", "点击边缘"), "popup_edge"),
+    **dict.fromkeys(("点叉号", "点关闭图标", "点击叉号", "点击关闭图标", "关弹窗", "关闭弹窗"), "popup_close"),
+    **dict.fromkeys(("按返回", "退一下", "安全返回"), "safe_back"),
+}
+
 
 def reject_pointer_phrase(text: str) -> bool:
     cleaned = _clean(text)
@@ -176,6 +182,8 @@ def match(text: str, *, is_final: bool = True,
         return Intent("stop")
     if s in _WINDOW_ACTIONS:
         return Intent("window_action", text=_WINDOW_ACTIONS[s])
+    if sys.platform == "win32" and (popup := _POPUP_COMMANDS.get(s)):
+        return Intent(popup, keys=("escape",) if popup == "safe_back" else ())
     if s in {"退出", "取消", "返回", "按返回"}:
         return Intent("press", keys=("escape",))
     if reject_pointer_phrase(text):
@@ -503,7 +511,8 @@ def is_complete_fast_command(text: str) -> bool:
     if intent.kind in {"click_text", "open", "type"}:
         target = re.sub(r"[\s。！？，,；;：:、.!?]+", "", intent.text)
         return len(target) >= 2 and target not in INCOMPLETE_PREFIXES and target not in _BARE_FILLER_TARGETS
-    return intent.kind in {"stop", "press", "scroll", "wait", "open_drive", "window_action"}
+    return intent.kind in {"stop", "press", "scroll", "wait", "open_drive", "window_action",
+                           "popup_edge", "popup_close", "safe_back"}
 
 
 def _scaled(v: int, k: float) -> int:
@@ -533,7 +542,7 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
         return [f"scroll {x} {y} {intent.dx} {intent.dy}"]
     if k == "repeat":
         return [f"scroll {x} {y} {_scaled(intent.dx, intent.scale)} {_scaled(intent.dy, intent.scale)}"]
-    if k == "press":
+    if k in {"press", "safe_back"}:
         return ["press " + "+".join(intent.keys)]
     if k == "type":
         return ["type " + quote(intent.text)]

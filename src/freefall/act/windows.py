@@ -179,6 +179,19 @@ class WindowsBackend:
             flags |= KEYEVENTF_EXTENDEDKEY
         return [_key_input(vk=vk, scan=scan, flags=flags)]
 
+    def safe_back(self) -> None:
+        """One SendInput batch. Both halves carry OUR_TAG, never mute the physical Esc hook."""
+        vk = VK_NAMES["escape"]
+        down, up = self._vk_inputs(vk, False), self._vk_inputs(vk, True)
+        if self.killswitch is not None and self.killswitch.stopped:
+            raise InterruptedError("Input stopped")
+        try:
+            self._dispatch(down + up)
+        except OSError:
+            # SendInput may have accepted just the down event.
+            self._dispatch(up)
+            raise
+
     def post(self, e: OSEvent) -> None:
         if e.kind == "sleep":
             time.sleep(e.ms / 1000.0)

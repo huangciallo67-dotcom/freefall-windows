@@ -42,12 +42,38 @@ user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINF
 user32.GetMonitorInfoW.restype = wintypes.BOOL
 user32.EnumDisplayMonitors.argtypes = [wintypes.HDC, ctypes.POINTER(wintypes.RECT), _MONITORENUMPROC, wintypes.LPARAM]
 user32.EnumDisplayMonitors.restype = wintypes.BOOL
+user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+user32.MonitorFromWindow.restype = wintypes.HMONITOR
+user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+user32.IsIconic.argtypes = user32.IsWindowVisible.argtypes = [wintypes.HWND]
 
 
 def _display_number(device: str, fallback: int) -> int:
     """'\\\\.\\DISPLAY2' -> 2 (stable per monitor), else the enumeration index."""
     match = re.search(r"(\d+)$", device or "")
     return int(match.group(1)) if match else fallback
+
+
+def popup_client_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    """Physical client pixels on the window's monitor, excluding shell work-area insets."""
+    ensure_dpi_aware()
+    if not hwnd or user32.IsIconic(hwnd) or not user32.IsWindowVisible(hwnd):
+        return None
+    monitor = user32.MonitorFromWindow(hwnd, 0)
+    info = _MONITORINFOEXW()
+    info.cbSize = ctypes.sizeof(info)
+    rect, origin = wintypes.RECT(), wintypes.POINT()
+    if (not monitor or not user32.GetMonitorInfoW(monitor, ctypes.byref(info))
+            or not user32.GetClientRect(hwnd, ctypes.byref(rect))
+            or not user32.ClientToScreen(hwnd, ctypes.byref(origin))):
+        return None
+    work = info.rcWork
+    left, top = max(origin.x, work.left), max(origin.y, work.top)
+    right, bottom = min(origin.x + rect.right, work.right), min(origin.y + rect.bottom, work.bottom)
+    if right > left and bottom > top:
+        return left, top, right, bottom
+    return None
 
 
 def list_displays() -> list[DisplayGeometry]:
