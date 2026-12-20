@@ -271,10 +271,11 @@ def relaunch_as_admin(workspace: str) -> bool:
         return False
     exe = sys.executable
     pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
-    if os.path.isfile(pyw):
+    frozen = getattr(sys, "frozen", False)
+    if not frozen and os.path.isfile(pyw):
         exe = pyw
     clean_ws = workspace.strip().strip('"').strip("'")
-    params = f'-m freefall.cli win --cwd "{clean_ws}"'
+    params = ("" if frozen else "-m freefall.cli win ") + f'--cwd "{clean_ws}"'
     shell32 = ctypes.WinDLL("shell32", use_last_error=True)
     shell32.ShellExecuteW.argtypes = [
         wintypes.HWND,

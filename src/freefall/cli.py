@@ -393,6 +393,16 @@ def _port_open(host: str, port: int) -> bool:
 def cmd_doctor(args) -> int:
     cfg = _config_from_args(args)
     print(f"freefall {__version__} doctor\n")
+    if sys.platform == "win32":
+        from .voice_win import default_model_dir, find_sensevoice_files
+
+        root = default_model_dir()
+        if find_sensevoice_files(root):
+            print(f"SenseVoice ASR: ready ({root})")
+        elif os.getenv("FREEFALL_NO_MODEL_DOWNLOAD") == "1":
+            print(f"SenseVoice ASR: missing (auto-download disabled, {root})")
+        else:
+            print(f"SenseVoice ASR: missing (will auto-download to {root} on first launch)")
     print("Permissions (granted to the app that runs this terminal):")
     perms = _perm_checks()
     for name, status, why in perms:

@@ -1,0 +1,255 @@
+"""Verified, on-demand SenseVoice downloads. Never extract archive paths to disk."""
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import json
+import os
+import stat
+import tarfile
+import threading
+import urllib.request
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path, PureWindowsPath
+from urllib.parse import urlsplit
+
+from .paths import legacy_sensevoice_model_dir, sensevoice_model_dir
+
+SENSEVOICE_MODEL_DIRNAME = "sense-voice-int8"
+SENSEVOICE_FILES = {
+    "model.int8.onnx": "12ca1a2ae7ecf3e0019ef2822307ee0b5cadc9196569e379b4c4026f8205276d",
+    "tokens.txt": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc",
+}
+_REPO = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+_CHUNK = 65536
+
+
+@dataclass(frozen=True)
+class ModelSource:
+    name: str
+    url: str
+    is_archive: bool = False
+
+
+@dataclass(frozen=True)
+class DownloadProgress:
+    filename: str
+    downloaded_bytes: int
+    total_bytes: int
+    percent: float
+    source: str
+    stage: str
+
+
+@dataclass(frozen=True)
+class ModelEnsureResult:
+    ok: bool
+    model_dir: Path
+    model_path: Path | None = None
+    tokens_path: Path | None = None
+    downloaded: bool = False
+    source: str = ""
+    error: str | None = None
+    attempts: tuple[str, ...] = ()
+
+
+def _allowed(url):
+    parts = urlsplit(url)
+    host = parts.hostname
+    if not host or parts.username is not None:
+        return False
+    if parts.scheme == "https":
+        return True
+    if parts.scheme != "http":
+        return False
+    if os.getenv("FREEFALL_ALLOW_CLEARTEXT_MODEL_URL") == "1" or host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+class _Redirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _allowed(newurl):
+            raise ValueError("Unsafe model redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def resolve_model_sources(filename: str | None = None) -> list[ModelSource]:
+    sources = []
+    suffix = "/" + filename if filename else ""
+    overrides = os.getenv("FREEFALL_MODEL_SOURCE_URL") or os.getenv("FREEFALL_MODEL_MIRROR_URL", "")
+    for i, url in enumerate(overrides.split(",")):
+        url = url.strip().rstrip("/")
+        try:
+            if not _allowed(url):
+                continue
+        except ValueError:
+            continue
+        archive = urlsplit(url).path.lower().endswith((".tar.bz2", ".tar.gz", ".tar.xz", ".zip"))
+        sources.append(ModelSource(f"env-{i+1}", url if archive else url + suffix, archive))
+    return sources + [
+        ModelSource("hf-mirror", f"https://hf-mirror.com/csukuangfj/{_REPO}/resolve/main{suffix}"),
+        ModelSource("modelscope", f"https://www.modelscope.cn/models/k2-fsa/{_REPO}/resolve/master{suffix}"),
+        ModelSource("huggingface", f"https://huggingface.co/csukuangfj/{_REPO}/resolve/main{suffix}"),
+        ModelSource("github-release", f"https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{_REPO}.tar.bz2", True),
+    ]
+
+
+def compute_file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while block := stream.read(_CHUNK):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def verify_model_dir(model_dir: Path, *, expected_hashes=SENSEVOICE_FILES, check_hashes: bool = False) -> bool:
+    try:
+        for name, digest in expected_hashes.items():
+            path = model_dir / name
+            if not path.is_file() or not path.stat().st_size:
+                return False
+            if check_hashes and compute_file_sha256(path) != digest:
+                return False
+        return True
+    except OSError:
+        return False
+
+
+class _Cancelled(Exception):
+    pass
+
+
+def _extract(archive, parts, copy, check):
+    seen = set()
+    zipped = zipfile.is_zipfile(archive)
+    with (zipfile.ZipFile(archive) if zipped else tarfile.open(archive, "r|*")) as package:
+        for item in (package.infolist() if zipped else package):
+            check()
+            path = PureWindowsPath(item.filename if zipped else item.name)
+            if path.anchor or ".." in path.parts:
+                raise ValueError("Unsafe archive path")
+            if zipped:
+                if stat.S_ISLNK(item.external_attr >> 16):
+                    raise ValueError("Archive link")
+                if item.is_dir():
+                    continue
+            elif item.isdir():
+                continue
+            elif not item.isfile():
+                raise ValueError("Archive link or special file")
+            if path.name not in parts:
+                continue
+            if path.name in seen:
+                raise ValueError("Duplicate archive member")
+            seen.add(path.name)
+            with (package.open(item) if zipped else package.extractfile(item)) as stream:
+                copy(stream, path.name, item.file_size if zipped else item.size, "extracting")
+    if seen != set(parts):
+        raise ValueError("Incomplete model archive")
+
+
+def ensure_sensevoice_model(model_dir=None, *, on_progress=None, cancelled=None, opener=None,
+                            auto_download=True, expected_hashes=SENSEVOICE_FILES,
+                            timeout_s=30.0) -> ModelEnsureResult:
+    root = Path(model_dir) if model_dir is not None else sensevoice_model_dir()
+    candidates = [root] if model_dir is not None else [root, legacy_sensevoice_model_dir()]
+    for candidate in candidates:
+        if verify_model_dir(candidate, expected_hashes=expected_hashes):
+            return ModelEnsureResult(True, candidate, candidate / "model.int8.onnx", candidate / "tokens.txt")
+    if not auto_download or os.getenv("FREEFALL_NO_MODEL_DOWNLOAD") == "1":
+        return ModelEnsureResult(False, root, error="Model download disabled")
+
+    def check():
+        if cancelled and cancelled():
+            raise _Cancelled
+
+    def report(stage, name="", count=0, total=0):
+        if on_progress:
+            percent = 100.0 if stage == "done" else min(100.0, count * 100 / total) if total else 0.0
+            on_progress(DownloadProgress(name, count, total, percent, source.name, stage))
+
+    def copy(stream, name, total, stage):
+        path = archive if name == "archive" else parts[name]
+        digest = hashlib.sha256()
+        count = 0
+        last = -1
+        with path.open("xb") as out:
+            while True:
+                check()
+                block = stream.read(_CHUNK)
+                if not block:
+                    break
+                count += len(block)
+                digest.update(block)
+                out.write(block)
+                tick = count * 100 // total if total else count // (1024 * 1024)
+                if tick != last:
+                    report(stage, name, count, total)
+                    last = tick
+        check()
+        if total and count != total:
+            raise ValueError(f"Truncated {name}")
+        if name != "archive":
+            report("verifying", name, count, total)
+            if digest.hexdigest() != expected_hashes[name]:
+                raise ValueError(f"SHA256 mismatch: {name}")
+
+    def fetch(url, name):
+        check()
+        with opener.open(url, timeout=timeout_s) as response:
+            total = int(response.headers.get("Content-Length") or 0)
+            copy(response, name, total, "downloading")
+
+    attempts = []
+    errors = []
+    suffix = f".part.{os.getpid()}.{threading.get_ident()}"
+    parts = {name: root / (name + suffix) for name in expected_hashes}
+    archive = root / ("archive" + suffix)
+    manifest = root / ("manifest.json" + suffix)
+    opener = opener or urllib.request.build_opener(_Redirect())
+    for source in resolve_model_sources():
+        attempts.append(source.name)
+        try:
+            check()
+            root.mkdir(parents=True, exist_ok=True)
+            if source.is_archive:
+                fetch(source.url, "archive")
+                _extract(archive, parts, copy, check)
+            else:
+                for name in parts:
+                    fetch(f"{source.url}/{name}", name)
+            manifest.write_text(json.dumps({"source": source.name, "sha256": expected_hashes},
+                                           indent=2), encoding="utf-8")
+            check()
+            installed: list[Path] = []
+            try:
+                for name, path in parts.items():
+                    dest = root / name
+                    os.replace(path, dest)
+                    installed.append(dest)
+                if not verify_model_dir(root, expected_hashes=expected_hashes, check_hashes=True):
+                    raise ValueError("Installed SHA256 mismatch")
+                os.replace(manifest, root / "manifest.json")
+            except Exception:
+                for dest in installed:
+                    dest.unlink(missing_ok=True)
+                (root / "manifest.json").unlink(missing_ok=True)
+                raise
+            report("done")
+            return ModelEnsureResult(True, root, root / "model.int8.onnx", root / "tokens.txt",
+                                     True, source.name, attempts=tuple(attempts))
+        except _Cancelled:
+            errors.append("cancelled")
+            break
+        except Exception as exc:
+            errors.append(f"{source.name}: {exc}")
+            report("error")
+        finally:
+            for path in (*parts.values(), archive, manifest):
+                path.unlink(missing_ok=True)
+    return ModelEnsureResult(False, root, error="; ".join(errors), attempts=tuple(attempts))

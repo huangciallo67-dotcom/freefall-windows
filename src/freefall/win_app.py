@@ -208,17 +208,43 @@ class FreefallWindowsApp:
         except Exception:
             pass
 
+        self._closing = False
+
         def _warm_voice() -> None:
+            from .model_downloader import ensure_sensevoice_model
+            from .voice_win import find_sensevoice_files
+
+            files = find_sensevoice_files()
+            failure = None
+            if files:
+                self.voice_engine.model_dir = files[0].parent
+            elif os.environ.get("FREEFALL_NO_MODEL_DOWNLOAD") != "1":
+                try:
+                    result = ensure_sensevoice_model(
+                        on_progress=lambda p: self.ui_queue.put(("model_progress", p)),
+                        cancelled=lambda: self._closing,
+                    )
+                    if result.ok:
+                        self.voice_engine.model_dir = result.model_dir
+                    else:
+                        failure = result.error
+                except OSError as exc:
+                    failure = str(exc)
+            if self._closing:
+                return
             ok = warm_up_voice()
             backend = self.voice_engine.backend_name()
-            if ok and backend == "sensevoice-local":
+            if ok and backend == "sensevoice-local" and not self._closing:
                 try:
                     self.voice_engine.ensure_warm_mic()
                 except Exception:
                     pass
             self.ui_queue.put(("voice_ready", (ok, backend)))
+            if failure:
+                self.ui_queue.put(("model_failed", failure))
 
-        threading.Thread(target=_warm_voice, name="freefall-voice-warmup", daemon=True).start()
+        # Let the download's finally block remove partial files on window close.
+        threading.Thread(target=_warm_voice, name="freefall-voice-warmup", daemon=False).start()
 
         self.hotkey = _GlobalHotkeyListener(lambda: self.ui_queue.put(("hotkey_voice", None)))
         self._voice_monitor = None
@@ -1018,6 +1044,18 @@ class FreefallWindowsApp:
                     self._clear_guide()
                 elif kind == "hotkey_voice":
                     self._voice_input()
+                elif kind == "model_progress":
+                    stage = {"downloading": "⬇️ 正在下载本地语音模型", "extracting": "正在解压模型",
+                             "verifying": "正在校验模型", "done": "语音模型已就绪",
+                             "error": "模型源失败，尝试备用源"}[payload.stage]
+                    status = f"{stage} {payload.percent:.0f}% ({payload.source})"
+                    if not self._voice_listening and not self.running:
+                        self._set_toast(status, ACCENT)
+                    if payload.stage != "downloading" or int(payload.percent) % 10 == 0:
+                        self._append_log(status + "\n", "info")
+                elif kind == "model_failed":
+                    self._append_log(f"模型下载失败：{payload}\n", "warn")
+                    self._set_toast("模型下载失败，已切换到系统离线语音 SAPI", WARN)
                 elif kind == "voice_ready":
                     ok, backend = payload
                     if not self._voice_listening and not self.running:
@@ -1175,7 +1213,7 @@ class FreefallWindowsApp:
         self.log_box.configure(state="disabled")
 
     def _copy_mcp_snippet(self) -> None:
-        exe = str(Path(sys.executable).with_name("freefall.exe"))
+        exe = sys.executable if getattr(sys, "frozen", False) else str(Path(sys.executable).with_name("freefall.exe"))
         snippet = (
             "[mcp_servers.freefall]\n"
             f'command = "{exe.replace(chr(92), chr(92) * 2)}"\n'
@@ -1186,6 +1224,7 @@ class FreefallWindowsApp:
         self._append_log("[MCP 配置已复制]\n" + snippet + "\n", "ok")
 
     def _on_close(self) -> None:
+        self._closing = True
         self.guide_overlay.destroy()
         self._voice_generation += 1
         self.controller.cancel_session()

@@ -25,6 +25,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+
+from .paths import legacy_sensevoice_model_dir, sensevoice_model_dir
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
@@ -71,15 +73,21 @@ def is_filler_noise(text: str) -> bool:
 
 
 def default_model_dir() -> Path:
-    env_dir = os.environ.get("FREEFALL_ASR_MODEL_DIR", "").strip().strip('"').strip("'")
-    if env_dir:
-        return Path(env_dir).expanduser()
-    return Path.home() / ".freefall" / "models" / "sense-voice-int8"
+    root = sensevoice_model_dir()
+    if not any(os.getenv(k) for k in ("FREEFALL_ASR_MODEL_DIR", "FREEFALL_MODEL_DIR",
+                                      "FREEFALL_LOCAL_DATA_DIR")):
+        files = find_sensevoice_files()
+        if files:
+            return files[0].parent
+    return root
 
 
 def find_sensevoice_files(model_dir: Path | None = None) -> tuple[Path, Path] | None:
     """Locate `(model.int8.onnx, tokens.txt)` if present."""
-    root = model_dir or default_model_dir()
+    if model_dir is None:
+        return (find_sensevoice_files(sensevoice_model_dir())
+                or find_sensevoice_files(legacy_sensevoice_model_dir()))
+    root = Path(model_dir)
     if not root.is_dir():
         return None
     model = root / "model.int8.onnx"

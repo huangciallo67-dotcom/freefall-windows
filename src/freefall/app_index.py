@@ -6,10 +6,13 @@ import logging
 import os
 import re
 import threading
+import tempfile
 import unicodedata
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
+
+from .paths import bundled_aliases_path, is_frozen, resolve_aliases_path
 
 try:
     from pypinyin import Style, lazy_pinyin
@@ -20,7 +23,6 @@ _DEFAULTS = {
     "Limbus Company": ["边狱巴士", "林巴斯", "lemon bus", "lemon bus company"],
     "明日方舟": ["方舟", "每日方舟", "每日放舟"],
 }
-_PATH = Path(__file__).resolve().parents[2] / "config" / "app_aliases.json"
 _CJK = re.compile(r"[\u3400-\u9fff]")
 _LOG = logging.getLogger(__name__)
 
@@ -101,7 +103,7 @@ class AppIndex:
     MIN_MARGIN = 0.06
 
     def __init__(self, aliases_path=None, scan_dirs=None):
-        self.aliases_path = Path(aliases_path or os.environ.get("FREEFALL_APP_ALIASES_PATH") or _PATH)
+        self.aliases_path = Path(aliases_path or resolve_aliases_path())
         self._dirs = tuple(map(Path, scan_dirs)) if scan_dirs is not None else None
         self._lock = threading.RLock()
         self._worker_lock = threading.Lock()
@@ -119,10 +121,17 @@ class AppIndex:
         try:
             if not self.aliases_path.exists():
                 self.aliases_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = self.aliases_path.with_suffix(".tmp")
-                tmp.write_text(json.dumps(_DEFAULTS, ensure_ascii=False, indent=2), encoding="utf8")
-                os.replace(tmp, self.aliases_path)
-            data = json.loads(self.aliases_path.read_text(encoding="utf8"))
+                seed = bundled_aliases_path()
+                content = (seed.read_text(encoding="utf-8") if is_frozen() and seed.is_file()
+                           else json.dumps(_DEFAULTS, ensure_ascii=False, indent=2))
+                with tempfile.NamedTemporaryFile("w", dir=self.aliases_path.parent,
+                                                 encoding="utf-8", delete=False) as tmp:
+                    tmp.write(content)
+                try:
+                    os.replace(tmp.name, self.aliases_path)
+                finally:
+                    Path(tmp.name).unlink(missing_ok=True)
+            data = json.loads(self.aliases_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict) or not all(
                 isinstance(v, list) and all(isinstance(x, str) for x in v) for v in data.values()
             ):
