@@ -207,6 +207,7 @@ def screen(monkeypatch):
     monkeypatch.setattr("freefall.capture.backends.make_backend", lambda name: capture)
     hit = ocr_win.OCRMatch("设置", "设置", 1, 100, 50, 60, 20)
     monkeypatch.setattr(ocr_win, "take_prefetched_match", Mock(return_value=(hit, (500, 300))))
+    monkeypatch.setattr("freefall.capture.desktop_uia.find_desktop_icon", lambda *a, **kw: None)
     yield controller.TriAgentController(config.Config(guide_duration_s=3.5))
     forbidden.assert_not_called()
 
@@ -260,7 +261,7 @@ def test_mode_and_chain(screen):
     assert result.ok and callback.call_count == 2 and not result.meta["acted"]
 
 
-@pytest.mark.parametrize("task", ["关弹窗", "点空白"])
+@pytest.mark.parametrize("task", ["关弹窗", "点空白", "点击任意区域"])
 def test_popup(screen, monkeypatch, task):
     monkeypatch.setitem(sys.modules, "freefall.capture.displays_win",
                         NS(popup_client_rect=lambda hwnd: (0, 0, 1200, 900)))
@@ -269,7 +270,8 @@ def test_popup(screen, monkeypatch, task):
     callback = Mock()
     result = screen.dispatch("screen", task, guide=True, live=True, on_guide=callback)
     assert result.ok and not result.meta["acted"]
-    assert callback.call_args.args[0].bbox == (bbox if task == "关弹窗" else (76, 76, 124, 124))
+    expected = bbox if task == "关弹窗" else (576, 696, 624, 744) if task == "点击任意区域" else (76, 76, 124, 124)
+    assert callback.call_args.args[0].bbox == expected
 
 
 def test_text_read_only(screen, monkeypatch):

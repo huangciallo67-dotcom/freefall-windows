@@ -164,10 +164,17 @@ _POINTER_WORDS = _BLIND_CLICKS.keys() | _POINTER_ALIASES
 
 _POPUP_COMMANDS = {
     **dict.fromkeys(("点窗外", "点空白", "点边缘", "点击窗外", "点击空白", "点击边缘",
-                     "点击任意", "点击任意位置", "点击任意方向", "点任意位置", "随便点"), "popup_edge"),
+                     "点击任意", "点击任意方向", "随便点"), "popup_edge"),
     **dict.fromkeys(("点叉号", "点关闭图标", "点击叉号", "点击关闭图标", "关弹窗", "关闭弹窗"), "popup_close"),
     **dict.fromkeys(("按返回", "退一下", "安全返回"), "safe_back"),
 }
+_CLICK_ANYWHERE_RE = re.compile(
+    r"^(?:(?:点击|点)(?:一下)?任意(?:区域|位置|地方)"
+    r"|(?:点击|点一下|点)空白处"
+    r"|点一下空白"
+    r"|随便点一下"
+    r"|点一下屏幕)$"
+)
 
 
 def is_session_cancel(text: str) -> bool:
@@ -314,6 +321,8 @@ def match(text: str, *, is_final: bool = True,
         return Intent("open_drive", text=drive)
     if s in _WINDOW_ACTIONS:
         return Intent("window_action", text=_WINDOW_ACTIONS[s])
+    if _CLICK_ANYWHERE_RE.fullmatch(re.sub(r"\s+", "", s)):
+        return Intent("click_anywhere")
     if sys.platform == "win32" and (popup := _POPUP_COMMANDS.get(s)):
         return Intent(popup, keys=("escape",) if popup == "safe_back" else ())
     if s in {"退出", "取消", "返回", "按返回"}:
@@ -663,7 +672,7 @@ def is_complete_fast_command(text: str) -> bool:
         return (len(target) >= 2 and target not in INCOMPLETE_PREFIXES
                 and target not in _BARE_FILLER_TARGETS and target not in _INCOMPLETE_DRIVE_PREFIXES)
     return intent.kind in {"guide_mode", "stop", "press", "scroll", "wait", "open_drive", "window_action",
-                           "popup_edge", "popup_close", "safe_back"}
+                           "popup_edge", "popup_close", "safe_back", "click_anywhere"}
 
 
 def _scaled(v: int, k: float) -> int:

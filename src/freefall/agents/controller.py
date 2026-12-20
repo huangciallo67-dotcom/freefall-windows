@@ -275,6 +275,164 @@ async def _run_popup(kind, guard, live, exclude_rect, result, aborted, annotate=
     return result(True, f"{prefix}点击 ({x}, {y})", instant=True, x=x, y=y, **meta)
 
 
+_CONSOLE_WINDOW_CLASSES = frozenset({"ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS", "mintty"})
+_ANYWHERE_MIN_WIDTH = 120
+_ANYWHERE_MIN_HEIGHT = 120
+_ANYWHERE_CANDIDATES: tuple[tuple[float, float], ...] = (
+    (0.50, 0.80),
+    (0.50, 0.72),
+    (0.50, 0.62),
+    (0.22, 0.80),
+    (0.78, 0.80),
+    (0.22, 0.50),
+    (0.78, 0.50),
+)
+
+
+def _click_anywhere_points(
+    rect: tuple[int, int, int, int],
+    exclude_rect: tuple[float, float, float, float] | None = None,
+) -> list[tuple[int, int]]:
+    left, top, right, bottom = rect
+    width, height = right - left, bottom - top
+    if width < _ANYWHERE_MIN_WIDTH or height < _ANYWHERE_MIN_HEIGHT:
+        return []
+    min_x, max_x = left + 20, right - 21
+    min_y, max_y = top + min(48, height // 3), bottom - 20
+    if min_x > max_x or min_y > max_y:
+        return []
+    points: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for rx, ry in _ANYWHERE_CANDIDATES:
+        x = max(min_x, min(max_x, left + round(width * rx)))
+        y = max(min_y, min(max_y, top + round(height * ry)))
+        if (x, y) in seen:
+            continue
+        seen.add((x, y))
+        if exclude_rect and exclude_rect[0] <= x < exclude_rect[2] and exclude_rect[1] <= y < exclude_rect[3]:
+            continue
+        points.append((x, y))
+    return points
+
+
+async def _run_click_anywhere(guard, live, exclude_rect, result, aborted, annotate=None):
+    from .._win32 import focus_window_at, inspect_ocr_target, inspect_window_at
+    from ..act.backend import make_input_backend
+    from ..act.executor import Executor
+    from ..capture.displays import cursor_position
+    from ..capture.displays_win import popup_client_rect
+    from ..clock import SessionClock
+
+    info = guard.inspect()
+    if guard.stopped or (getattr(info, "root_hwnd", None) or info.hwnd) != guard.initial_hwnd:
+        return aborted()
+    if info.uipi_blocked:
+        return result(False, "UIPI 拦截了前台窗口操作", uipi_blocked=True, ocr=False)
+
+    behind_hud = (
+        getattr(info, "blocked_reason", None) == "self_process"
+        or getattr(info, "pid", None) == os.getpid()
+    )
+    if behind_hud:
+        underlying = inspect_ocr_target()
+        if not underlying:
+            return result(False, "未检测到非 HUD 目标窗口，未点击", blocked=True, reason="no_target_window", ocr=False)
+        info, _ = underlying
+        if (
+            getattr(info, "blocked_reason", None) == "self_process"
+            or getattr(info, "pid", None) == os.getpid()
+        ):
+            return result(False, "不能点击 Freefall 自身窗口", blocked=True, reason="self_process", ocr=False)
+        if info.uipi_blocked:
+            return result(False, "UIPI 拦截了前台窗口操作", uipi_blocked=True, ocr=False)
+
+    classes = {getattr(info, "class_name", ""), getattr(info, "root_class_name", "")}
+    if classes & _CONSOLE_WINDOW_CLASSES:
+        return result(False, "已阻止在终端窗口执行盲点点击", blocked=True, reason="console_window", ocr=False)
+    if not info.hwnd or not info.safe:
+        return result(False, "没有可安全操作的前台窗口", blocked=True,
+                      reason=getattr(info, "blocked_reason", None) or "unsafe_window", ocr=False)
+
+    target_hwnd = info.root_hwnd or info.hwnd
+    rect = popup_client_rect(target_hwnd)
+    if not rect:
+        return result(False, "前台窗口已最小化或没有可见客户区", blocked=True, ocr=False)
+    if rect[2] - rect[0] < _ANYWHERE_MIN_WIDTH or rect[3] - rect[1] < _ANYWHERE_MIN_HEIGHT:
+        return result(False, "前台窗口过小，无法安全点击", blocked=True, status="too_small", ocr=False)
+
+    candidates = _click_anywhere_points(rect, exclude_rect)
+    if not candidates:
+        return result(False, "目标区域被 Freefall 遮挡，未点击", blocked=True, reason="occluded", ocr=False)
+
+    if annotate:
+        x, y = candidates[0]
+        l, t, r, b = rect
+        bbox = (max(l, x - 24), max(t, y - 24), min(r, x + 24), min(b, y + 24))
+        return annotate(bbox, "任意安全区域", meta={"x": x, "y": y, "click_anywhere": True, "ocr": False})
+
+    if not live:
+        x, y = candidates[0]
+        return result(True, f"[演练] 安全盲点 ({x}, {y})", instant=True,
+                      x=x, y=y, click_anywhere=True, ocr=False)
+
+    chosen: tuple[int, int] | None = None
+    for cx, cy in candidates:
+        if guard.stopped:
+            return aborted()
+        target_at = inspect_window_at(cx, cy)
+        if target_at.get("uipi_blocked"):
+            return result(False, "UIPI 拦截了点击", uipi_blocked=True, ocr=False)
+        if target_at.get("self_window") or target_at.get("pid") == os.getpid():
+            continue
+        if target_at.get("overlay") or target_at.get("hwnd") != target_hwnd:
+            return result(False, "目标位置被其他窗口遮挡，未点击", blocked=True, reason="occluded", ocr=False)
+        chosen = (cx, cy)
+        break
+    if chosen is None:
+        return result(False, "目标区域被 Freefall 遮挡，未点击", blocked=True, reason="occluded", ocr=False)
+
+    x, y = chosen
+    if popup_client_rect(target_hwnd) != rect:
+        return result(False, "窗口已移动或缩放，未点击", blocked=True, reason="window_changed", ocr=False)
+    if behind_hud:
+        latest = inspect_ocr_target()
+        if not latest or (latest[0].root_hwnd or latest[0].hwnd) != target_hwnd:
+            return result(False, "目标窗口已变化，未点击", blocked=True, reason="window_changed", ocr=False)
+        guard.allow_hwnd(target_hwnd)
+        focused = focus_window_at(x, y)
+        if focused and focused != target_hwnd:
+            return result(False, "目标窗口已变化，未点击", blocked=True, reason="window_changed", ocr=False)
+        if guard.stopped:
+            return aborted()
+
+    def still_on_target():
+        cx, cy = cursor_position()
+        under = inspect_window_at(cx, cy)
+        if under.get("uipi_blocked"):
+            guard.reason = "uipi_blocked"
+        elif max(abs(cx - x), abs(cy - y)) > 6:
+            guard.reason = "cursor_moved"
+        elif (
+            under.get("self_window")
+            or under.get("pid") == os.getpid()
+            or under.get("overlay")
+            or under.get("hwnd") != target_hwnd
+        ):
+            guard.reason = "occluded"
+        elif popup_client_rect(target_hwnd) != rect:
+            guard.reason = "window_changed"
+        return not guard.reason
+
+    executor = Executor(make_input_backend(live=True), SessionClock(), guard.switch, live=True)
+    try:
+        if not await _post_click(executor, guard, x, y, "left", 1, validate_point=still_on_target):
+            return aborted()
+    finally:
+        executor.release_all()
+    return result(True, f"已安全盲点 ({x}, {y})", instant=True,
+                  x=x, y=y, click_anywhere=True, ocr=False)
+
+
 _COMMON_WIN_FOLDERS: dict[str, Path] = {
     "downloads": Path.home() / "Downloads",
     "下载": Path.home() / "Downloads",
@@ -1592,12 +1750,12 @@ class TriAgentController:
             live = False
             if intent and intent.kind in {"guide_target", "open", "bare_label"}:
                 intent = replace(intent, kind="click_text", smart_double=intent.smart_double or intent.kind == "open")
-            if intent and intent.kind not in {"click_text", "popup_close", "popup_edge"}:
+            if intent and intent.kind not in {"click_text", "popup_close", "popup_edge", "click_anywhere"}:
                 return self._guide_only()
         if instant.reject_pointer_phrase(task):
             return local_result(False, "未执行，请确认指令", ocr=False)
 
-        if intent and intent.kind in {"popup_edge", "popup_close", "safe_back"}:
+        if intent and intent.kind in {"popup_edge", "popup_close", "safe_back", "click_anywhere"}:
             monitor = None
             try:
                 guard = _ClickGuard(killswitch or KillSwitch(), voice_cancelled)
@@ -1606,6 +1764,11 @@ class TriAgentController:
                     monitor.start()
                     if monitor.error:
                         return local_result(False, "Esc×2 急停监听不可用，已阻止操作", blocked=True)
+                if intent.kind == "click_anywhere":
+                    return await _run_click_anywhere(
+                        guard, live, exclude_rect, local_result, aborted,
+                        partial(self._annotate, on_guide) if step_guide else None,
+                    )
                 return await _run_popup(intent.kind, guard, live, exclude_rect, local_result, aborted,
                                         partial(self._annotate, on_guide) if step_guide else None)
             except InterruptedError:

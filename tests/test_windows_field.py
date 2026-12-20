@@ -27,12 +27,144 @@ def test_this_pc_precedes_shortcut_and_focus(monkeypatch, name):
     assert launch.call_args.kwargs["creationflags"] == controller.subprocess.CREATE_NO_WINDOW
 
 
-@pytest.mark.parametrize("word", ["点击任意", "点击任意位置", "点击任意方向", "点任意位置", "随便点", "点一下"])
+@pytest.mark.parametrize("word", ["点击任意", "点击任意方向", "随便点", "点一下"])
 def test_blank_edge(popup, monkeypatch, word):
     monkeypatch.setattr(ocr, "search_text", lambda *a, **kw: pytest.fail("OCR"))
     result = popup.run(word)
     assert result.ok and result.channel == "instant-local" and result.meta["x"] < -1400
     popup.capture.grab_region.assert_called_once()
+
+
+@pytest.mark.parametrize("word", [
+    "点击任意区域", "点击任意位置", "点击任意地方",
+    "点任意区域", "点任意位置", "点任意地方",
+    "点击空白处", "点空白处", "点一下空白处", "点一下空白", "随便点一下", "点一下屏幕",
+    "请点击任意区域吧", "点击 任意区域",
+])
+def test_click_anywhere_routes_without_ocr_or_capture(popup, monkeypatch, word):
+    assert instant.match(word) == instant.Intent("click_anywhere")
+    assert instant.is_complete_fast_command(word)
+    assert controller.classify_target(word) == "screen"
+    monkeypatch.setattr(ocr, "search_text", lambda *a, **kw: pytest.fail("OCR"))
+    monkeypatch.setattr(ocr, "find_text_on_image", lambda *a, **kw: pytest.fail("OCR"))
+    monkeypatch.setattr("freefall.capture.displays.cursor_position", lambda: (-1000, 440))
+    result = popup.run(word, live=True)
+    assert result.ok and result.channel == "instant-local"
+    assert (result.meta["x"], result.meta["y"]) == (-1000, 440)
+    assert result.meta["click_anywhere"] is True and result.meta["ocr"] is False
+    popup.capture.grab_region.assert_not_called()
+    popup.capture.grab.assert_not_called()
+    assert [c.args[0].kind for c in popup.backend.post.call_args_list] == [
+        "mouse_move", "mouse_down", "mouse_up",
+    ]
+    assert all((c.args[0].x, c.args[0].y) == (-1000, 440) for c in popup.backend.post.call_args_list)
+
+
+def test_click_anywhere_preserves_normal_text_clicks():
+    for phrase, expected in (("点击设置", "设置"), ("点击开始游戏", "开始游戏"), ("点击区域设置", "区域设置")):
+        got = instant.match(phrase)
+        assert got is not None and got.kind == "click_text" and got.text == expected
+
+
+def test_click_anywhere_behind_hud_dodges_exclude_rect(popup, monkeypatch):
+    import os
+
+    own_tk = _win32.ForegroundWindowInfo(
+        90, 90, "TkTopLevel", "TkTopLevel", os.getpid(), "Freefall", False, "self_process",
+    )
+    game = _win32.ForegroundWindowInfo(
+        77, 77, "UnityWndClass", "UnityWndClass", os.getpid() + 10, "明日方舟", False, None,
+    )
+    inspect_target = Mock(return_value=(game, (0, 0, 2560, 1600)))
+    monkeypatch.setattr(_win32, "inspect_foreground_window", lambda: own_tk)
+    monkeypatch.setattr(_win32, "inspect_ocr_target", inspect_target)
+    monkeypatch.setattr("freefall.capture.displays_win.popup_client_rect", lambda hwnd: (0, 0, 2560, 1600))
+    monkeypatch.setattr(_win32, "inspect_window_at", lambda x, y: {"hwnd": 77})
+    focus = Mock(return_value=77)
+    monkeypatch.setattr(_win32, "focus_window_at", focus)
+    monkeypatch.setattr("freefall.capture.displays.cursor_position", lambda: (1280, 1152))
+    monkeypatch.setattr(ocr, "search_text", lambda *a, **kw: pytest.fail("OCR"))
+
+    # Bottom-center Freefall HUD covers primary (1280, 1280), so fallback picks (1280, 1152).
+    res = popup.run("点击任意区域", live=True, exclude_rect=(746, 1270, 2070, 1600))
+    assert res.ok and (res.meta["x"], res.meta["y"]) == (1280, 1152)
+    assert inspect_target.call_count == 2
+    focus.assert_called_once_with(1280, 1152)
+    popup.capture.grab_region.assert_not_called()
+    assert [c.args[0].kind for c in popup.backend.post.call_args_list] == [
+        "mouse_move", "mouse_down", "mouse_up",
+    ]
+
+
+@pytest.mark.parametrize("case", [
+    "uipi_fg", "uipi_behind_hud", "console_fg", "console_behind_hud",
+    "desktop_fg", "esc_stop", "hook_error", "occluded_third_party",
+    "cursor_moved", "window_moved_mid_click",
+])
+def test_click_anywhere_security_guardrails(popup, monkeypatch, case):
+    import os
+    from freefall.act.interrupt import UserInputMonitor
+    from freefall.safety import KillSwitch
+
+    own_tk = _win32.ForegroundWindowInfo(
+        90, 90, "TkTopLevel", "TkTopLevel", os.getpid(), "Freefall", False, "self_process",
+    )
+    switch = KillSwitch()
+    if case == "uipi_fg":
+        fg = _win32.ForegroundWindowInfo(17, 17, "UnityWndClass", "UnityWndClass", os.getpid() + 1, "Game", True, None)
+        monkeypatch.setattr(_win32, "inspect_foreground_window", lambda: fg)
+    elif case == "uipi_behind_hud":
+        uipi_app = _win32.ForegroundWindowInfo(17, 17, "UnityWndClass", "UnityWndClass", os.getpid() + 1, "Game", True, None)
+        monkeypatch.setattr(_win32, "inspect_foreground_window", lambda: own_tk)
+        monkeypatch.setattr(_win32, "inspect_ocr_target", lambda: (uipi_app, (0, 0, 1200, 800)))
+    elif case == "console_fg":
+        con = _win32.ForegroundWindowInfo(
+            17, 17, "CASCADIA_HOSTING_WINDOW_CLASS", "CASCADIA_HOSTING_WINDOW_CLASS", os.getpid() + 1, "PS", False, None,
+        )
+        monkeypatch.setattr(_win32, "inspect_foreground_window", lambda: con)
+    elif case == "console_behind_hud":
+        con = _win32.ForegroundWindowInfo(
+            17, 17, "ConsoleWindowClass", "ConsoleWindowClass", os.getpid() + 1, "cmd", False, None,
+        )
+        monkeypatch.setattr(_win32, "inspect_foreground_window", lambda: own_tk)
+        monkeypatch.setattr(_win32, "inspect_ocr_target", lambda: (con, (0, 0, 1200, 800)))
+    elif case == "desktop_fg":
+        desk = _win32.ForegroundWindowInfo(17, 17, "Progman", "Progman", os.getpid() + 1, "", False, "protected_shell")
+        monkeypatch.setattr(_win32, "inspect_foreground_window", lambda: desk)
+    elif case == "esc_stop":
+        switch.trigger("Esc pressed twice")
+    elif case == "hook_error":
+        monkeypatch.setattr(UserInputMonitor, "start", lambda self: setattr(self, "error", "hook_unavailable"))
+    elif case == "occluded_third_party":
+        monkeypatch.setattr(_win32, "inspect_window_at", lambda x, y: {"hwnd": 999})
+    elif case == "cursor_moved":
+        monkeypatch.setattr("freefall.capture.displays.cursor_position", lambda: (-900, 440))
+    elif case == "window_moved_mid_click":
+        monkeypatch.setattr("freefall.capture.displays.cursor_position", lambda: (-1000, 440))
+        rects = [(-1600, -200, -400, 600), (-1600, -200, -400, 600), (-1500, -100, -300, 700)]
+        monkeypatch.setattr("freefall.capture.displays_win.popup_client_rect", lambda hwnd: rects.pop(0))
+
+    res = popup.run("点击任意区域", live=True, killswitch=switch)
+    assert not res.ok
+    if case.startswith("uipi"):
+        assert res.meta["uipi_blocked"] is True
+    elif case.startswith("console"):
+        assert res.meta["reason"] == "console_window"
+    elif case == "esc_stop":
+        assert res.meta["cancelled"] is True
+    elif case == "occluded_third_party":
+        assert res.meta["reason"] == "occluded"
+    elif case == "cursor_moved":
+        assert res.meta["cancelled"] is True and res.meta["reason"] == "cursor_moved"
+    elif case == "window_moved_mid_click":
+        assert res.meta["cancelled"] is True and res.meta["reason"] == "window_changed"
+    else:
+        assert res.meta["blocked"] is True
+    popup.capture.grab_region.assert_not_called()
+    if case in ("cursor_moved", "window_moved_mid_click"):
+        assert [c.args[0].kind for c in popup.backend.post.call_args_list] == ["mouse_move"]
+    else:
+        popup.backend.post.assert_not_called()
 
 
 @pytest.mark.parametrize("word", ["关闭", "点击"])
