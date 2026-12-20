@@ -903,18 +903,36 @@ def _read_region(image: Image.Image, roi: Rect, tier: str, limit: int) -> list[O
 def image_rect(rect, display, size):
     if rect is None:
         return None
-    sx = size[0] / max(1.0, display.width_pt)
-    sy = size[1] / max(1.0, display.height_pt)
+    width, height = float(size[0]), float(size[1])
+    if width <= 0 or height <= 0:
+        return None
+    sx = width / max(1.0, display.width_pt)
+    sy = height / max(1.0, display.height_pt)
     x1, y1, x2, y2 = rect
-    return ((x1 - display.x) * sx, (y1 - display.y) * sy,
-            (x2 - display.x) * sx, (y2 - display.y) * sy)
+    cx1 = max(0.0, min(width, (x1 - display.x) * sx))
+    cy1 = max(0.0, min(height, (y1 - display.y) * sy))
+    cx2 = max(0.0, min(width, (x2 - display.x) * sx))
+    cy2 = max(0.0, min(height, (y2 - display.y) * sy))
+    if cx2 <= cx1 or cy2 <= cy1:
+        return None
+    return (cx1, cy1, cx2, cy2)
 
 
 def _foreground():
     from ctypes import byref, c_void_p, wintypes
-    from .._win32 import _window_api, get_active_target_window_rect, inspect_foreground_window
+    from .._win32 import (
+        _window_api, get_active_target_window_rect, inspect_foreground_window, inspect_ocr_target,
+    )
 
     info = inspect_foreground_window()
+    if getattr(info, "blocked_reason", None) == "self_process" or getattr(info, "pid", None) == os.getpid():
+        target = inspect_ocr_target()
+        if not target:
+            return None
+        under, rect = target
+        if not under.hwnd or not under.safe or under.uipi_blocked:
+            return None
+        return getattr(under, "root_hwnd", None) or under.hwnd, rect
     if not info.hwnd or not info.safe or info.uipi_blocked:
         return None
     api = _window_api()
@@ -961,8 +979,11 @@ def _capture_prefetch(epoch, ttl_s):
         MSSBackend.close_current_thread_handle()
     if epoch != _prefetch_epoch or target != _foreground():
         return None
-    x1, y1, x2, y2 = map(round, image_rect(rect, display, img.size))
-    focus = max(0, x1), max(0, y1), min(img.width, x2), min(img.height, y2)
+    mapped = image_rect(rect, display, img.size)
+    if mapped is None:
+        return None
+    x1, y1, x2, y2 = map(round, mapped)
+    focus = max(0, min(img.width, x1)), max(0, min(img.height, y1)), max(0, min(img.width, x2)), max(0, min(img.height, y2))
     if focus[2] <= focus[0] or focus[3] <= focus[1]:
         return None
     full = focus == (0, 0, img.width, img.height)
@@ -1176,7 +1197,12 @@ def find_text_on_image(
     focus = full
     if focus_rect is not None:
         x1, y1, x2, y2 = map(round, focus_rect)
-        rect = max(0, x1), max(0, y1), min(img.width, x2), min(img.height, y2)
+        rect = (
+            max(0, min(img.width, x1)),
+            max(0, min(img.height, y1)),
+            max(0, min(img.width, x2)),
+            max(0, min(img.height, y2)),
+        )
         if rect[2] > rect[0] and rect[3] > rect[1]:
             focus = rect
 

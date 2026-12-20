@@ -324,3 +324,142 @@ def test_clear_ignores_cancel_error_and_rejects_offscreen_crop():
     finally:
         guide.destroy()
 
+
+@pytest.mark.parametrize("phrase,label", [
+    ("只给我看看明日", "明日"),
+    ("指给我看看明日方舟", "明日方舟"),
+    ("只给我看 明日方舟", "明日方舟"),
+    ("指给我看一下明日方舟", "明日方舟"),
+    ("请只给我看看明日", "明日"),
+    ("给我指明日方舟", "明日方舟"),
+    ("给我指一下「明日方舟」", "明日方舟"),
+    ("帮我指明日方舟", "明日方舟"),
+    ("帮我指一下那个设置按钮", "设置"),
+    ("引导我看设置", "设置"),
+    ("引导我看看设置", "设置"),
+    ("指一下明日方舟", "明日方舟"),
+])
+def test_guide_homophone_and_colloquial_variants(phrase, label):
+    intent = instant.match(phrase)
+    assert intent is not None and intent.kind == "guide_target" and intent.text == label
+    assert instant.is_complete_fast_command(phrase)
+
+
+def test_guide_variants_do_not_hijack_normal_actions():
+    open_intent = instant.match("打开明日方舟")
+    assert open_intent is not None and open_intent.kind == "open" and open_intent.text == "明日方舟"
+    find_intent = instant.match("查找")
+    assert find_intent is not None and find_intent.kind == "press"
+    for non_guide in ("指南", "指令", "指针", "给我看看屏幕", "只需要设置"):
+        got = instant.match(non_guide)
+        assert got is None or got.kind != "guide_target"
+
+
+@pytest.mark.parametrize("phrase", [
+    "只给我看", "只给我看看", "指给我看看", "指给我看一下", "只给我看一下",
+    "给我指", "给我指一下", "帮我指", "帮我指一下", "引导我看", "引导我看看", "指一下", "请只给我看看",
+])
+def test_guide_homophone_pending_prefixes(phrase):
+    assert instant.match(phrase) is None
+    assert instant.is_pending_verb_prefix(phrase)
+    assert instant.defer_preview(phrase)
+    assert not instant.is_complete_fast_command(phrase)
+
+
+@pytest.mark.parametrize("has_underlying", [True, False])
+def test_guide_skips_own_tk_foreground_and_clamps_roi(screen, monkeypatch, has_underlying):
+    ocr_win.take_prefetched_match.return_value = None
+    display = DisplayGeometry(1, 0, 0, 2560, 1600, 1.0, True)
+    monkeypatch.setattr("freefall.capture.displays.pick_display", lambda index: display)
+    capture = Mock()
+    capture.grab.return_value = Image.new("RGB", (2560, 1600))
+    monkeypatch.setattr("freefall.capture.backends.make_backend", lambda name: capture)
+    own_tk = _win32.ForegroundWindowInfo(90, 90, "TkTopLevel", "TkTopLevel", os.getpid(), "Freefall", False, "self_process")
+    app_info = _win32.ForegroundWindowInfo(202, 202, "UnityWndClass", "UnityWndClass", os.getpid() + 100, "Arknights", False, None)
+    monkeypatch.setattr(_win32, "inspect_foreground_window", lambda: own_tk)
+    monkeypatch.setattr(
+        _win32, "inspect_ocr_target",
+        (lambda: (app_info, (-8, -10, 1200, 1643))) if has_underlying else (lambda: None),
+    )
+    hit = ocr_win.OCRMatch("明日", "明日", 1.0, 500, 300, 80, 30)
+    search = Mock(return_value=NS(status="hit", match=hit))
+    monkeypatch.setattr(ocr_win, "search_text", search)
+    callback = Mock()
+    result = screen.dispatch("screen", "只给我看看明日", guide=True, live=True, on_guide=callback)
+    assert result.ok and callback.called and not result.meta["acted"]
+    kwargs = search.call_args.kwargs
+    if has_underlying:
+        assert kwargs["hwnd"] == 202
+        assert kwargs["focus_rect"] == (0.0, 0.0, 1200.0, 1600.0)
+    else:
+        assert kwargs["hwnd"] == 0
+        assert kwargs["focus_rect"] is None
+
+
+def test_active_target_window_skips_own_pid_tk_and_falls_back(monkeypatch):
+    api = Mock()
+    my_pid = os.getpid()
+    own_tk, app_hwnd = 101, 202
+    pids = {own_tk: my_pid, app_hwnd: my_pid + 50}
+    classes = {own_tk: "TkTopLevel", app_hwnd: "CabinetWClass"}
+    rects = {own_tk: (100, 100, 700, 600), app_hwnd: (-8, -8, 1280, 1643)}
+    api.GetForegroundWindow.return_value = own_tk
+    api.GetAncestor.side_effect = lambda h, _: h
+    api.IsWindowVisible.return_value = True
+    api.IsIconic.return_value = False
+    api.GetWindowLongW.return_value = 0
+
+    def get_pid(h, ptr):
+        ptr._obj.value = pids.get(int(h), 0)
+        return 1
+
+    def get_cls(h, buf, _n):
+        buf.value = classes.get(int(h), "")
+        return len(buf.value)
+
+    def get_rect(h, ptr):
+        l, t, r, b = rects[int(h)]
+        ptr._obj.left, ptr._obj.top, ptr._obj.right, ptr._obj.bottom = l, t, r, b
+        return 1
+
+    api.GetWindowThreadProcessId.side_effect = get_pid
+    api.GetClassNameW.side_effect = get_cls
+    api.GetWindowRect.side_effect = get_rect
+    api.EnumWindows.side_effect = lambda cb, lp: (cb(own_tk, lp) and cb(app_hwnd, lp))
+    monkeypatch.setattr(_win32, "sys", NS(platform="win32"))
+    monkeypatch.setattr(_win32, "ensure_dpi_aware", Mock())
+    monkeypatch.setattr(ctypes, "WinDLL", Mock(return_value=api), raising=False)
+    monkeypatch.setattr(ctypes, "WINFUNCTYPE", lambda *a: lambda fn: fn, raising=False)
+
+    assert _win32._active_target_window() == (app_hwnd, (-8, -8, 1280, 1643))
+
+    api.EnumWindows.side_effect = lambda cb, lp: cb(own_tk, lp)
+    assert _win32._active_target_window() is None
+
+
+def test_image_rect_and_ocr_roi_clamp_bounds(monkeypatch):
+    display = DisplayGeometry(1, 0, 0, 2560, 1600, 1.0, True)
+    assert ocr_win.image_rect((-8, -12, 2568, 1643), display, (2560, 1600)) == (0.0, 0.0, 2560.0, 1600.0)
+    assert ocr_win.image_rect((2000, 1500, 2600, 1643), display, (2560, 1600)) == (2000.0, 1500.0, 2560.0, 1600.0)
+    assert ocr_win.image_rect((2700, 1700, 3000, 2000), display, (2560, 1600)) is None
+    assert ocr_win.image_rect((-500, -400, -10, -20), display, (2560, 1600)) is None
+
+    monkeypatch.setattr(ocr_win, "sys", NS(platform="win32"))
+    monkeypatch.setattr(ocr_win, "_OCR_CACHE", ocr_win.OCRFrameCache())
+    seen_rois = []
+
+    def fake_read(region, roi, tier, limit):
+        seen_rois.append((region.size, roi))
+        return [ocr_win.OCRBox("明日", (10, 10, 60, 30))]
+
+    monkeypatch.setattr(ocr_win, "_read_region", fake_read)
+    img = Image.new("RGB", (320, 180))
+    res = ocr_win.search_text(img, "明日", focus_rect=(-10, -5, 400, 240))
+    assert res.status == "ok" and seen_rois == [((320, 180), (0, 0, 320, 180))]
+
+    own_tk = _win32.ForegroundWindowInfo(90, 90, "TkTopLevel", "TkTopLevel", os.getpid(), "Freefall", False, "self_process")
+    app_info = _win32.ForegroundWindowInfo(303, 303, "Chrome_WidgetWin_1", "Chrome_WidgetWin_1", os.getpid() + 10, "App", False, None)
+    monkeypatch.setattr(_win32, "inspect_foreground_window", lambda: own_tk)
+    monkeypatch.setattr(_win32, "inspect_ocr_target", lambda: (app_info, (0, 0, 1200, 900)))
+    assert ocr_win._foreground() == (303, (0, 0, 1200, 900))
+

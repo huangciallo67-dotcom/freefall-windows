@@ -230,10 +230,41 @@ def defer_preview(text: str) -> bool:
             or word in {"单", "双", "右"} or bool(_CLICK.fullmatch(word)))
 
 
-_GUIDE_TARGET = re.compile(
-    r"^(指给我看|给我指一下|帮我指一下|指一下|引导我(?:双击|右键|点击|点一下|点开|点|打开)"
-    r"|(?:带我|教我)(?:双击|点击|点一下|点|打开))\s*(.*)$"
+_GUIDE_POLITE = re.compile(
+    r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you\s+|could you\s+|"
+    r"(?:你|请|麻烦|能不能|可以|快|立刻|马上|现在|先|直接|去)[，,\s]*)+",
+    re.I,
 )
+_GUIDE_PREFIX_CORE = (
+    r"(?:(?:帮我|帮忙|帮)?[指只纸知直志]给我看(?:一?下|看)?"
+    r"|[给帮]我[指只](?:一?下|一指)?"
+    r"|指一[下指]"
+    r"|(?:引导我|带我|教我)(?:双击|右键|右击|点击|点一下|点开|点|打开|看看|看一下|看))"
+)
+_GUIDE_TARGET = re.compile(rf"^({_GUIDE_PREFIX_CORE})\s*(.*)$")
+_GUIDE_PENDING_RE = re.compile(
+    rf"^(?:{_GUIDE_PREFIX_CORE}|引导我|带我|教我|(?:帮我|帮忙|帮)?[指只纸知直志]给我(?:看)?|[给帮]我[指只])"
+    r"(?:一下|下|一个|个|这个|那个)?$"
+)
+_GUIDE_SHORT_TARGET_RE = re.compile(rf"^(?:{_GUIDE_PREFIX_CORE})\s*[\u3400-\u9fff]$")
+
+
+def _clean_guide_surface(text: str) -> str:
+    """Trim outer courtesy words/particles while preserving 给我/帮我 for guide prefixes."""
+    s = text.strip().replace("’", "'")
+    s = _GUIDE_POLITE.sub("", s)
+    s = re.sub(r"\s+please$", "", s, flags=re.I)
+    s = s.rstrip(" .!。！？，,")
+    s = re.sub(r"(?:吧|啊|呀|哦|哈|呢)$", "", s)
+    return s.rstrip(" .!。！？，,").strip()
+
+
+def is_short_pending_guide_target(text: str) -> bool:
+    """True when a guide prefix is followed by only a single CJK character."""
+    if not isinstance(text, str):
+        return False
+    tail = (split_chinese_chain(text) or [text])[-1]
+    return bool(_GUIDE_SHORT_TARGET_RE.fullmatch(_clean_guide_surface(tail)))
 
 
 def _click_label(label):
@@ -258,14 +289,16 @@ def match(text: str, *, is_final: bool = True,
         return Intent("guide_mode", text="on")
     if re.fullmatch(r"(?:关闭|退出|关掉|取消|停止)引导模式|(?:回到|恢复)操控模式", s):
         return Intent("guide_mode", text="off")
-    if guide := _GUIDE_TARGET.fullmatch(s):
+    if guide := _GUIDE_TARGET.fullmatch(_clean_guide_surface(text)):
         prefix, label = guide.groups()
         quotes = " 《》「」『』“”\"'"
+        label = re.sub(r"^(?:一下|一个|那个|这个|的|\s|[，,：:])+", "", label).strip()
         label = _click_label(label.strip(quotes)).strip(quotes)
-        if not label:
+        if not label or label in _BARE_FILLER_TARGETS:
             return None
         return Intent("guide_target", text=label, count=2 if "双击" in prefix else 1,
-                      button="right" if "右键" in prefix else "left", smart_double="打开" in prefix)
+                      button="right" if ("右键" in prefix or "右击" in prefix) else "left",
+                      smart_double="打开" in prefix)
     if s.startswith("进") and (drive := extract_drive_letter(s.removeprefix("进"))):
         return Intent("open_drive", text=drive)
     if s in _WINDOW_ACTIONS:
@@ -552,7 +585,10 @@ def match(text: str, *, is_final: bool = True,
 
 
 INCOMPLETE_PREFIXES: frozenset[str] = frozenset({
-    "指给我看", "给我指一下", "帮我指一下", "指一下", "引导我", "引导我右键", "引导我点开",
+    "指给我看", "指给我看看", "指给我看一下", "只给我看", "只给我看看", "只给我看一下",
+    "给我指", "给我指一下", "帮我指", "帮我指一下", "指一下", "指一指",
+    "引导我", "引导我右键", "引导我右击", "引导我点开", "引导我看", "引导我看看", "引导我看一下",
+    "带我看", "教我看",
     *(lead + verb for lead in ("引导我", "带我", "教我") for verb in ("点", "点击", "打开", "双击", "点一下")),
     "进入", "退出", "运行", "查找", "关闭", "关掉", "切换", "切换到",
     "切到", "呼出", "键入", "选择", "选中", "选一下", "按下", "单击", "点", "点击", "点一下", "点开", "双击", "右击", "右键", "按一下", "右键点击",
@@ -584,6 +620,9 @@ def _pending_word(text: str) -> bool:
     if not compact_raw:
         return False
     cleaned_compact = _COMMAND_SEPARATORS.sub("", cleaned)
+    guide_compact = _COMMAND_SEPARATORS.sub("", _clean_guide_surface(text))
+    if guide_compact and _GUIDE_PENDING_RE.fullmatch(guide_compact):
+        return True
     if re.fullmatch(r"(?:打开|进入|启动|开启|运行|找(?:一下)?|查找|搜索)(?:[我你他她它]们?|自己)的", cleaned_compact):
         return True
     return any(
@@ -591,7 +630,7 @@ def _pending_word(text: str) -> bool:
             phrase.endswith(filler) and phrase.removesuffix(filler) in INCOMPLETE_PREFIXES
             for filler in _BARE_FILLER_TARGETS
         )
-        for phrase in (compact_raw, cleaned_compact)
+        for phrase in (compact_raw, cleaned_compact, guide_compact)
     )
 
 

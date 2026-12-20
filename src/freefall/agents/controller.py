@@ -1811,18 +1811,24 @@ class TriAgentController:
 
                     opening = live and text_only and (bool(find_label) or (intent is not None and intent.kind == "open"))
                     info = guard.initial
-                    behind_hud = opening and getattr(info, "blocked_reason", None) == "self_process"
+                    behind_hud = (
+                        getattr(info, "blocked_reason", None) == "self_process"
+                        or getattr(info, "pid", None) == os.getpid()
+                    )
                     underlying = find_underlying if find_guard else (inspect_ocr_target() if behind_hud else None)
                     if underlying:
                         info, _ = underlying
-                    window_class = getattr(info, "root_class_name", "")
-                    explorer = (opening and window_class in EXPLORER and getattr(info, "safe", False)
-                                and not info.uipi_blocked)
-                    desktop = opening and window_class in {"Progman", "WorkerW"} and not info.uipi_blocked
-                    target_hwnd = info.root_hwnd if underlying else guard.initial_hwnd
+                    elif behind_hud:
+                        info = None
+                    window_class = getattr(info, "root_class_name", "") if info is not None else ""
+                    explorer = (opening and info is not None and window_class in EXPLORER
+                                and getattr(info, "safe", False) and not info.uipi_blocked)
+                    desktop = (opening and info is not None and window_class in {"Progman", "WorkerW"}
+                               and not info.uipi_blocked)
+                    target_hwnd = info.root_hwnd if underlying else (0 if behind_hud else guard.initial_hwnd)
 
-                    can_remember = (opening and target_hwnd and (desktop or getattr(info, "safe", False))
-                                    and not info.uipi_blocked)
+                    can_remember = (opening and info is not None and target_hwnd
+                                    and (desktop or getattr(info, "safe", False)) and not info.uipi_blocked)
                     mode = "explorer" if explorer else "opening" if opening else None
 
                     def missed_open(*, timed_out=False):
@@ -1877,7 +1883,7 @@ class TriAgentController:
                             width, height = img.width, img.height
                             sx_scale = width / max(1.0, display.width_pt)
                             img_exclude = image_rect(exclude_rect, display, (width, height))
-                            rect = underlying[1] if underlying else get_active_target_window_rect()
+                            rect = underlying[1] if underlying else (None if behind_hud else get_active_target_window_rect())
                             img_focus = image_rect(rect, display, (width, height))
                             emit(f"OCR class={window_class} hwnd={target_hwnd} HUD={behind_hud} "
                                  f"frame={width}x{height} ROI={img_focus} 准备={(time.perf_counter()-search_start)*1000:.1f}ms")

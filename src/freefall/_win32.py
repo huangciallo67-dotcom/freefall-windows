@@ -207,6 +207,8 @@ def _active_target_window() -> tuple[int, tuple[int, int, int, int]] | None:
     ensure_dpi_aware()
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
     user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
@@ -221,31 +223,35 @@ def _active_target_window() -> tuple[int, tuple[int, int, int, int]] | None:
     my_pid = os.getpid()
     skip_classes = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW", "Windows.UI.Core.CoreWindow"}
 
-    def _valid_rect(hwnd: int) -> tuple[int, int, int, int] | None:
-        if not hwnd or not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+    def _valid_rect(hwnd: int) -> tuple[int, tuple[int, int, int, int]] | None:
+        if not hwnd:
             return None
-        pid = wintypes.DWORD(0)
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        if int(pid.value) == my_pid or int(pid.value) <= 4:
+        root = int(user32.GetAncestor(hwnd, _GA_ROOT) or hwnd)
+        if not user32.IsWindowVisible(root) or user32.IsIconic(root):
             return None
+        for handle in (hwnd, root) if root != hwnd else (root,):
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(handle, ctypes.byref(pid))
+            if int(pid.value) == my_pid or int(pid.value) <= 4:
+                return None
         cls_buf = ctypes.create_unicode_buffer(128)
-        user32.GetClassNameW(hwnd, cls_buf, 128)
-        if cls_buf.value in skip_classes or is_overlay_window(user32, hwnd, cls_buf.value):
+        user32.GetClassNameW(root, cls_buf, 128)
+        if cls_buf.value in skip_classes or is_overlay_window(user32, root, cls_buf.value):
             return None
         rect = wintypes.RECT()
-        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        if not user32.GetWindowRect(root, ctypes.byref(rect)):
             return None
         w = rect.right - rect.left
         h = rect.bottom - rect.top
         if w < 240 or h < 160:
             return None
-        return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+        return root, (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
 
     # 1. Foreground window if it isn't Freefall itself
     fg = int(user32.GetForegroundWindow() or 0)
     r = _valid_rect(fg)
     if r is not None:
-        return fg, r
+        return r
 
     # 2. Otherwise walk top-to-bottom z-order for the first visible non-Freefall app window
     found: list[tuple[int, tuple[int, int, int, int]]] = []
@@ -256,7 +262,7 @@ def _active_target_window() -> tuple[int, tuple[int, int, int, int]] | None:
     def _cb(hwnd, _lp):
         vr = _valid_rect(int(hwnd))
         if vr is not None:
-            found.append((int(hwnd), vr))
+            found.append(vr)
             return False
         return True
 
