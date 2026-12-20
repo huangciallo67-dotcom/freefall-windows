@@ -6,7 +6,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 
 from ..clock import SessionClock
-from ..commands import ELEMENT_VERBS, Command
+from ..commands import GUIDE_VERBS, ELEMENT_VERBS, Command
 from ..safety.killswitch import KillSwitch
 from ..types import Frame
 from .events import HeldState, OSEvent, plan_events, release_all
@@ -25,14 +25,17 @@ class ExecResult:
 
 
 class Executor:
-    def __init__(self, backend, clock: SessionClock, killswitch: KillSwitch | None = None, live: bool = False):
+    def __init__(self, backend, clock: SessionClock, killswitch: KillSwitch | None = None, live: bool = False, *, guide_mode: bool = False):
+        self.guide_mode = bool(guide_mode)
         self.backend = backend
         self.clock = clock
         self.killswitch = killswitch or KillSwitch()
-        self.live = live
+        self.live = live and not self.guide_mode
         self.held = HeldState()
 
     async def execute(self, cmd: Command, frame: Frame | None) -> ExecResult:
+        if self.guide_mode and cmd.verb not in GUIDE_VERBS:
+            return ExecResult(cmd, error="guide_mode: physical input is forbidden in guide mode", injected=False)
         res = ExecResult(cmd)
         if cmd.verb in ELEMENT_VERBS:
             # Only a client that sent the element table can act on its ids.
@@ -101,6 +104,8 @@ class Executor:
             prev = ev
 
     def release_all(self) -> list[OSEvent]:
+        if self.guide_mode:
+            return []
         evs = release_all(self.held)
         for ev in evs:
             try:

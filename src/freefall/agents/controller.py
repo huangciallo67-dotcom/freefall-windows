@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .. import instant
+from ..guide_overlay import GuideAnnotation
 from ..app_index import resolve_app_target
 from ..config import Config, load_config
 from ..providers import chatgpt
@@ -181,7 +182,7 @@ def _popup_target(kind, rect):
     return match.center, {"score": match.score, "bbox": match.bbox}
 
 
-async def _run_popup(kind, guard, live, exclude_rect, result, aborted):
+async def _run_popup(kind, guard, live, exclude_rect, result, aborted, annotate=None):
     from .._win32 import inspect_window_at
     from ..act.backend import make_input_backend
     from ..act.executor import Executor
@@ -237,6 +238,10 @@ async def _run_popup(kind, guard, live, exclude_rect, result, aborted):
     x, y = point
     if exclude_rect and exclude_rect[0] <= x < exclude_rect[2] and exclude_rect[1] <= y < exclude_rect[3]:
         return result(False, "目标被 Freefall 遮挡，未点击", blocked=True, reason="occluded")
+    if annotate:
+        edge = kind == "popup_edge"
+        bbox = (x-24, y-24, x+24, y+24) if edge else meta["bbox"]
+        return annotate(bbox, "边缘空白处" if edge else "关闭图标", meta=meta)
     target = inspect_window_at(x, y)
     if target.get("uipi_blocked"):
         return result(False, "UIPI 拦截了点击", uipi_blocked=True)
@@ -456,6 +461,7 @@ def list_visible_windows() -> list[tuple[int, str]]:
     EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     user32.EnumWindows.argtypes = [EnumWindowsProc, wintypes.LPARAM]
     user32.EnumWindows.restype = wintypes.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     user32.IsWindowVisible.argtypes = [wintypes.HWND]
     user32.IsWindowVisible.restype = wintypes.BOOL
     user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
@@ -467,6 +473,10 @@ def list_visible_windows() -> list[tuple[int, str]]:
 
     def _cb(hwnd, _lparam):
         if not user32.IsWindowVisible(hwnd):
+            return True
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == os.getpid():
             return True
         length = user32.GetWindowTextLengthW(hwnd)
         if length <= 0 or is_overlay_window(user32, hwnd):
@@ -667,7 +677,7 @@ def open_windows_target(name: str) -> tuple[bool, str]:
 
 # ------------------------------------------------------------------ Routing
 _SCREEN_PATTERNS = re.compile(
-    r"(关闭|关掉|退出当前窗口|最小化|最大化|缩小窗口|放大窗口|进入|选中|打开|启动|开启|切到|切换到|点击|点一下|帮我点|双击|右键|滚屏|向下滚|向上滚|往下滚|往上滚|滚动|截屏|看屏幕|屏幕上|"
+    r"(指给我看|引导我|引导模式|指一下|带我点|教我点|关闭|关掉|退出当前窗口|最小化|最大化|缩小窗口|放大窗口|进入|选中|打开|启动|开启|切到|切换到|点击|点一下|帮我点|双击|右键|滚屏|向下滚|向上滚|往下滚|往上滚|滚动|截屏|看屏幕|屏幕上|"
     r"回到桌面|返回桌面|显示桌面|放大|缩小|静音|音量|下一个标签|上一个标签|刷新|"
     r"click|scroll|double click|drag|press\s+\w+|open\s+)",
     re.IGNORECASE,
@@ -1087,8 +1097,33 @@ class TriAgentController:
         self.memory.clear()
         cancel_prefetch()
 
+    def _annotate(self, on_guide, bbox, label, action="click", meta=None):
+        verb = {"click": "点击", "double_click": "双击", "right_click": "右键点击"}[action]
+        hint = f"{verb}「{label}」"
+        ann = GuideAnnotation(tuple(bbox), hint, self.config.guide_duration_s, action=action)
+        if on_guide:
+            on_guide(ann)
+        data = dict(meta or {})
+        x = data.setdefault("x", (bbox[0] + bbox[2]) // 2)
+        y = data.setdefault("y", (bbox[1] + bbox[3]) // 2)
+        return AgentResult("screen", True, channel="guide-overlay", model="windows-ocr (zh-CN)",
+                           output=f"[引导] {hint} @ ({x}, {y})",
+                           meta={**data, "guide": True, "acted": False, "bbox": ann.bbox,
+                                 "hint": hint, "duration_s": ann.duration_s})
+
+    @staticmethod
+    def _guide_only():
+        return AgentResult("screen", True, channel="guide-only", model="instant",
+                           output="[引导] 只指路，请手动操作，或说“指给我看”加屏幕上的文字。",
+                           meta={"guide": True, "acted": False, "blocked_by_guide": True})
+
     async def _run_text(self, task, epoch, live, switch, voice_cancelled, exclude_rect, drive=None,
-                        directory=None, on_log=None, find_target=None):
+                        directory=None, on_log=None, find_target=None, *, guide=False, on_guide=None):
+        guide = guide or self.config.mode == "guide"
+        if guide:
+            live = False
+            if drive or directory:
+                return self._guide_only()
         import httpx
         from ..act.interrupt import UserInputMonitor
         from ..capture.ocr_win import invalidate_cache
@@ -1128,7 +1163,8 @@ class TriAgentController:
                                model="windows-ocr" if local else planner.model_name(), ok=ok,
                                output=message if ok else "", error=None if ok else message,
                                duration_sec=round(time.monotonic() - started, 3),
-                               meta={"status": status, "steps": len(actions), **meta})
+                               meta={"status": status, "steps": len(actions), **meta,
+                                     **({"guide": True, "acted": False} if guide else {})})
 
         def remember_find_miss(*, timed_out=False):
             if stopped():
@@ -1249,6 +1285,8 @@ class TriAgentController:
                     if local_find:
                         self.memory.clear(epoch=epoch)
                     return finish("pending", f"未找到唯一的「{goal}」（命中{len(matches)}处），未继续点击。")
+                if guide:
+                    return self._annotate(on_guide, matches[0].bbox, matches[0].text, "double_click")
                 # Keep the verified window identity and replace only the OCR candidates.
                 candidate_view = replace(view, boxes=tuple(matches))
                 await planner.act({"action": "double_click_id", "id": 1},
@@ -1270,6 +1308,11 @@ class TriAgentController:
                 goal = action.get("active_goal") or goal
                 if kind == "done" or action.get("active_goal") == "done":
                     return finish("done", action.get("reason") or "目标已完成。")
+                if guide:
+                    if kind not in {"click_id", "double_click_id"}:
+                        return self._guide_only()
+                    box = view.boxes[action["id"] - 1]
+                    return self._annotate(on_guide, box.bbox, box.text, kind.removesuffix("_id"))
                 if not live:
                     return finish("preview", f"[演练] {kind} {action.get('reason', '')}", action=kind)
                 signature = (kind, action[planner.FIELDS[kind]], view)
@@ -1324,19 +1367,23 @@ class TriAgentController:
         exclude_rect: tuple[float, float, float, float] | None = None,
         ocr_wait_s: float = 0.0,
         voice_cancelled: Callable[[], bool] | None = None,
+        guide: bool = False,
+        on_guide: Callable[[GuideAnnotation], None] | None = None,
     ) -> AgentResult:
         """Run local commands before text planning or explicitly selected vision.
 
         Positive ocr_wait_s replaces the default fast budget with a polling deadline.
         """
+        guide = bool(guide or self.config.mode == "guide")
+        live = live and not guide
         epoch = self.memory.begin()
         pending = self.memory.pending_open
         try:
             result = await self._route_screen(
                 task, epoch=epoch, live=live, provider_spec=provider_spec, decider_spec=decider_spec,
                 max_turns=max_turns, on_log=on_log, killswitch=killswitch, exclude_rect=exclude_rect,
-                ocr_wait_s=ocr_wait_s, voice_cancelled=voice_cancelled)
-            if result.ok and live and result.channel.startswith("instant-"):
+                ocr_wait_s=ocr_wait_s, voice_cancelled=voice_cancelled, guide=guide, on_guide=on_guide)
+            if result.ok and live and not result.meta.get("guide") and result.channel.startswith("instant-"):
                 intent = instant.match(task)
                 if pending and self.memory.current(epoch) and self.memory.pending_open == pending and intent:
                     detail = result.meta.get("detail", "")
@@ -1359,7 +1406,8 @@ class TriAgentController:
                 self.memory.clear(epoch=epoch)
 
     async def _route_screen(self, task, *, epoch, live, provider_spec, decider_spec, max_turns,
-                            on_log, killswitch, exclude_rect, ocr_wait_s, voice_cancelled):
+                            on_log, killswitch, exclude_rect, ocr_wait_s, voice_cancelled,
+                            guide: bool = False, on_guide: Callable[[GuideAnnotation], None] | None = None):
         from ..act.backend import make_input_backend
         from ..act.executor import Executor
         from ..act.interrupt import UserInputMonitor
@@ -1400,9 +1448,20 @@ class TriAgentController:
             return AgentResult(target="screen", ok=False, channel="instant-local", model="instant",
                                error=f"已中止 [{reason}]", meta={"cancelled": True, "reason": reason})
 
+        effective_guide = bool(guide or self.config.mode == "guide")
+        intent = instant.match(task, is_final=True)
+        step_guide = effective_guide or bool(intent and intent.kind == "guide_target")
+        if intent and intent.kind == "guide_mode":
+            return AgentResult("screen", True, channel="guide-mode", model="instant",
+                               output="已开启引导模式，只指路" if intent.text == "on" else "已关闭引导模式",
+                               meta={"instant": True, "guide_mode": intent.text, "acted": False})
+
         # ---- Fast Path 0: Multi-step Chinese chain ("打开明日方舟，等5秒，点击开始游戏，然后点开始唤醒") ----
         chain_steps = instant.split_chinese_chain(task)
         if chain_steps is not None:
+            step_guide = step_guide or any(
+                (part_intent := instant.match(part)) and part_intent.kind in {"guide_mode", "guide_target"}
+                for part in chain_steps)
             if any(instant.is_session_cancel(part) or is_stop_voice_command(part)
                    or ((step := instant.match(part)) and step.kind == "stop")
                    for part in chain_steps):
@@ -1429,7 +1488,7 @@ class TriAgentController:
                 emit(f"▶ 步骤 {idx}/{len(chain_steps)}：{step_text}")
                 step_res = await self.run_screen_task(
                     step_text,
-                    live=live,
+                    live=live and not step_guide, guide=step_guide, on_guide=on_guide,
                     provider_spec=provider_spec,
                     decider_spec=decider_spec,
                     max_turns=max_turns,
@@ -1471,12 +1530,11 @@ class TriAgentController:
                 model=f"chain ({len(chain_steps)} steps)",
                 output="\n".join(step_outputs),
                 duration_sec=round(time.perf_counter() - started, 2),
-                meta={"chain": True, "steps": len(chain_steps)},
+                meta={"chain": True, "steps": len(chain_steps),
+                      **({"guide": True, "acted": False} if step_guide else {})},
             )
 
         # ---- Fast Path 1: 1ms local instant command (open app/shortcut/scroll/keys/click_text/wait) ----
-        intent = instant.match(task, is_final=True)
-
         # Polite variants of 点一下 retain the generic parser's final-only semantics.
         if sys.platform == "win32" and instant._clean(task) == "点一下":
             intent = instant.Intent("popup_edge")
@@ -1494,6 +1552,8 @@ class TriAgentController:
         search_start = None
 
         def local_result(ok, message, **meta):
+            if step_guide:
+                meta.update(guide=True, acted=False)
             if meta.get("ocr") and search_start is not None:
                 meta["ocr_ms"] = (time.perf_counter() - search_start) * 1000
             reason = "uipi_blocked" if meta.get("uipi_blocked") else meta.get("reason")
@@ -1522,6 +1582,12 @@ class TriAgentController:
             if killswitch is not None:
                 killswitch.trigger("紧急停止")
             return aborted()
+        if step_guide:
+            live = False
+            if intent and intent.kind in {"guide_target", "open", "bare_label"}:
+                intent = replace(intent, kind="click_text", smart_double=intent.smart_double or intent.kind == "open")
+            if intent and intent.kind not in {"click_text", "popup_close", "popup_edge"}:
+                return self._guide_only()
         if instant.reject_pointer_phrase(task):
             return local_result(False, "未执行，请确认指令", ocr=False)
 
@@ -1534,7 +1600,8 @@ class TriAgentController:
                     monitor.start()
                     if monitor.error:
                         return local_result(False, "Esc×2 急停监听不可用，已阻止操作", blocked=True)
-                return await _run_popup(intent.kind, guard, live, exclude_rect, local_result, aborted)
+                return await _run_popup(intent.kind, guard, live, exclude_rect, local_result, aborted,
+                                        partial(self._annotate, on_guide) if step_guide else None)
             except InterruptedError:
                 return aborted()
             except Exception as exc:
@@ -1588,11 +1655,11 @@ class TriAgentController:
 
         async def slow(drive=None):
             return await self._run_text(task, epoch, live, killswitch or KillSwitch(), voice_cancelled,
-                                        exclude_rect, drive, on_log=emit)
+                                        exclude_rect, drive, on_log=emit, guide=step_guide, on_guide=on_guide)
 
         drive = intent.text if intent and intent.kind == "open_drive" else (
             instant.extract_drive_letter(intent.text) if smart else None)
-        if drive:
+        if drive and not step_guide:
             if self.memory.active_goal:
                 return await slow(drive)
             return local_result(*_open_drive(drive, live))
@@ -1640,7 +1707,7 @@ class TriAgentController:
             if self.classify_target(task) != "screen":
                 return local_result(False, "没有可继续的屏幕目标，请明确要执行的屏幕操作。", incomplete=True)
             return await slow()
-        find_label = instant.explorer_find_label(task) if text_only and live else ""
+        find_label = instant.explorer_find_label(task) if text_only and (live or (step_guide and not intent)) else ""
         find_guard = find_underlying = None
         if find_label and find_label.casefold() not in _COMMON_WIN_FOLDERS:
             from .._win32 import inspect_ocr_target
@@ -1654,13 +1721,16 @@ class TriAgentController:
                     info, _ = find_underlying
             if getattr(info, "root_class_name", "") in EXPLORER:
                 return await self._run_text(task, epoch, live, find_guard.switch, voice_cancelled,
-                                            exclude_rect, on_log=emit, find_target=(find_label, info, find_underlying))
-        elif text_only and instant.needs_text_plan(task) and (not intent or intent.kind in {"click_text", "open"}):
+                                            exclude_rect, on_log=emit, find_target=(find_label, info, find_underlying),
+                                            guide=step_guide, on_guide=on_guide)
+        elif text_only and not step_guide and instant.needs_text_plan(task) and (not intent or intent.kind in {"click_text", "open"}):
             return await slow()
 
         # Literal finds outside Explorer share the opening scan, without activating a hit.
         bare_label: str | None = find_label or None
-        if not bare_label and intent is None and sys.platform == "win32":
+        if step_guide and not intent and not bare_label and instant.needs_text_plan(task):
+            return await slow()
+        if not bare_label and intent is None and (sys.platform == "win32" or step_guide):
             from ..capture.ocr_win import SINGLE_CHAR_WHITELIST
             cleaned = instant._clean(task).strip("《》「」『』\"'")
             if len(cleaned) == 1 and cleaned not in SINGLE_CHAR_WHITELIST:
@@ -1708,7 +1778,7 @@ class TriAgentController:
                 click_count = intent.count if (intent is not None and intent.kind == "click_text") else 1
                 assert target_label is not None
                 labels = []
-                if smart:
+                if smart and not step_guide:
                     match = resolve_app_target(target_label)
                     if match:
                         if intent.smart_double and match.path and os.path.isfile(match.path):
@@ -1720,7 +1790,7 @@ class TriAgentController:
                 if intent and intent.kind == "open" and instant._clean(task).endswith("文件夹"):
                     labels.append(target_label + "文件夹")
                 labels = list(dict.fromkeys(labels))
-                if sys.platform == "win32":
+                if sys.platform == "win32" or step_guide:
                     from .._win32 import get_active_target_window_rect, inspect_ocr_target
                     from ..capture.ocr_win import (
                         SINGLE_CHAR_WHITELIST, compute_frame_hash, image_rect, search_text,
@@ -1733,7 +1803,8 @@ class TriAgentController:
                     cancelled = threading.Event()
 
                     guard = find_guard or _ClickGuard(killswitch or KillSwitch(), voice_cancelled)
-                    executor = Executor(make_input_backend(live=live), SessionClock(), guard.switch, live=live)
+                    executor = None if step_guide else Executor(
+                        make_input_backend(live=live), SessionClock(), guard.switch, live=live)
 
                     opening = live and text_only and (bool(find_label) or (intent is not None and intent.kind == "open"))
                     info = guard.initial
@@ -1887,6 +1958,15 @@ class TriAgentController:
                                 "ocr_ms": (time.perf_counter() - search_start) * 1000, "click_ms": 0.0,
                                 "tier": getattr(hit, "tier", ""), "cache_hit": getattr(hit, "cache_hit", False),
                             }
+                            if step_guide:
+                                dx = display.width_pt / max(1, width)
+                                dy = display.height_pt / max(1, height)
+                                l, t, r, b = hit.bbox
+                                bbox = (round(display.x + l*dx), round(display.y + t*dy),
+                                        round(display.x + r*dx), round(display.y + b*dy))
+                                action = ("right_click" if click_button == "right" else
+                                          "double_click" if click_count == 2 or smart else "click")
+                                return self._annotate(on_guide, bbox, hit.matched_text, action, meta)
                             if not live:
                                 return AgentResult(
                                     target="screen",
@@ -1949,6 +2029,9 @@ class TriAgentController:
                                 duration_sec=round(time.perf_counter() - started, 3),
                                 meta={**meta, "clicks": click_count},
                             )
+                        if step_guide:
+                            return local_result(False, "本地 OCR 暂不可用" if ocr_failed else
+                                                f"未找到「{target_label}」，请确认目标在屏幕上。", ocr=True, status="miss")
                         if not ocr_failed and (pending_result := missed_open()):
                             return pending_result
                         if text_only and intent and intent.kind == "click_text":
@@ -1959,7 +2042,8 @@ class TriAgentController:
                     finally:
                         cancelled.set()
                         pool.shutdown(wait=False, cancel_futures=True)
-                        executor.release_all()
+                        if executor is not None:
+                            executor.release_all()
                         if timing:
                             # A timed-out native call can still finish on its detached worker.
                             timing = timing.copy()
@@ -2016,7 +2100,7 @@ class TriAgentController:
                 finally:
                     executor.release_all()
 
-        if text_only:
+        if step_guide or text_only:
             return await slow()
 
         # Legacy vision is opt-in via an explicit provider on Windows.
@@ -2175,8 +2259,13 @@ class TriAgentController:
         exclude_rect: tuple[float, float, float, float] | None = None,
         ocr_wait_s: float = 0.0,
         voice_cancelled: Callable[[], bool] | None = None,
+        guide: bool = False,
+        on_guide: Callable[[GuideAnnotation], None] | None = None,
     ) -> AgentResult:
         chosen = self.classify_target(prompt) if target == "auto" else target.lower()
+        intent = instant.match(prompt)
+        if guide or self.config.mode == "guide" or (intent and intent.kind in {"guide_mode", "guide_target"}):
+            chosen = "screen"
         if chosen == "codex":
             return self.run_codex(prompt, cwd=cwd, sandbox=sandbox)
         if chosen == "deepseek":
@@ -2187,7 +2276,7 @@ class TriAgentController:
             return asyncio.run(
                 self.run_screen_task(
                     prompt,
-                    live=live,
+                    live=live, guide=guide, on_guide=on_guide,
                     on_log=on_log,
                     killswitch=killswitch,
                     exclude_rect=exclude_rect,

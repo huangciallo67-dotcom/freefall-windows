@@ -29,6 +29,7 @@ from .agents.controller import (
     set_windows_clipboard,
 )
 from .config import load_config
+from .guide_overlay import GuideOverlay
 from .capture.ocr_win import cancel_prefetch, prefetch_active_window_ocr
 from .instant import is_complete_fast_command, is_session_cancel
 from .safety.killswitch import KillSwitch
@@ -127,7 +128,7 @@ class FreefallWindowsApp:
     EXPANDED_W = 1040
     EXPANDED_H = 600
 
-    def __init__(self, workspace: str | None = None, *, enable_hotkey: bool = True) -> None:
+    def __init__(self, workspace: str | None = None, *, enable_hotkey: bool = True, guide: bool = False) -> None:
         ensure_dpi_aware()
         import tkinter as tk
         from tkinter import filedialog, messagebox, scrolledtext
@@ -170,7 +171,11 @@ class FreefallWindowsApp:
 
         # Default to Live desktop control so "打开明日方舟" works on the first voice command!
         self.target_var = tk.StringVar(value="screen")
-        self.screen_live_var = tk.BooleanVar(value=True)
+        self.guide_mode_var = tk.BooleanVar(value=bool(guide or self.cfg.mode == "guide"))
+        self.guide_overlay = GuideOverlay(self.root, default_duration_s=self.cfg.guide_duration_s)
+        self._guide_generation = 0
+        self.root.bind("<Escape>", self._clear_guide)
+        self.screen_live_var = tk.BooleanVar(value=self.cfg.mode != "dry-run")
         self.voice_autosend_var = tk.BooleanVar(value=True)
         self.continuous_voice_var = tk.BooleanVar(value=False)
         self.codex_sandbox_var = tk.StringVar(value="read-only")
@@ -398,6 +403,11 @@ class FreefallWindowsApp:
             font=("Microsoft YaHei UI", 8),
         )
         self.live_chk.pack(side="left", padx=(0, 8))
+        self.live_chk.configure(state="disabled" if self.guide_mode_var.get() else "normal")
+        tk.Checkbutton(strip, text="🧭 引导模式(只指路)", variable=self.guide_mode_var,
+                       command=self._on_toggle_guide, bg=BG, fg=ACCENT, selectcolor=PANEL,
+                       activebackground=BG, activeforeground=FG,
+                       font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(0, 8))
 
         tk.Checkbutton(
             strip,
@@ -708,8 +718,23 @@ class FreefallWindowsApp:
         self._cancel_rearm()
         self._start_voice_listen(continuous=self.continuous_voice_var.get(), silent_cue=False)
 
+    def _clear_guide(self, event=None) -> None:
+        self._guide_generation += 1
+        self.guide_overlay.clear()
+
+    def _on_toggle_guide(self) -> None:
+        enabled = self.guide_mode_var.get()
+        self._clear_guide()
+        if enabled and self.killswitch is not None:
+            self.killswitch.trigger("引导模式已开启")
+        if not enabled and self.cfg.mode == "guide":
+            self.cfg.mode = "act"  # session override only
+        self.live_chk.configure(state="disabled" if enabled else "normal")
+        self._set_toast("🧭 引导模式，只指路" if enabled else "已关闭引导模式", ACCENT)
+
     def _on_voice_escape(self) -> None:
         # Hook thread: signal immediately, leave Tk operations to the UI queue.
+        self.ui_queue.put(("guide_clear", None))
         self.controller.memory.clear()
         if self._voice_listening or self.killswitch is not None:
             self._voice_generation += 1
@@ -765,7 +790,7 @@ class FreefallWindowsApp:
                     early_stop_silence_s=DEFAULT_EARLY_STOP_SILENCE_S,
                     max_record_s=16.0,
                     on_level=_on_level,
-                    on_speech_start=lambda: prefetch_active_window_ocr(
+                    on_speech_start=lambda: not self.guide_overlay.visible and prefetch_active_window_ocr(
                         cancelled=lambda: generation != self._voice_generation),
                     on_interim=_on_interim,
                     fast_command_matcher=is_complete_fast_command,
@@ -854,6 +879,7 @@ class FreefallWindowsApp:
                 self._append_log(f"[语音] {err}\n", "warn")
 
     def _emergency_stop(self) -> None:
+        self._clear_guide()
         self._voice_generation += 1
         self.controller.cancel_session()
         self._cancel_rearm()
@@ -875,6 +901,7 @@ class FreefallWindowsApp:
             self._set_toast("🛑 已停止语音监听并清空队列", MUTED)
 
     def _submit(self) -> None:
+        self._clear_guide()
         prompt = self.prompt_entry.get().strip()
         if not prompt:
             return
@@ -899,6 +926,7 @@ class FreefallWindowsApp:
         self._start_task(chosen, prompt)
 
     def _start_task(self, chosen: str, prompt: str) -> None:
+        self._clear_guide()
         self._cancel_rearm()
         self.running = True
         q_suffix = f"(队列+{len(self.task_queue)})" if self.task_queue else ""
@@ -908,7 +936,10 @@ class FreefallWindowsApp:
         stamp = time.strftime("%H:%M:%S")
         self._append_log(f"[{stamp}] >>> [{chosen}] {prompt}\n", "accent")
 
-        ks = KillSwitch() if chosen == "screen" else None
+        guide = self.guide_mode_var.get()
+        guide_generation = self._guide_generation
+        live = self.screen_live_var.get() and not guide
+        ks = KillSwitch() if chosen == "screen" or guide else None
         self.killswitch = ks
         generation = self._voice_generation
         try:
@@ -920,16 +951,20 @@ class FreefallWindowsApp:
         except Exception:
             exclude_rect = None
 
+        cwd = self.codex_cwd_var.get().strip() or self.workspace
+        sandbox = self.codex_sandbox_var.get()
+        model = self.ds_model_var.get()
+        auto_send = self.agy_autosend_var.get()
+
         def _worker() -> None:
             try:
                 res = self.controller.dispatch(
                     chosen,
                     prompt,
-                    cwd=self.codex_cwd_var.get().strip() or self.workspace,
-                    sandbox=self.codex_sandbox_var.get(),
-                    deepseek_model=self.ds_model_var.get(),
-                    live=self.screen_live_var.get(),
-                    auto_send_agy_ui=self.agy_autosend_var.get(),
+                    cwd=cwd, sandbox=sandbox, deepseek_model=model,
+                    live=live, guide=guide,
+                    on_guide=lambda ann: self.ui_queue.put(("guide_show", ann, guide_generation)),
+                    auto_send_agy_ui=auto_send,
                     on_log=lambda line: self.ui_queue.put(("log", (f"  | {line}\n", "meta"))),
                     killswitch=ks,
                     voice_cancelled=lambda: generation != self._voice_generation,
@@ -973,7 +1008,15 @@ class FreefallWindowsApp:
                     latest_interim = (str(payload[0]), bool(payload[1]), float(payload[2]))
                     continue
                 payload = item[1] if len(item) >= 2 else None
-                if kind == "hotkey_voice":
+                if kind == "guide_show":
+                    if len(item) == 2 or item[2] == self._guide_generation:
+                        try:
+                            self.guide_overlay.show(payload)
+                        except (OSError, ValueError, self.tk.TclError) as exc:
+                            self._append_log(f"引导框显示失败：{exc}\n", "err")
+                elif kind == "guide_clear":
+                    self._clear_guide()
+                elif kind == "hotkey_voice":
                     self._voice_input()
                 elif kind == "voice_ready":
                     ok, backend = payload
@@ -1017,6 +1060,9 @@ class FreefallWindowsApp:
         except queue.Empty:
             pass
 
+        # Read key state without consuming Esc or replacing the double-Esc hook.
+        if self.guide_overlay.visible and sys.platform == "win32" and ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000:
+            self._clear_guide()
         if (self._voice_monitor is not None and not self._voice_listening
                 and not self.running and not self.continuous_voice_var.get()
                 and not self.controller.memory.snapshot()):
@@ -1069,6 +1115,10 @@ class FreefallWindowsApp:
             OK if res.ok else ERR,
         )
         header = f"[{'成功' if res.ok else '失败'} | {res.target} | {res.model or res.channel} | {badge}]\n"
+        mode = res.meta.get("guide_mode")
+        if mode in {"on", "off"} and not was_stopped:
+            self.guide_mode_var.set(mode == "on")
+            self._on_toggle_guide()
         self._append_log(header, "ok" if res.ok else "err")
         if res.output:
             self._append_log(res.output.rstrip() + "\n", "")
@@ -1079,7 +1129,7 @@ class FreefallWindowsApp:
         if not self.expanded and res.target in ("codex", "deepseek") and len(res.output or "") > 60:
             self._toggle_expand()
         # One-click UAC elevation prompt when Windows UIPI blocked clicking an elevated game/app
-        if not res.ok and res.meta.get("uipi_blocked") and not self.is_admin:
+        if not res.ok and not res.meta.get("guide") and res.meta.get("uipi_blocked") and not self.is_admin:
             self.task_queue.clear()
             self.continuous_voice_var.set(False)
             win_title = res.meta.get("target_window") or "目标游戏窗口"
@@ -1136,6 +1186,7 @@ class FreefallWindowsApp:
         self._append_log("[MCP 配置已复制]\n" + snippet + "\n", "ok")
 
     def _on_close(self) -> None:
+        self.guide_overlay.destroy()
         self._voice_generation += 1
         self.controller.cancel_session()
         monitor, self._voice_monitor = self._voice_monitor, None
@@ -1156,11 +1207,11 @@ class FreefallWindowsApp:
         return 0
 
 
-def main(workspace: str | None = None) -> int:
+def main(workspace: str | None = None, *, guide: bool = False) -> int:
     if sys.platform != "win32":
         print("freefall win is designed for Windows.", file=sys.stderr)
         return 2
-    app = FreefallWindowsApp(workspace=workspace)
+    app = FreefallWindowsApp(workspace=workspace, guide=guide)
     return app.run()
 
 

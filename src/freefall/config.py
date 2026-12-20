@@ -178,6 +178,9 @@ class Config:
     key_envs: dict[str, list[str]] = field(default_factory=lambda: {k: list(v) for k, v in DEFAULT_KEY_ENVS.items()})
     base_urls: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_BASE_URLS))
 
+    mode: str = "act"
+    guide_duration_s: float = 4.0
+
     # ---- secrets (never stored, read from env at call time) ----
     @staticmethod
     def _env_lookup(name: str) -> tuple[str | None, str | None]:
@@ -284,6 +287,12 @@ def _checked(key: str, current: Any, value: Any) -> Any:
         return value
     if not ok:
         raise ValueError(f"config {key!r} must be {expected}, got {value!r}")
+    if key == "mode":
+        value = value.lower()
+        if value not in {"act", "dry-run", "live", "guide"}:
+            raise ValueError(f"invalid mode {value!r}")
+    if key == "guide_duration_s" and not 0 < value < float("inf"):
+        raise ValueError("guide_duration_s must be positive and finite")
     return value
 
 
@@ -318,7 +327,8 @@ class ConfigError(ValueError):
 
 def _untrusted(data: dict[str, Any]) -> dict[str, Any]:
     """Drop keys a working-directory config may not set, and say which."""
-    dropped = [k for k in data if str(k).replace("-", "_") in CWD_CONFIG_UNTRUSTED]
+    dropped = [k for k in data if str(k).replace("-", "_") in CWD_CONFIG_UNTRUSTED
+               or (k == "mode" and str(data[k]).lower() == "live")]
     if dropped:
         print(f"warning: ignoring {', '.join(dropped)} from ./freefall.toml (a working-directory "
               "config may not change keys, endpoints or safety checks; use the user config or --config)",
@@ -344,7 +354,8 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
     for f in fields(cfg):
         raw = os.environ.get(f"FREEFALL_{f.name.upper()}")
         if raw is not None and not isinstance(getattr(cfg, f.name), dict):
-            setattr(cfg, f.name, _coerce(getattr(cfg, f.name), raw))
+            current = getattr(cfg, f.name)
+            setattr(cfg, f.name, _checked(f.name, current, _coerce(current, raw)))
     for env, name in FREEFALL_ENVS.items():
         if os.environ.get(env):
             setattr(cfg, name, _coerce(getattr(cfg, name), os.environ[env]))

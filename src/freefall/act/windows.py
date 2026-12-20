@@ -138,7 +138,12 @@ BUTTON_UP = {"left": MOUSEEVENTF_LEFTUP, "right": MOUSEEVENTF_RIGHTUP, "middle":
 class WindowsBackend:
     name = "sendinput"
 
-    def __init__(self) -> None:
+    guide_mode = False
+
+    def __init__(self, *, guide_mode: bool = False) -> None:
+        self.guide_mode = bool(guide_mode)
+        if self.guide_mode:
+            return
         ensure_dpi_aware()
         self.invalidates_on_release = True
         self.killswitch = None
@@ -146,7 +151,12 @@ class WindowsBackend:
         self._user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
         self._user32.SendInput.restype = wintypes.UINT
 
+    def _require_input(self) -> None:
+        if self.guide_mode:
+            raise PermissionError("guide_mode: physical input is forbidden in guide mode")
+
     def _dispatch(self, inputs: list[INPUT]) -> None:
+        self._require_input()
         if not inputs:
             return
         array = (INPUT * len(inputs))(*inputs)
@@ -181,6 +191,7 @@ class WindowsBackend:
 
     def safe_back(self) -> None:
         """One SendInput batch. Both halves carry OUR_TAG, never mute the physical Esc hook."""
+        self._require_input()
         vk = VK_NAMES["escape"]
         down, up = self._vk_inputs(vk, False), self._vk_inputs(vk, True)
         if self.killswitch is not None and self.killswitch.stopped:
@@ -193,6 +204,7 @@ class WindowsBackend:
             raise
 
     def post(self, e: OSEvent) -> None:
+        self._require_input()
         if e.kind == "sleep":
             time.sleep(e.ms / 1000.0)
             return

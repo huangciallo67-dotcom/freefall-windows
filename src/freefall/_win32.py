@@ -79,6 +79,9 @@ def inspect_window_at(x: float, y: float) -> dict[str, Any]:
     pid = wintypes.DWORD(0)
     user32.GetWindowThreadProcessId(root, ctypes.byref(pid))
     info["pid"] = int(pid.value)
+    if pid.value == os.getpid():
+        info["self_window"] = True
+        info["overlay"] = True
 
     length = user32.GetWindowTextLengthW(root)
     if length > 0:
@@ -177,6 +180,9 @@ def get_active_target_window_rect() -> tuple[int, int, int, int] | None:
 
 def is_overlay_window(api, hwnd, class_name=None):
     """Exclude pass-through layers and non-activating popups, not ordinary topmost apps."""
+    from .guide_overlay import is_guide_overlay_hwnd
+    if is_guide_overlay_hwnd(int(hwnd or 0)):
+        return True
     if class_name is None:
         api.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
         class_name = _class_name(api, hwnd)

@@ -484,11 +484,13 @@ async def _run_async(args, cfg: Config) -> int:
     from .tasks import TaskStore
     from .telemetry import Telemetry
 
-    live = bool(args.live)
+    guide = bool(getattr(args, "guide", False) or (cfg.mode == "guide" and not args.live))
+    live = bool(args.live and not guide)
     clock = SessionClock()
     out = Printer(clock)
     tele = Telemetry(cfg.runs_dir, clock)
-    out(f"freefall {__version__} | mode={'LIVE' if live else 'dry-run (nothing is injected)'} | session {tele.session_id}")
+    mode = "guide" if guide else "LIVE" if live else "dry-run (nothing is injected)"
+    out(f"freefall {__version__} | mode={mode} | session {tele.session_id}")
 
     provider = get_provider(cfg.provider, cfg)
     decider_spec = cfg.decider
@@ -519,7 +521,7 @@ async def _run_async(args, cfg: Config) -> int:
 
     killswitch = KillSwitch()
     exec_backend = make_input_backend(live)
-    executor = Executor(exec_backend, clock, killswitch, live=live)
+    executor = Executor(exec_backend, clock, killswitch, live=live, guide_mode=guide)
     gate = SafetyGate(decider, threshold=cfg.risk_threshold, timeout_s=cfg.risk_timeout_s, mode=cfg.risk_check,
                       confirm=terminal_confirm, live=live,
                       confirmations=cfg.confirmations and not getattr(args, "no_confirm", False))
@@ -533,7 +535,7 @@ async def _run_async(args, cfg: Config) -> int:
         config=BrainConfig(max_turns=cfg.max_turns, max_seconds=cfg.max_seconds, max_tokens=cfg.max_tokens,
                            frames_per_turn=cfg.frames_per_turn, app_response_timeout_s=cfg.app_response_timeout_s,
                            coordinate_space=cfg.coordinate_space,
-                           dry_run=not live, show_events=not args.quiet),
+                           guide=guide, dry_run=not live, show_events=not args.quiet),
     )
 
     monitor = None
@@ -664,6 +666,9 @@ async def _voice_start(args, cfg: Config, decider, brain, out):
 def cmd_run(args) -> int:
     cfg = _config_from_args(args)
     if args.live:
+        if cfg.mode == "guide":
+            print("--live 与配置 mode=guide 冲突，请先关闭引导模式", file=sys.stderr)
+            return 2
         if split_spec(cfg.provider)[0] == "fake":
             print(f"refusing --live: {cfg.provider} is a scripted model that does not look at the screen, "
                   "so it runs in dry-run only. Pick a real model for --live.")
@@ -813,6 +818,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--stt", help="speech-to-text spec, e.g. openai:gpt-4o-mini-transcribe")
     mode = r.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", default=True, help="print commands, inject nothing (default)")
+    mode.add_argument("--guide", action="store_true", help="只指路，不点击")
     mode.add_argument("--live", action="store_true", help="inject real input")
     r.add_argument("--yes-live", action="store_true", help="skip the interactive live-mode confirmation")
     r.add_argument("--max-turns", type=int)
@@ -868,6 +874,7 @@ def build_parser() -> argparse.ArgumentParser:
     mcp.set_defaults(func=cmd_mcp)
 
     win = sub.add_parser("win", help="launch the Freefall Windows desktop companion & tri-agent control center")
+    win.add_argument("--guide", action="store_true", help="只指路，不点击")
     win.add_argument("--cwd", help="default workspace directory for Codex tasks")
     win.set_defaults(func=cmd_win)
 
@@ -877,6 +884,7 @@ def build_parser() -> argparse.ArgumentParser:
     disp.add_argument("--cwd", help="working directory for Codex")
     disp.add_argument("--sandbox", choices=["read-only", "workspace-write"], default="read-only")
     disp.add_argument("--model", default="deepseek-chat", help="DeepSeek model (deepseek-chat | deepseek-reasoner)")
+    disp.add_argument("--guide", action="store_true", help="只指路，不点击")
     disp.add_argument("--live", action="store_true", help="live mode for screen target (default dry-run)")
     disp.add_argument("--auto-send-ui", action="store_true", help="auto paste+Enter when focusing Antigravity desktop")
     disp.add_argument("--json", action="store_true", dest="as_json", help="emit JSON output")
@@ -972,14 +980,20 @@ def cmd_mcp(args):
 def cmd_win(args) -> int:
     from .win_app import main as win_main
 
-    return win_main(workspace=getattr(args, "cwd", None))
+    return win_main(workspace=getattr(args, "cwd", None), guide=bool(args.guide))
 
 
 def cmd_dispatch(args) -> int:
+    if args.live and args.guide:
+        print("--live 与 --guide 不能同时使用", file=sys.stderr)
+        return 2
     import json
     from .agents import TriAgentController
 
     ctrl = TriAgentController(workspace=getattr(args, "cwd", None))
+    if args.live and ctrl.config.mode == "guide":
+        print("--live 与配置 mode=guide 冲突，请先关闭引导模式", file=sys.stderr)
+        return 2
     res = ctrl.dispatch(
         args.target,
         args.prompt,
@@ -987,6 +1001,7 @@ def cmd_dispatch(args) -> int:
         sandbox=args.sandbox,
         deepseek_model=args.model,
         live=args.live,
+        guide=bool(args.guide),
         auto_send_agy_ui=args.auto_send_ui,
     )
     if args.as_json:

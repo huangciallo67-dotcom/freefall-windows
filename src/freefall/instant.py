@@ -230,6 +230,16 @@ def defer_preview(text: str) -> bool:
             or word in {"单", "双", "右"} or bool(_CLICK.fullmatch(word)))
 
 
+_GUIDE_TARGET = re.compile(
+    r"^(指给我看|给我指一下|帮我指一下|指一下|引导我(?:双击|右键|点击|点一下|点开|点|打开)"
+    r"|(?:带我|教我)(?:双击|点击|点一下|点|打开))\s*(.*)$"
+)
+
+
+def _click_label(label):
+    return re.sub(r"(?:按钮|图标|选项|菜单|键|字|一下)$", "", label).strip()
+
+
 def match(text: str, *, is_final: bool = True,
           last_scroll: tuple[float, int, int] | None = None, now: float | None = None) -> Intent | None:
     """The instant command `text` asks for, or None (send it to the model).
@@ -244,6 +254,18 @@ def match(text: str, *, is_final: bool = True,
         return None
     if re.fullmatch(r"esc(?:\s*(?:×|x|\*)\s*2|\s*esc)|急停|紧急停止", s, re.I):
         return Intent("stop")
+    if re.fullmatch(r"(?:开启|打开|进入|切换到|切到|启用)引导模式", s):
+        return Intent("guide_mode", text="on")
+    if re.fullmatch(r"(?:关闭|退出|关掉|取消|停止)引导模式|(?:回到|恢复)操控模式", s):
+        return Intent("guide_mode", text="off")
+    if guide := _GUIDE_TARGET.fullmatch(s):
+        prefix, label = guide.groups()
+        quotes = " 《》「」『』“”\"'"
+        label = _click_label(label.strip(quotes)).strip(quotes)
+        if not label:
+            return None
+        return Intent("guide_target", text=label, count=2 if "双击" in prefix else 1,
+                      button="right" if "右键" in prefix else "left", smart_double="打开" in prefix)
     if s.startswith("进") and (drive := extract_drive_letter(s.removeprefix("进"))):
         return Intent("open_drive", text=drive)
     if s in _WINDOW_ACTIONS:
@@ -517,7 +539,7 @@ def match(text: str, *, is_final: bool = True,
         ).strip()
         if s.startswith("进入") and (drive := extract_drive_letter(label)):
             return Intent("open_drive", text=drive)
-        label = re.sub(r"(?:按钮|图标|选项|菜单|键|字|一下)$", "", label).strip()
+        label = _click_label(label)
         if label and 1 <= len(label) <= 20 and label not in {"这里", "那里", "它", "这个", "那个", "一下"}:
             return Intent(
                 "click_text",
@@ -530,6 +552,8 @@ def match(text: str, *, is_final: bool = True,
 
 
 INCOMPLETE_PREFIXES: frozenset[str] = frozenset({
+    "指给我看", "给我指一下", "帮我指一下", "指一下", "引导我", "引导我右键", "引导我点开",
+    *(lead + verb for lead in ("引导我", "带我", "教我") for verb in ("点", "点击", "打开", "双击", "点一下")),
     "进入", "退出", "运行", "查找", "关闭", "关掉", "切换", "切换到",
     "切到", "呼出", "键入", "选择", "选中", "选一下", "按下", "单击", "点", "点击", "点一下", "点开", "双击", "右击", "右键", "按一下", "右键点击",
     "右击点击", "双击点击", "右键点", "双击点", "右击点", "打开", "启动", "开启", "输入", "打字", "搜索", "帮我", "请", "然后",
@@ -582,11 +606,11 @@ def is_complete_fast_command(text: str) -> bool:
     intent = match(text, is_final=False)
     if intent is None or intent.kind in {"click", "blind_click"}:
         return False
-    if intent.kind in {"click_text", "open", "type"}:
+    if intent.kind in {"guide_target", "click_text", "open", "type"}:
         target = re.sub(r"[\s。！？，,；;：:、.!?]+", "", intent.text)
         return (len(target) >= 2 and target not in INCOMPLETE_PREFIXES
                 and target not in _BARE_FILLER_TARGETS and target not in _INCOMPLETE_DRIVE_PREFIXES)
-    return intent.kind in {"stop", "press", "scroll", "wait", "open_drive", "window_action",
+    return intent.kind in {"guide_mode", "stop", "press", "scroll", "wait", "open_drive", "window_action",
                            "popup_edge", "popup_close", "safe_back"}
 
 
