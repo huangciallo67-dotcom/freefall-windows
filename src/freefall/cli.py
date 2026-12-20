@@ -430,6 +430,20 @@ def _audio_overview(cfg: Config) -> None:
     _doctor_print(f"设备:{name or '未找到麦克风'} {rate}Hz {channels}声道 VAD:{vad}",
                   f"Device:{name or 'none'} {rate}Hz {channels}ch VAD:{vad}")
 
+    from .model_downloader import find_paraformer_files
+    from .stt_engine import format_doctor_stt_line
+
+    ready = has_key = False
+    engine = getattr(cfg, "stt_engine", "local_fast")
+    try:
+        if engine == "local_accurate":
+            ready = find_paraformer_files() is not None
+        elif engine == "cloud_openai":
+            has_key = bool((cfg.api_key(cfg.stt_cloud_provider) or "").strip())
+    except Exception:
+        pass  # Inaccessible optional models or credentials are warnings only.
+    _doctor_print(format_doctor_stt_line(cfg, paraformer_ready=ready, has_cloud_key=has_key))
+
 
 def _sample_mic(device, rate: int, seconds: float):
     import sounddevice as sd

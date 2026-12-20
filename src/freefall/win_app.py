@@ -205,6 +205,7 @@ class FreefallWindowsApp:
         self.voice_engine = get_voice_engine()
         self._settings = None
         self._mic_switching = False
+        self._stt_switch_lock = threading.Lock()
         self._mcp_mode: str = self.cfg.mcp_default_mode if self.cfg.mcp_default_mode in ("dry-run", "guide", "live") else "dry-run"
         self._mcp_bridge: GuiBridgeServer | None = None
         self._bridge_killswitch: KillSwitch | None = None
@@ -1318,6 +1319,7 @@ class FreefallWindowsApp:
             return
         dialog = self._settings = ModelSettingsDialog(
             self.root, self.cfg, voice_engine=self.voice_engine, on_switch=self._switch_mic,
+            on_paraformer_ready=self._activate_paraformer,
             on_saved=self._on_model_config_saved,
         )
 
@@ -1373,8 +1375,25 @@ class FreefallWindowsApp:
             self._settings.finish_switch(device, message, color)
         self._set_toast(message, color)
 
+    def _activate_paraformer(self) -> None:
+        save_user_config({"stt_engine": "local_accurate"})
+        self.cfg.stt_engine = "local_accurate"
+        self._switch_stt_async()
+
+    def _switch_stt_async(self) -> None:
+        cfg = self.cfg
+
+        def worker():
+            # Never wait for in-flight inference on Tk. Skip superseded saves.
+            with self._stt_switch_lock:
+                if not self._closing and cfg is self.cfg:
+                    self.voice_engine.switch_stt_engine(cfg)
+
+        threading.Thread(target=worker, name="freefall-stt-switch", daemon=True).start()
+
     def _on_model_config_saved(self, new_cfg: Config) -> None:
         self.cfg = new_cfg
+        self._switch_stt_async()
         self.controller.config = new_cfg
         self.controller.kernel.config = new_cfg
         self._refresh_options_bar()

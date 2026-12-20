@@ -6,6 +6,7 @@ API keys are never written to TOML; they are encrypted locally with Windows DPAP
 from __future__ import annotations
 
 import asyncio
+import queue
 import threading
 from dataclasses import replace
 from typing import Any, Callable
@@ -16,6 +17,7 @@ from .mcp import snippets
 from .providers import presets, structured
 from .redact import redact
 from .secrets import SecretStoreError, get_default_secret_store
+from . import model_downloader, stt_engine
 
 BG = "#0e1622"
 PANEL = "#152233"
@@ -163,6 +165,12 @@ def build_role_update(
 
 
 ASR_LANGUAGES = {"zh": "中文优先（推荐）", "auto": "自动检测", "en": "英文"}
+STT_ENGINES = {
+    "local_fast": "本地极速 ｜ SenseVoiceSmall",
+    "local_accurate": "本地精准 ｜ Paraformer int8",
+    "cloud_openai": "云端高精度 ｜ OpenAI 兼容",
+}
+STT_PROVIDERS = {"groq": "Groq", "siliconflow": "SiliconFlow", "openai": "OpenAI", "custom": "自定义"}
 
 
 def microphone_options(devices):
@@ -192,6 +200,7 @@ class ModelSettingsDialog:
         *,
         voice_engine,
         on_switch: Callable[[int | None], None],
+        on_paraformer_ready: Callable[[], None] | None = None,
         on_saved: Callable[[Config], None] | None = None,
     ) -> None:
         import tkinter as tk
@@ -204,6 +213,7 @@ class ModelSettingsDialog:
         self.on_saved = on_saved
         self.voice_engine = voice_engine
         self.on_switch = on_switch
+        self.on_paraformer_ready = on_paraformer_ready
         self.audio_stop = threading.Event()
         self._audio_after_id = None
         self._closed = False
@@ -262,8 +272,15 @@ class ModelSettingsDialog:
         tk.Label(header, text="密钥由 Windows 在本机加密保存，绝不写入配置文件",
                  bg=PANEL, fg=MUTED, font=("Microsoft YaHei UI", 8)).pack(side="right")
 
+        tabs = ttk.Notebook(self.win)
+        tabs.pack(fill="both", expand=True, padx=8, pady=(8, 0))
+        models = tk.Frame(tabs, bg=BG)
+        speech = tk.Frame(tabs, bg=BG)
+        tabs.add(models, text="模型与 API")
+        tabs.add(speech, text="语音识别")
+
         # Role selector tabs
-        tab_bar = tk.Frame(self.win, bg=BG, padx=14, pady=8)
+        tab_bar = tk.Frame(models, bg=BG, padx=14, pady=8)
         tab_bar.pack(fill="x")
         self._role_buttons: dict[str, Any] = {}
         for role_key, title, _ in ROLE_META:
@@ -280,7 +297,7 @@ class ModelSettingsDialog:
         self.role_desc_label = tk.Label(tab_bar, text="", bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 8))
         self.role_desc_label.pack(side="right")
 
-        form = tk.Frame(self.win, bg=CARD, padx=16, pady=14, highlightbackground=BORDER, highlightthickness=1)
+        form = tk.Frame(models, bg=CARD, padx=16, pady=14, highlightbackground=BORDER, highlightthickness=1)
         form.pack(fill="both", expand=True, padx=14, pady=(0, 10))
         form.columnconfigure(1, weight=1)
 
@@ -342,7 +359,8 @@ class ModelSettingsDialog:
                                    bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8), anchor="w")
         self.ping_label.pack(side="left", fill="x", expand=True)
 
-        self._build_audio()
+        self._build_audio(speech)
+        self._build_stt(speech)
 
         # Bottom action buttons
         foot = tk.Frame(self.win, bg=BG, padx=14, pady=10)
@@ -354,9 +372,10 @@ class ModelSettingsDialog:
         tk.Button(foot, text="✅ 保存并生效", command=self._save_all, bg=ACCENT, fg=ACCENT_DARK, relief="flat",
                   padx=14, pady=5, font=("Microsoft YaHei UI", 9, "bold"), cursor="hand2").pack(side="right")
 
-    def _build_audio(self):
+    def _build_audio(self, parent=None):
         tk, ttk = self.tk, self.ttk
-        panel = tk.Frame(self.win, bg=CARD, padx=16, pady=8)
+        self._stt_results = queue.SimpleQueue()
+        panel = tk.Frame(parent or self.win, bg=CARD, padx=16, pady=8)
         panel.pack(fill="x", padx=14)
         panel.columnconfigure(1, weight=1)
         for row, text in enumerate(("输入麦克风", "输入电平", "识别语种")):
@@ -375,9 +394,175 @@ class ModelSettingsDialog:
         self.language_combo.set(ASR_LANGUAGES[self.cfg.asr_language])
         self.language_combo.grid(row=2, column=1, sticky="ew")
         self.language_combo.bind("<<ComboboxSelected>>", self._select_language)
-        self.audio_msg = tk.Label(panel, bg=CARD, fg=MUTED, text="语音设置即时生效", anchor="w",
+        self.audio_msg = tk.Label(panel, bg=CARD, fg=MUTED, text="麦克风和语种即时生效", anchor="w",
                                   wraplength=520, justify="left")
         self.audio_msg.grid(row=3, column=1, columnspan=3, sticky="ew")
+
+    def _build_stt(self, parent):
+        tk, ttk = self.tk, self.ttk
+        panel = tk.Frame(parent, bg=CARD, padx=16, pady=10)
+        panel.pack(fill="x", padx=14, pady=8)
+        panel.columnconfigure(1, weight=1)
+        tk.Label(panel, text="识别引擎", bg=CARD, fg=FG).grid(row=0, column=0, padx=(0, 12))
+        self.stt_combo = ttk.Combobox(panel, state="readonly", values=list(STT_ENGINES.values()))
+        self.stt_combo.set(STT_ENGINES[self.cfg.stt_engine])
+        self.stt_combo.grid(row=0, column=1, sticky="ew")
+        self.stt_combo.bind("<<ComboboxSelected>>", self._select_stt)
+
+        self.para_panel = tk.Frame(panel, bg=CARD)
+        self.para_panel.grid(row=1, column=1, sticky="ew", pady=8)
+        self.para_status = tk.Label(self.para_panel, bg=CARD, fg=MUTED)
+        self.para_status.pack(side="left")
+        self.download_btn = tk.Button(self.para_panel, text="按需下载", command=self._download_paraformer,
+                                      bg=BTN_BG, fg=ACCENT, relief="flat")
+        self.download_btn.pack(side="right")
+        self._downloading = False
+
+        cloud = self.cloud_panel = tk.Frame(panel, bg=CARD)
+        cloud.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        cloud.columnconfigure(1, weight=1)
+        tk.Label(cloud, text="云端服务", bg=CARD, fg=FG).grid(row=0, column=0, padx=(0, 12))
+        self.provider_combo = ttk.Combobox(cloud, state="readonly", values=list(STT_PROVIDERS.values()))
+        self.provider_combo.set(STT_PROVIDERS[self.cfg.stt_cloud_provider])
+        self.provider_combo.grid(row=0, column=1, sticky="ew")
+        self.provider_combo.bind("<<ComboboxSelected>>", self._select_stt_provider)
+        custom = self.custom_panel = tk.Frame(cloud, bg=CARD)
+        custom.grid(row=1, column=0, columnspan=2, sticky="ew")
+        custom.columnconfigure(1, weight=1)
+        self.stt_url = tk.StringVar(value=self.cfg.stt_cloud_base_url)
+        self.stt_model = tk.StringVar(value=self.cfg.stt_cloud_model)
+        for row, (title, var) in enumerate((("Base URL", self.stt_url), ("模型名", self.stt_model))):
+            tk.Label(custom, text=title, bg=CARD, fg=FG).grid(row=row, column=0, sticky="w", padx=(0, 12))
+            ttk.Entry(custom, textvariable=var).grid(row=row, column=1, sticky="ew", pady=(6, 0))
+        self.stt_key = tk.StringVar()
+        tk.Label(cloud, text="API Key", bg=CARD, fg=FG).grid(row=2, column=0, sticky="w")
+        ttk.Entry(cloud, textvariable=self.stt_key, show="*").grid(row=2, column=1, sticky="ew", pady=(6, 0))
+        self.stt_key_hint = tk.Label(cloud, bg=CARD, fg=MUTED)
+        self.stt_key_hint.grid(row=3, column=1, sticky="w")
+        tk.Label(cloud, text="音频仅内存直传，本机不落盘    ·    超 4 秒自动回退本地识别",
+                 bg=CARD, fg=MUTED).grid(row=4, column=1, sticky="w")
+        self.probe_btn = tk.Button(cloud, text="测试连接", command=self._test_stt,
+                                   bg=BTN_BG, fg=ACCENT, relief="flat")
+        self.probe_btn.grid(row=5, column=0, sticky="w", pady=6)
+        self.probe_status = tk.Label(cloud, bg=CARD, fg=MUTED)
+        self.probe_status.grid(row=5, column=1, sticky="w")
+        self._probe_gen = 0
+        for var in (self.stt_key, self.stt_url, self.stt_model):
+            var.trace_add("write", self._invalidate_probe)
+        self._select_stt_provider()
+        self._select_stt()
+
+    def _select_stt(self, _event=None):
+        self._stt_name = list(STT_ENGINES)[self.stt_combo.current()]
+        self.para_panel.grid_remove()
+        self.cloud_panel.grid_remove()
+        if self._stt_name == "local_accurate":
+            self.para_panel.grid()
+            if not self._downloading:
+                try:
+                    ready = model_downloader.find_paraformer_files() is not None
+                except OSError:
+                    ready = False
+                self.para_status.configure(text="Paraformer 模型已就绪" if ready else
+                                          "尚未下载 Paraformer 模型 · 下载后可离线使用", fg=OK if ready else MUTED)
+                if ready:
+                    self.download_btn.pack_forget()
+                else:
+                    self.download_btn.pack(side="right")
+        elif self._stt_name == "cloud_openai":
+            self.cloud_panel.grid()
+
+    def _invalidate_probe(self, *_):
+        self._probe_gen += 1
+        self.probe_status.configure(text="")
+
+    def _select_stt_provider(self, _event=None):
+        self._provider = list(STT_PROVIDERS)[self.provider_combo.current()]
+        self.stt_key.set("")  # Never forward a draft key to a different vendor.
+        if self._provider == "custom":
+            self.custom_panel.grid()
+        else:
+            self.custom_panel.grid_remove()
+        hint = "已配置密钥，留空沿用" if self.cfg.api_key_source(self._provider) else "输入密钥后点击保存并生效"
+        self.stt_key_hint.configure(text=hint)
+
+    def _stt_update(self):
+        update = {"stt_engine": self._stt_name}
+        if self._stt_name == "cloud_openai":
+            update["stt_cloud_provider"] = self._provider
+            if self._provider == "custom":
+                url, model = self.stt_url.get().strip().rstrip("/"), self.stt_model.get().strip()
+                key = self.stt_key.get().strip()
+                try:
+                    check_base_url("stt", url)
+                except ValueError:
+                    raise ValueError("请检查云端服务 Base URL") from None
+                if not model or "?" in url or "#" in url or (key and (key in url or key in model)):
+                    raise ValueError("请检查云端服务地址与模型名")
+                update.update(stt_cloud_base_url=url, stt_cloud_model=model)
+        return update
+
+    def _download_paraformer(self):
+        if self._downloading:
+            return
+        self._downloading = True
+        self.download_btn.configure(state="disabled", text="正在下载，请稍候")
+        self.para_status.configure(text="下载后可离线使用", fg=MUTED)
+        results = self._stt_results
+
+        def worker():
+            try:
+                ok = stt_engine.ensure_paraformer_model()
+            except Exception:
+                ok = False
+            results.put(("download", ok, "", None))
+
+        threading.Thread(target=worker, name="freefall-paraformer", daemon=True).start()
+
+    def _test_stt(self):
+        try:
+            cfg = replace(self.cfg, **self._stt_update())
+        except ValueError as exc:
+            self.probe_status.configure(text=str(exc), fg=ERR)
+            return
+        key = self.stt_key.get().strip() or None
+        self.probe_btn.configure(state="disabled", text="正在测试连接")
+        self.probe_status.configure(text="")
+        results, gen = self._stt_results, self._probe_gen
+
+        def worker():
+            try:
+                ok, msg = stt_engine.test_cloud_stt_connection(cfg, api_key=key)
+            except Exception:
+                ok, msg = False, "连接失败，请检查网络或服务配置"
+            results.put(("probe", ok, msg, gen))
+
+        threading.Thread(target=worker, name="freefall-stt-test", daemon=True).start()
+
+    def _drain_stt_results(self):
+        # Only the existing Tk meter timer consumes results. Workers never hold widgets.
+        while not self._closed:
+            try:
+                kind, ok, msg, gen = self._stt_results.get_nowait()
+            except queue.Empty:
+                return
+            if kind == "probe":
+                self.probe_btn.configure(state="normal", text="测试连接")
+                if gen == self._probe_gen:
+                    self.probe_status.configure(text=msg, fg=OK if ok else ERR)
+                continue
+            self._downloading = False
+            self.download_btn.configure(state="normal", text="按需下载")
+            if not ok:
+                self.para_status.configure(text="下载失败，请重试", fg=ERR)
+            elif self._stt_name == "local_accurate":
+                self.download_btn.pack_forget()
+                self.para_status.configure(text="Paraformer 模型已就绪", fg=OK)
+                if self.on_paraformer_ready:
+                    try:
+                        self.on_paraformer_ready()
+                    except Exception:
+                        self.para_status.configure(text="模型已就绪，请重新保存设置", fg=WARN)
 
     def set_devices(self, devices, switching=False):
         if self._closed:
@@ -427,6 +612,7 @@ class ModelSettingsDialog:
         self._audio_after_id = None
         if self._closed:
             return
+        self._drain_stt_results()
         info = self.voice_engine.get_audio_telemetry()
         self.level_bar.configure(value=min(1.0, max(0.0, info["rms"]) ** 0.5 * 2))
         speaking = info["vad_active"]
@@ -569,6 +755,13 @@ class ModelSettingsDialog:
                 role_specs[role_key] = f"{st['vendor']}:{st['model']}"
         try:
             update = build_role_update(role_specs, self._base_urls)
+            update.update(self._stt_update())
+            if self._stt_name == "cloud_openai" and self.stt_key.get().strip():
+                ok, _ = save_or_delete_vendor_key(self._provider, self.stt_key.get())
+                if not ok:
+                    self.footer_msg.configure(text="云端语音密钥保存失败，请重试", fg=ERR)
+                    return
+                self.stt_key.set("")
             save_user_config(update)
             new_cfg = load_config()
         except Exception as exc:

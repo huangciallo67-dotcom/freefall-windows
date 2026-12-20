@@ -33,6 +33,7 @@ from .paths import legacy_sensevoice_model_dir, models_root_dir, sensevoice_mode
 if TYPE_CHECKING:
     import numpy as np
     from .config import Config
+    from .stt_engine import STTEngineRouter
 
 SAMPLE_RATE = 16000
 DEFAULT_END_SILENCE_S: float = 0.42
@@ -570,7 +571,7 @@ class LocalVoiceEngine:
         self._last_switch_error: str | None = None
         self._lock = threading.Lock()
         self._utterance_seq = 0
-        self._infer_lock = threading.Lock()
+        self._stt_router: STTEngineRouter | None = None
         self._threads = 0
         self._mic_lock = threading.Lock()
         self.warm_stream: WarmMicStream | None = None
@@ -646,7 +647,9 @@ class LocalVoiceEngine:
             level = self._monitor_level
             if level and not level[0].is_set() and mic and level[1] == (mic, mic.generation):
                 active, backend = level[2:]
-        return dict(rms=rms, vad_active=active, vad_backend=backend,
+        stt = (self._stt_router.get_status() if self._stt_router else
+               dict(stt_engine=getattr(self._config, "stt_engine", "local_fast"), stt_last_fallback=None))
+        return dict(rms=rms, vad_active=active, vad_backend=backend, **stt,
                     noise_floor=mic.get_noise_floor() if mic else 0.002,
                     active_device=getattr(mic, "active_device", None),
                     last_switch_error=self._last_switch_error,
@@ -709,6 +712,7 @@ class LocalVoiceEngine:
                 self.warm_stream.stop()
                 self.warm_stream = None
                 self._preview_owner = None
+        self._close_stt()
 
     def flush_warm_mic(self, mute_ms: int = 0) -> None:
         # flush() uses the history lock. UI callers needn't wait for PortAudio to open.
@@ -723,6 +727,12 @@ class LocalVoiceEngine:
     def stop_listening(self) -> None:
         """Stop an active recording immediately (will still transcribe speech captured so far)."""
         self._stop_event.set()
+        if not self._listening:
+            self._close_stt()
+
+    def _close_stt(self) -> None:
+        if self._stt_router is not None:
+            self._stt_router.close()
 
     def backend_name(self) -> str:
         if find_sensevoice_files(self.model_dir) is not None:
@@ -774,27 +784,36 @@ class LocalVoiceEngine:
                 self._load_error = str(exc)
                 return None
 
-    def transcribe_samples(self, samples) -> VoiceResult:
+    def _get_stt_router(self) -> STTEngineRouter:
+        with self._lock:
+            if self._stt_router is None:
+                from .stt_engine import LocalFastSTTEngine, STTEngineRouter
+
+                self._stt_router = STTEngineRouter(self.config, LocalFastSTTEngine(self._get_recognizer))
+            return self._stt_router
+
+    def switch_stt_engine(self, config: Config) -> None:
+        self._get_stt_router().switch_engine(config.stt_engine, config=config)
+
+    def transcribe_samples(self, samples, *, preview: bool = False) -> VoiceResult:
         """Transcribe a 1D float32 numpy array sampled at 16 kHz."""
         import numpy as np
 
         arr = np.asarray(samples, dtype=np.float32).reshape(-1)
         if arr.size < SAMPLE_RATE * 80 // 1000:
             return VoiceResult(ok=False, engine="sensevoice-local", audio_sec=round(arr.size / SAMPLE_RATE, 2), error="未检测到有效人声")
-        rec = self._get_recognizer()
-        if rec is None:
-            return VoiceResult(ok=False, engine="sensevoice-local", error=self._load_error or "本地语音模型未就绪")
-        t0 = time.perf_counter()
-        with self._infer_lock:
-            stream = rec.create_stream()
-            stream.accept_waveform(SAMPLE_RATE, arr)
-            rec.decode_stream(stream)
-            text = clean_transcript(getattr(stream.result, "text", ""))
-        infer_s = round(time.perf_counter() - t0, 3)
+        router = self._get_stt_router()
+        decoder = router.local_fast if preview else router
+        result = decoder.transcribe(arr, SAMPLE_RATE, language=self.config.asr_language)
+        engine = "sensevoice-local" if result.engine == "local_fast" else result.engine
+        text = clean_transcript(result.text)
+        infer_s = round(result.latency_ms / 1000, 3)
         audio_s = round(arr.size / SAMPLE_RATE, 2)
         if not text:
-            return VoiceResult(ok=False, engine="sensevoice-local", audio_sec=audio_s, infer_sec=infer_s, error="未听清语音内容，请再说一次")
-        return VoiceResult(ok=True, text=text, engine="sensevoice-local", audio_sec=audio_s, infer_sec=infer_s)
+            error = self._load_error if result.engine == "local_fast" else None
+            return VoiceResult(ok=False, engine=engine, audio_sec=audio_s, infer_sec=infer_s,
+                               error=error or "未听清语音内容，请再说一次")
+        return VoiceResult(ok=True, text=text, engine=engine, audio_sec=audio_s, infer_sec=infer_s)
 
     def listen_once(
         self,
@@ -828,7 +847,7 @@ class LocalVoiceEngine:
                     pass  # A UI callback must not stop recording.
 
         try:
-            if self._get_recognizer() is not None:
+            if self.config.stt_engine != "local_fast" or self._get_recognizer() is not None:
                 result = self._listen_sensevoice(
                     initial_silence_s=initial_silence_s, end_silence_s=end_silence_s,
                     early_stop_silence_s=early_stop_silence_s, max_record_s=max_record_s,
@@ -860,6 +879,8 @@ class LocalVoiceEngine:
                     self._listening = False
                     self._recording_mic = None
                     self._level = (0.0, False)
+            if utterance_seq == self._utterance_seq and self._stop_event.is_set():
+                self._close_stt()
 
     def _listen_sensevoice(
         self, *, initial_silence_s: float, end_silence_s: float,
@@ -916,6 +937,12 @@ class LocalVoiceEngine:
             # The sample-accurate prefix may not be a multiple of a 20 ms block.
             offset = frames[0].size
             return audio[:offset + trim_trailing_silence(audio[offset:], threshold).size]
+
+        def preview_samples(audio):
+            # Never upload partial utterances or queue a second slow decode.
+            if self.config.stt_engine == "local_fast":
+                return self.transcribe_samples(audio)
+            return self.transcribe_samples(audio, preview=True)
 
         silero_speech = False
         try:
@@ -1075,7 +1102,7 @@ class LocalVoiceEngine:
                                    and last_pause_preview_voice_ms != speech_version)
                     if new_voice or (pause_flush and not (pending_verb_active and submitted_rev == speech_version)):
                         preview_start = time.perf_counter()
-                        future = pool.submit(self.transcribe_samples, collected_audio())
+                        future = pool.submit(preview_samples, collected_audio())
                         preview_seq += 1
                         submitted_seq = preview_seq
                         submitted_rev = speech_version
@@ -1088,7 +1115,9 @@ class LocalVoiceEngine:
                 if (candidate and early_stop_text and not pending_verb_active
                         and tail_ms >= early_stop_silence_s * 1000):
                     stats.update(early_stopped=True, tail_wait_ms=tail_ms)
-                    return candidate
+                    if self.config.stt_engine == "local_fast":
+                        return candidate
+                    break  # Use the selected engine for the final utterance.
                 # Bare 点击 gets the full 0.75 s continuation window even for short speech.
                 if pending_verb_active and tail_ms >= effective_end_s * 1000:
                     stats["tail_wait_ms"] = tail_ms

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit
 
-from .paths import legacy_sensevoice_model_dir, sensevoice_model_dir
+from .paths import legacy_sensevoice_model_dir, models_root_dir, sensevoice_model_dir
 
 SENSEVOICE_MODEL_DIRNAME = "sense-voice-int8"
 SENSEVOICE_FILES = {
@@ -23,6 +23,18 @@ SENSEVOICE_FILES = {
 }
 _REPO = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
 _CHUNK = 65536
+
+PARAFORMER_INT8_DIRNAME = "paraformer_int8"
+PARAFORMER_INT8_FILES = ("model.int8.onnx", "tokens.txt")
+
+
+def find_paraformer_files(model_dir: Path | None = None) -> tuple[Path, Path] | None:
+    """Look up an optional, separately installed model without initiating a download."""
+    root = model_dir or models_root_dir() / PARAFORMER_INT8_DIRNAME
+    model, tokens = (root / name for name in PARAFORMER_INT8_FILES)
+    if model.is_file() and tokens.is_file() and model.stat().st_size and tokens.stat().st_size:
+        return model, tokens
+    return None
 
 
 @dataclass(frozen=True)

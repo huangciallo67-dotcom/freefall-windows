@@ -92,6 +92,7 @@ CWD_CONFIG_UNTRUSTED = frozenset({
     "base_urls", "keys", "key_envs", "decider", "risk_check", "risk_threshold", "risk_timeout_s",
     "confirmations", "planner_provider", "vision_provider", "chat_provider", "mcp_default_mode",
     "pointer", "dexter_url", "dexter_allow_cleartext", "codex_bin",
+    "stt_engine", "stt_cloud_provider", "stt_cloud_base_url", "stt_cloud_model", "stt_cloud_timeout_sec",
 })
 
 
@@ -211,10 +212,18 @@ class Config:
     mcp_default_mode: str = "dry-run"
     asr_language: Literal["zh", "auto", "en"] = "zh"
     mic_device: str | int | None = None
+    stt_engine: Literal["local_fast", "local_accurate", "cloud_openai"] = "local_fast"
+    stt_cloud_provider: Literal["groq", "siliconflow", "openai", "custom"] = "groq"
+    stt_cloud_base_url: str = ""
+    stt_cloud_model: str = ""
+    stt_cloud_timeout_sec: float = 4.0
 
     def __post_init__(self) -> None:
         self.asr_language = _checked("asr_language", None, self.asr_language)
         self.mic_device = _checked("mic_device", None, self.mic_device)
+        self.stt_engine = _checked("stt_engine", None, self.stt_engine)
+        self.stt_cloud_provider = _checked("stt_cloud_provider", None, self.stt_cloud_provider)
+        self.stt_cloud_timeout_sec = _checked("stt_cloud_timeout_sec", None, self.stt_cloud_timeout_sec)
 
     # ---- secrets (never stored, read from env at call time) ----
     @staticmethod
@@ -322,6 +331,14 @@ def _checked(key: str, current: Any, value: Any) -> Any:
         return value if value in ("zh", "auto", "en") else "zh"
     if key == "mic_device":
         return value if type(value) in (str, int) else None
+    if key == "stt_engine":
+        return value if value in ("local_fast", "local_accurate", "cloud_openai") else "local_fast"
+    if key == "stt_cloud_provider":
+        return value if value in ("groq", "siliconflow", "openai", "custom") else "groq"
+    if key == "stt_cloud_timeout_sec":
+        if type(value) not in (int, float):
+            return 4.0
+        return max(0.5, min(4.0, float(value)))
     if isinstance(current, bool):
         expected, ok = "a boolean", isinstance(value, bool)
     elif isinstance(current, int):
@@ -412,6 +429,14 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         raw = os.environ.get(f"FREEFALL_{f.name.upper()}")
         if raw is not None and not isinstance(getattr(cfg, f.name), dict):
             current = getattr(cfg, f.name)
+            if f.name == "asr_language":
+                raw = raw.strip().lower()
+            if f.name == "stt_cloud_timeout_sec":
+                try:
+                    cfg.stt_cloud_timeout_sec = _checked(f.name, current, float(raw))
+                except ValueError:
+                    cfg.stt_cloud_timeout_sec = 4.0
+                continue
             if f.name == "mic_device":
                 if raw.lower() in {"", "default", "none", "auto"}:
                     cfg.mic_device = None
@@ -464,11 +489,17 @@ def save_user_config(updates: dict[str, Any], path: Path | None = None) -> Path:
         raise ConfigError(f"cannot read config {path}: {exc}") from None
     defaults = Config()
     allowed = {f.name for f in fields(defaults)} - {"key_envs"}
+    if any(k.replace("-", "_") in {"stt_cloud_api_key", "stt_api_key", "stt_cloud_key"} for k in data):
+        raise ConfigError("refusing to save credentials in TOML")
     for raw, value in updates.items():
         key = raw.replace("-", "_")
         if key not in allowed:
             raise ConfigError("unsupported or secret config field")
         value = _checked(key, getattr(defaults, key), value)
+        if key == "stt_cloud_base_url" and value:
+            if "?" in value or "#" in value:
+                raise ConfigError("expected a base URL without query or fragment")
+            check_base_url("stt", value)
         current = data.pop(key, {})
         old = data.pop(key.replace("_", "-"), {})
         if key == "mic_device" and value is None:
@@ -489,7 +520,7 @@ def save_user_config(updates: dict[str, Any], path: Path | None = None) -> Path:
         data[key] = value
 
     text = "".join(f"{_toml_value(k)} = {_toml_value(v)}\n" for k, v in data.items())
-    if redact(text) != text:
+    if redact(text) != text or re.search(r"\bgsk_[\w-]+", text, re.I):
         raise ConfigError("refusing to save credentials in TOML")
     tomllib.loads(text)
     path.parent.mkdir(parents=True, exist_ok=True)
