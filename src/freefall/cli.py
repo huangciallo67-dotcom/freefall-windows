@@ -898,6 +898,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve.set_defaults(func=cmd_serve)
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
+    mcp.add_argument("--mode", choices=["dry-run", "guide", "live"], default=None)
     mcp.set_defaults(func=cmd_mcp)
 
     win = sub.add_parser("win", help="launch the Freefall Windows desktop companion & tri-agent control center")
@@ -1003,7 +1004,7 @@ def cmd_serve(args):
 
 def cmd_mcp(args):
     from .mcp import run
-    run(args.http)
+    run(args.http, mode=args.mode)
 
 
 def cmd_win(args) -> int:

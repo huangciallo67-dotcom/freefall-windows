@@ -55,3 +55,11 @@ def resolve_aliases_path() -> Path:
 
 def secrets_dpapi_path() -> Path:
     return local_app_data_dir() / "secrets.dpapi"
+
+
+def mcp_bridge_path() -> Path:
+    return local_app_data_dir() / "mcp-bridge.json"
+
+
+def mcp_audit_log_path() -> Path:
+    return local_app_data_dir() / "mcp_audit.jsonl"

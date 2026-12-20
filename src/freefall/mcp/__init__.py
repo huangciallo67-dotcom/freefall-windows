@@ -18,7 +18,10 @@ from pydantic import BaseModel, Field
 from ..config import load_config
 from ..server import Session, socket_path
 
-Mode = Literal["dry-run", "background", "drive", "guide"]
+from .windows_backend import WindowsMcpBackend
+
+Mode = Literal["dry-run", "background", "drive", "guide", "live"]
+LEGACY = {"observe", "run_task", "task_status", "tasks", "act", "point", "decide", "stop", "set_mode"}
 
 
 class LocalHTTP(FastMCP):
@@ -51,10 +54,14 @@ class Decision(BaseModel):
 
 
 class Bridge:
-    def __init__(self):
+    def __init__(self, *, mode: str | None = None, allow_live: bool | None = None):
+        self.mode, self.allow_live = mode, allow_live
+        self.windows_backend = None
         self.local = None
 
     async def close(self):
+        if self.windows_backend:
+            await self.windows_backend.close()
         if self.local:
             await self.local.close()
             self.local = None
@@ -78,7 +85,9 @@ class Bridge:
     async def call(self, op, **args):
         path = socket_path(int(os.getenv("FREEFALL_PORT", "8765")))
         conn = None
-        if sys.platform == "win32":
+        if op not in LEGACY:
+            conn = None
+        elif sys.platform == "win32":
             conn = await self._open_windows(path)
         else:
             try:
@@ -102,15 +111,26 @@ class Bridge:
             if "error" in response:
                 raise ValueError(response["error"])
             if "value" in response:
-                await self.close()
+                if self.local:
+                    await self.close()
                 return response["value"]
+        if sys.platform == "win32":
+            if self.windows_backend is None:
+                self.windows_backend = WindowsMcpBackend(load_config(), mode=self.mode, allow_live=self.allow_live)
+            return await self.windows_backend.call(op, **args)
         if not self.local:
             self.local = Session(load_config())
         return await self.local.call(op, **args)
 
 
-def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
-    bridge = bridge or Bridge()
+def build(bridge=None, host="127.0.0.1", port=8766, *, http=False, mode: str | None = None,
+          allow_live: bool | None = None, include_windows_tools: bool | None = None):
+    win_tools = include_windows_tools
+    if win_tools is None:
+        win_tools = isinstance(bridge, WindowsMcpBackend) or (
+            sys.platform == "win32" and (bridge is None or isinstance(bridge, Bridge)))
+    if bridge is None:
+        bridge = Bridge(mode=mode, allow_live=allow_live)
 
     @asynccontextmanager
     async def lifespan(server):
@@ -193,19 +213,62 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         """Select a supported input mode while idle. Only the app can grant drive consent."""
         return await bridge.call("set_mode", mode=mode)
 
+    if win_tools:
+        @m.tool()
+        async def freefall_observe_ocr(hwnd: int | None = None, use_prefetch: bool = False,
+                                       rapid_fallback: bool = False) -> dict:
+            """Read redacted text and bounding boxes from the foreground window or desktop."""
+            return await bridge.call("observe_ocr", hwnd=hwnd, use_prefetch=use_prefetch, rapid_fallback=rapid_fallback)
+
+        @m.tool()
+        async def freefall_list_desktop_icons(query: str | None = None, use_cache: bool = True) -> dict:
+            """List desktop icons, screen bounds and visibility, optionally filtered by name."""
+            return await bridge.call("list_desktop_icons", query=query, use_cache=use_cache)
+
+        @m.tool()
+        async def freefall_guide_highlight(label: str, target_text: str | None = None,
+                                           x: int | None = None, y: int | None = None,
+                                           w: int | None = None, h: int | None = None,
+                                           duration_s: float = 4.0) -> dict:
+            """Preview or highlight a text target or screen rectangle without sending input."""
+            return await bridge.call("guide_highlight", label=label, target_text=target_text,
+                                     x=x, y=y, w=w, h=h, duration_s=duration_s)
+
+        @m.tool()
+        async def freefall_click_text(text: str, double_click: bool = False, target_scope: str = "auto") -> dict:
+            """Locate text in auto, desktop or window scope. Only authorized live mode clicks."""
+            return await bridge.call("click_text", text=text, double_click=double_click, target_scope=target_scope)
+
+        @m.tool()
+        async def freefall_open_target(target: str) -> dict:
+            """Preview or open a safe Windows app, folder or drive."""
+            return await bridge.call("open_target", target=target)
+
+        @m.tool()
+        async def freefall_window_action(action: str) -> dict:
+            """Preview or perform minimize, maximize, close_window or close_tab on the foreground window."""
+            return await bridge.call("window_action", action=action)
+
+        @m.tool()
+        async def freefall_click_anywhere(kind: str = "anywhere") -> dict:
+            """Select a safe foreground point for anywhere or popup_close."""
+            return await bridge.call("click_anywhere", kind=kind)
+
     return m
 
 
-def run(http):
+def run(http, *, mode: str | None = None):
+    if mode is None and sys.platform == "win32":
+        mode = os.getenv("FREEFALL_MCP_MODE") or load_config().mcp_default_mode
     if not http:
-        return build().run()
+        return build(mode=mode, allow_live=mode == "live").run()
     host, port = http.rsplit(":", 1)
     if host != "127.0.0.1":
         raise ValueError("MCP HTTP requires 127.0.0.1")
 
     async def serve_http():
         # A shared local brain must survive individual stateless HTTP requests.
-        bridge = Bridge()
+        bridge = Bridge(mode=mode, allow_live=mode == "live")
         try:
             await build(bridge, host, int(port), http=True).run_streamable_http_async()
         finally:
