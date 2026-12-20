@@ -205,7 +205,7 @@ def needs_text_plan(text: str, *, has_active_goal: bool = False) -> bool:
         r"|^(?:打开|进入|点开|点击|点)(?:上次|之前|刚才|那个|它)"
         r"|^(?:打开|进入).+(?:搜索|查找).+"
         r"|^(?:上一个目标|刚才那个|还是那个)"
-        r"|^(?:请|帮我)?(?:根据|选择合适|看看|帮我看看|哪个|怎么|在哪里|哪里有)"
+        r"|^(?:请|帮我)?(?:根据|选择合适|看看|帮我看看|看一下|看(?:这个|当前)?(?:屏幕|画面|界面|页面|网页)|哪个|怎么|在哪里|哪里有)"
         r"|^.+(?:在哪儿|在哪里|在哪个位置|在哪里打开)[?？]?$", s))
 
 
@@ -236,17 +236,23 @@ _GUIDE_POLITE = re.compile(
     re.I,
 )
 _GUIDE_PREFIX_CORE = (
-    r"(?:(?:帮我|帮忙|帮)?[指只纸知直志]给我看(?:一?下|看)?"
+    r"(?:(?:帮我|帮忙|帮)?[指只纸知直志点]给我看(?:一?下|看)?"
     r"|[给帮]我[指只](?:一?下|一指)?"
+    r"|[给帮]我看(?:一?下|看)?"
     r"|指一[下指]"
     r"|(?:引导我|带我|教我)(?:双击|右键|右击|点击|点一下|点开|点|打开|看看|看一下|看))"
 )
 _GUIDE_TARGET = re.compile(rf"^({_GUIDE_PREFIX_CORE})\s*(.*)$")
 _GUIDE_PENDING_RE = re.compile(
-    rf"^(?:{_GUIDE_PREFIX_CORE}|引导我|带我|教我|(?:帮我|帮忙|帮)?[指只纸知直志]给我(?:看)?|[给帮]我[指只])"
+    rf"^(?:{_GUIDE_PREFIX_CORE}|引导我|带我|教我|(?:帮我|帮忙|帮)?[指只纸知直志点]给我(?:看)?|[给帮]我[指只]|[给帮]我看)"
     r"(?:一下|下|一个|个|这个|那个)?$"
 )
 _GUIDE_SHORT_TARGET_RE = re.compile(rf"^(?:{_GUIDE_PREFIX_CORE})\s*[\u3400-\u9fff]$")
+_GUIDE_NON_TARGET_RE = re.compile(
+    r"(?:屏幕|画面|界面|页面|网页|桌面上|现在|上面|下面|这里|哪里|哪儿|"
+    r"有什么|是什么|什么|怎么|为什么|多少|报错|错误|日志|代码|内容|情况|状态|怎么样|对不对|行不行|"
+    r"总结|分析|描述|解释|翻译|检查|核对|帮我查|查一下|然后|并且|接着|[？?])"
+)
 
 
 def _clean_guide_surface(text: str) -> str:
@@ -290,11 +296,16 @@ def match(text: str, *, is_final: bool = True,
     if re.fullmatch(r"(?:关闭|退出|关掉|取消|停止)引导模式|(?:回到|恢复)操控模式", s):
         return Intent("guide_mode", text="off")
     if guide := _GUIDE_TARGET.fullmatch(_clean_guide_surface(text)):
-        prefix, label = guide.groups()
+        prefix, raw_label = guide.groups()
         quotes = " 《》「」『』“”\"'"
-        label = re.sub(r"^(?:一下|一个|那个|这个|的|\s|[，,：:])+", "", label).strip()
+        label = re.sub(r"^(?:一下|一个|那个|这个|的|\s|[，,：:])+", "", raw_label).strip()
         label = _click_label(label.strip(quotes)).strip(quotes)
         if not label or label in _BARE_FILLER_TARGETS:
+            return None
+        # Keep full-screen analysis / descriptive questions on the slow/vision path.
+        if re.match(r"^(?:(?:帮我|帮忙|帮)?点给我看|[给帮]我看)", prefix) and (
+            len(label) > 16 or _GUIDE_NON_TARGET_RE.search(raw_label) or _GUIDE_NON_TARGET_RE.search(label)
+        ):
             return None
         return Intent("guide_target", text=label, count=2 if "双击" in prefix else 1,
                       button="right" if ("右键" in prefix or "右击" in prefix) else "left",
@@ -586,6 +597,8 @@ def match(text: str, *, is_final: bool = True,
 
 INCOMPLETE_PREFIXES: frozenset[str] = frozenset({
     "指给我看", "指给我看看", "指给我看一下", "只给我看", "只给我看看", "只给我看一下",
+    "点给我看", "点给我看看", "点给我看一下", "给我看", "给我看看", "给我看一下",
+    "帮我看", "帮我看看", "帮我看一下",
     "给我指", "给我指一下", "帮我指", "帮我指一下", "指一下", "指一指",
     "引导我", "引导我右键", "引导我右击", "引导我点开", "引导我看", "引导我看看", "引导我看一下",
     "带我看", "教我看",

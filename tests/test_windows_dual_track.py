@@ -368,3 +368,119 @@ def test_prefetch_observation_converts_negative_coordinates_and_excludes_overlay
         17, time.monotonic(), 2.5, display, rect, (1800, 1200), rect, boxes))
     result = ocr.observe_window_boxes(17, rect, exclude_rect=(-1210, -200, -1050, -130))
     assert [(b.text, b.bbox) for b in result] == [("目标", (-1400, -180, -1300, -140))]
+
+
+def test_hud_over_desktop_slow_path_avoids_false_window_changed(rig, monkeypatch):
+    import os
+    from freefall.capture import desktop_uia
+
+    own_tk = _win32.ForegroundWindowInfo(
+        90, 90, "TkTopLevel", "TkTopLevel", os.getpid(), "Freefall", False, "self_process",
+    )
+    monkeypatch.setattr(_win32, "inspect_foreground_window", lambda: own_tk)
+    monkeypatch.setattr(_win32, "inspect_ocr_target", lambda: None)
+    monkeypatch.setattr("freefall.capture.displays.pick_display", lambda i: DisplayGeometry(1, 0, 0, 2560, 1600))
+    monkeypatch.setattr(desktop_uia, "list_desktop_icons", lambda: [
+        desktop_uia.DesktopIcon("此电脑", (8, 12, 112, 112)),
+    ])
+    monkeypatch.setattr(desktop_uia, "is_desktop_point_visible", lambda x, y, **kw: True)
+
+    callback = Mock()
+    rig.replies = [{"action": "click_id", "id": 1}]
+    res = rig.app.dispatch("screen", "给我看看这个页面", guide=True, live=True, on_guide=callback)
+    assert res.ok and res.channel == "guide-overlay" and not res.meta["acted"]
+    assert callback.call_args.args[0].bbox == (8, 12, 112, 112)
+    rig.backend.post.assert_not_called()
+
+    rig.replies = [{"action": "done", "reason": "桌面图标已确认"}]
+    res2 = rig.run("帮我看看当前页面有什么报错")
+    assert res2.ok and res2.channel == "slow-text" and res2.meta["status"] == "done"
+    assert len(rig.messages) == 2
+
+
+def test_hud_over_desktop_real_mid_task_switch_still_aborts_window_changed(rig, monkeypatch):
+    import os
+    from freefall.capture import desktop_uia
+
+    own_tk = _win32.ForegroundWindowInfo(
+        90, 90, "TkTopLevel", "TkTopLevel", os.getpid(), "Freefall", False, "self_process",
+    )
+    other_app = _win32.ForegroundWindowInfo(
+        888, 888, "Chrome_WidgetWin_1", "Chrome_WidgetWin_1", os.getpid() + 50, "Chrome", False, None,
+    )
+    fg = [own_tk]
+    monkeypatch.setattr(_win32, "inspect_foreground_window", lambda: fg[0])
+    monkeypatch.setattr(_win32, "inspect_ocr_target", lambda: None)
+    monkeypatch.setattr("freefall.capture.displays.pick_display", lambda i: DisplayGeometry(1, 0, 0, 2560, 1600))
+    monkeypatch.setattr(desktop_uia, "list_desktop_icons", lambda: [
+        desktop_uia.DesktopIcon("此电脑", (8, 12, 112, 112)),
+    ])
+    monkeypatch.setattr(desktop_uia, "is_desktop_point_visible", lambda x, y, **kw: True)
+
+    def switch_mid_request(*args):
+        fg[0] = other_app
+        return '{"action":"click_id","id":1}'
+
+    monkeypatch.setattr(planner, "request", switch_mid_request)
+    res = rig.run("给我看看这个页面")
+    assert not res.ok and res.meta["status"] == "blocked" and res.meta["reason"] == "window_changed"
+    rig.backend.post.assert_not_called()
+
+
+def test_hud_over_console_window_stays_blocked_and_does_not_fallback_to_desktop(rig, monkeypatch):
+    import os
+
+    own_tk = _win32.ForegroundWindowInfo(
+        90, 90, "TkTopLevel", "TkTopLevel", os.getpid(), "Freefall", False, "self_process",
+    )
+    console = _win32.ForegroundWindowInfo(
+        303, 303, "CASCADIA_HOSTING_WINDOW_CLASS", "CASCADIA_HOSTING_WINDOW_CLASS",
+        os.getpid() + 20, "Windows PowerShell", False, None,
+    )
+    monkeypatch.setattr(_win32, "inspect_foreground_window", lambda: own_tk)
+    monkeypatch.setattr(_win32, "inspect_ocr_target", lambda: (console, (0, 0, 1200, 800)))
+    req = Mock(side_effect=AssertionError("console must be blocked before slow request"))
+    monkeypatch.setattr(planner, "request", req)
+
+    res = rig.run("给我看看这个页面")
+    assert not res.ok and res.meta["status"] == "blocked" and res.meta["reason"] == "console_window"
+    req.assert_not_called()
+    rig.backend.post.assert_not_called()
+
+    # Direct foreground console (without HUD) must also remain blocked.
+    monkeypatch.setattr(_win32, "inspect_foreground_window", lambda: console)
+    monkeypatch.setattr(_win32, "inspect_ocr_target", lambda: None)
+    res_direct = rig.run("给我看看这个页面")
+    assert not res_direct.ok and res_direct.meta["status"] == "blocked"
+    req.assert_not_called()
+
+
+def test_hud_over_uipi_window_blocks_and_desktop_blocks_keyboard_input(rig, monkeypatch):
+    import os
+    from freefall.capture import desktop_uia
+
+    own_tk = _win32.ForegroundWindowInfo(
+        90, 90, "TkTopLevel", "TkTopLevel", os.getpid(), "Freefall", False, "self_process",
+    )
+    elevated = _win32.ForegroundWindowInfo(
+        404, 404, "UnityWndClass", "UnityWndClass", os.getpid() + 30, "AdminApp", True, None,
+    )
+    monkeypatch.setattr(_win32, "inspect_foreground_window", lambda: own_tk)
+    monkeypatch.setattr(_win32, "inspect_ocr_target", lambda: (elevated, (0, 0, 1200, 800)))
+    req = Mock(side_effect=AssertionError("uipi window must be blocked before slow request"))
+    monkeypatch.setattr(planner, "request", req)
+    res = rig.run("给我看看这个页面")
+    assert not res.ok and res.meta["uipi_blocked"]
+    req.assert_not_called()
+
+    # Desktop view behind HUD must reject direct keyboard injection (never type into HUD/desktop).
+    monkeypatch.setattr(_win32, "inspect_ocr_target", lambda: None)
+    monkeypatch.setattr("freefall.capture.displays.pick_display", lambda i: DisplayGeometry(1, 0, 0, 2560, 1600))
+    monkeypatch.setattr(desktop_uia, "list_desktop_icons", lambda: [
+        desktop_uia.DesktopIcon("此电脑", (8, 12, 112, 112)),
+    ])
+    monkeypatch.setattr(desktop_uia, "is_desktop_point_visible", lambda x, y, **kw: True)
+    monkeypatch.setattr(planner, "request", lambda *a: '{"action":"type_text","text":"页面"}')
+    res_kb = rig.run("给我看看这个页面")
+    assert not res_kb.ok and res_kb.meta["status"] == "invalid" and res_kb.meta["reason"] == "unsafe_target"
+    rig.backend.post.assert_not_called()

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import threading
@@ -15,6 +16,8 @@ import httpx
 from ..config import check_base_url
 from ..redact import redact
 from .session_memory import Turn
+
+_LOG = logging.getLogger(__name__)
 
 REQUEST_TIMEOUT = 2.9
 EXPLORER = {"CabinetWClass", "ExploreWClass"}
@@ -50,16 +53,57 @@ class Observation:
     rect: tuple[int, int, int, int]
     boxes: tuple
     window_class: str
+    allow_desktop: bool = False
 
 
-def foreground():
-    from .._win32 import inspect_foreground_window
+_DESKTOP_CLASSES = frozenset({"Progman", "WorkerW"})
+_CONSOLE_CLASSES = frozenset({"ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"})
+
+
+def _desktop_display_rect() -> tuple[int, int, int, int]:
+    from ..capture.displays import pick_display
+
+    display = pick_display(0)
+    x1, y1 = int(display.x), int(display.y)
+    return x1, y1, int(display.x + display.width_pt), int(display.y + display.height_pt)
+
+
+def foreground(*, allow_desktop: bool = False):
+    from .._win32 import inspect_foreground_window, inspect_ocr_target
     from ..capture.displays_win import popup_client_rect
 
     info = inspect_foreground_window()
     if info.uipi_blocked:
         raise PermissionError
-    if not info.hwnd or not info.safe or info.root_class_name in {"ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS"}:
+    if allow_desktop:
+        is_self = (
+            getattr(info, "blocked_reason", None) == "self_process"
+            or getattr(info, "pid", None) == os.getpid()
+        )
+        if is_self:
+            target = inspect_ocr_target()
+            if target:
+                u_info, u_rect = target
+                u_is_self = (
+                    getattr(u_info, "blocked_reason", None) == "self_process"
+                    or getattr(u_info, "pid", None) == os.getpid()
+                )
+                if not u_is_self:
+                    if u_info.uipi_blocked:
+                        raise PermissionError
+                    if not u_info.safe or u_info.root_class_name in _CONSOLE_CLASSES:
+                        raise UnsafeWindow(
+                            "console_window" if u_info.root_class_name in _CONSOLE_CLASSES
+                            else (getattr(u_info, "blocked_reason", None) or "unsafe_window")
+                        )
+                    rect = popup_client_rect(u_info.root_hwnd) or u_rect
+                    if not rect:
+                        raise UnsafeWindow
+                    return u_info.root_hwnd, u_info.title, rect, u_info.root_class_name
+            return 0, "桌面", _desktop_display_rect(), "Progman"
+        if getattr(info, "root_class_name", "") in _DESKTOP_CLASSES:
+            return 0, "桌面", _desktop_display_rect(), "Progman"
+    if not info.hwnd or not info.safe or info.root_class_name in _CONSOLE_CLASSES:
         raise UnsafeWindow
     rect = popup_client_rect(info.root_hwnd)
     if not rect:
@@ -67,21 +111,41 @@ def foreground():
     return info.root_hwnd, info.title, rect, info.root_class_name
 
 
-def observe(use_prefetch, exclude_rect, *, local_only=False, rapid_fallback=False):
+def observe(use_prefetch, exclude_rect, *, local_only=False, rapid_fallback=False, allow_desktop=False):
     """Limit model input, but let local uniqueness checks see the entire list."""
-    from ..capture.ocr_win import observe_window_boxes
+    from ..capture.ocr_win import OCRBox, observe_window_boxes
 
-    hwnd, title, rect, cls = before = foreground()
-    boxes = observe_window_boxes(hwnd, rect, use_prefetch=use_prefetch, exclude_rect=exclude_rect,
-                                 raw_words=local_only, rapid_fallback=rapid_fallback)
-    if foreground() != before:
-        raise UnsafeWindow
-    return Observation(hwnd, title, rect, tuple(boxes if local_only else boxes[:180]), cls)
+    hwnd, title, rect, cls = before = foreground(allow_desktop=allow_desktop)
+    boxes = []
+    if allow_desktop and cls in _DESKTOP_CLASSES:
+        try:
+            from ..capture.desktop_uia import is_desktop_point_visible, list_desktop_icons
+
+            for icon in list_desktop_icons():
+                if icon.offscreen:
+                    continue
+                cx, cy = icon.center
+                if is_desktop_point_visible(cx, cy, exclude_rect=exclude_rect):
+                    boxes.append(OCRBox(icon.name, icon.bbox, tier="desktop_uia"))
+        except Exception:
+            _LOG.debug("Desktop UIA observation failed; falling back to OCR", exc_info=True)
+            boxes = []
+    if not boxes:
+        boxes = observe_window_boxes(
+            hwnd, rect, use_prefetch=use_prefetch and not (allow_desktop and cls in _DESKTOP_CLASSES),
+            exclude_rect=exclude_rect, raw_words=local_only, rapid_fallback=rapid_fallback,
+        )
+    if foreground(allow_desktop=allow_desktop) != before:
+        raise UnsafeWindow("window_changed")
+    return Observation(
+        hwnd, title, rect, tuple(boxes if local_only else boxes[:180]), cls, allow_desktop=allow_desktop,
+    )
 
 
-def verify(view):
-    if foreground() != (view.hwnd, view.title, view.rect, view.window_class):
-        raise UnsafeWindow
+def verify(view, *, allow_desktop: bool = False):
+    use_desktop = allow_desktop or getattr(view, "allow_desktop", False) or view.window_class in _DESKTOP_CLASSES
+    if foreground(allow_desktop=use_desktop) != (view.hwnd, view.title, view.rect, view.window_class):
+        raise UnsafeWindow("window_changed")
 
 
 def _unique(pairs):
@@ -215,8 +279,17 @@ async def act(action, view, switch, stopped, *, task: str):
         return
 
     guard = _ClickGuard(switch, stopped)
-    if guard.initial_hwnd != view.hwnd or guard.stopped:
-        raise UnsafeWindow
+    is_desktop_view = view.window_class in _DESKTOP_CLASSES
+    is_self_fg = (
+        getattr(guard.initial, "blocked_reason", None) == "self_process"
+        or getattr(guard.initial, "pid", None) == os.getpid()
+    )
+    if not is_desktop_view and guard.initial_hwnd != view.hwnd and not (
+        getattr(view, "allow_desktop", False) and is_self_fg
+    ):
+        raise UnsafeWindow("window_changed")
+    if guard.stopped:
+        raise UnsafeWindow(guard.reason or "window_changed")
     backend = make_input_backend(live=True)
     backend.killswitch = switch
     executor = Executor(backend, SessionClock(), switch, live=True)
@@ -227,6 +300,7 @@ async def act(action, view, switch, stopped, *, task: str):
                 raise InvalidAction("unsafe_target", "目标包含敏感操作")
             l, t, r, b = box.bbox
             x, y = (l + r) // 2, (t + b) // 2
+            last_under_hwnd = [0]
 
             def valid_point(at_cursor=False):
                 verify(view)
@@ -236,12 +310,23 @@ async def act(action, view, switch, stopped, *, task: str):
                     raise PermissionError
                 if max(abs(cx - x), abs(cy - y)) > 6:
                     raise UnsafeWindow("cursor_moved")
-                if under.get("hwnd") != view.hwnd:
+                if is_desktop_view:
+                    from ..capture.desktop_uia import is_desktop_point_visible
+
+                    if under.get("self_window") or not is_desktop_point_visible(round(cx), round(cy)):
+                        raise UnsafeWindow("occluded")
+                elif under.get("hwnd") != view.hwnd:
                     raise UnsafeWindow("occluded")
+                if not under.get("overlay") and not under.get("self_window"):
+                    last_under_hwnd[0] = int(under.get("hwnd") or 0)
                 return not stopped()
 
             if not valid_point():
                 raise UnsafeWindow
+            if is_desktop_view and last_under_hwnd[0]:
+                guard.allow_hwnd(last_under_hwnd[0])
+            elif getattr(view, "allow_desktop", False) and is_self_fg and view.hwnd:
+                guard.allow_hwnd(view.hwnd)
             count = 2 if kind == "double_click_id" else 1
             if not await _post_click(executor, guard, x, y, "left", count,
                                      validate_point=lambda: valid_point(True)):
@@ -249,6 +334,11 @@ async def act(action, view, switch, stopped, *, task: str):
                     raise PermissionError
                 raise InterruptedError(guard.reason)
             return
+
+        if is_desktop_view:
+            raise InvalidAction("unsafe_target", "桌面场景不支持直接键盘输入")
+        if guard.initial_hwnd != view.hwnd:
+            raise UnsafeWindow("window_changed")
 
         if kind == "type_text":
             cmd = Command("type", {"text": action["text"]}, "")

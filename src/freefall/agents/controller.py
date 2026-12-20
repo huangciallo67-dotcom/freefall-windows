@@ -1183,7 +1183,10 @@ class TriAgentController:
             if actions and await _async_interruptible_sleep(0.18, switch):
                 raise InterruptedError
             return await planner.bounded(
-                lambda: planner.observe(not actions, exclude_rect, local_only=local, rapid_fallback=local_find),
+                lambda: planner.observe(
+                    not actions, exclude_rect,
+                    local_only=local, rapid_fallback=local_find, allow_desktop=not local,
+                ),
                 stopped, 2.95)
 
         try:
@@ -1741,7 +1744,7 @@ class TriAgentController:
             if (
                 (2 <= len(cleaned) <= 10 or cleaned in SINGLE_CHAR_WHITELIST)
                 and "\n" not in cleaned
-                and not re.search(r"[？?]|(什么|怎么|为什么|多少|哪里|帮我查|帮我看|屏幕|描述|总结|翻译|写代码|重构)", cleaned)
+                and not re.search(r"[？?]|(什么|怎么|为什么|多少|哪里|帮我查|帮我看|给我看|屏幕|画面|页面|网页|描述|总结|翻译|写代码|重构)", cleaned)
             ):
                 bare_label = cleaned
 

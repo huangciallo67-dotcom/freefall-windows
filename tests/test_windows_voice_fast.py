@@ -223,7 +223,9 @@ def test_win_app_uses_default_silence_and_controller_blocks_bare_open(monkeypatc
     find.assert_not_called()
 
 
-@pytest.mark.parametrize("prefix", ["指给我看", "只给我看看", "给我指", "帮我指一下", "引导我看"])
+@pytest.mark.parametrize("prefix", [
+    "指给我看", "只给我看看", "点给我看", "给我看", "给我看看", "帮我看看", "给我指", "帮我指一下", "引导我看",
+])
 def test_pause_after_guide_prefix_extends_to_750ms_and_completes(monkeypatch, prefix):
     monkeypatch.setattr(voice, "ThreadPoolExecutor", InlinePool)
     bare, _ = listen([tone(700)] * 18 + [tone(0)] * 45, prefix,
@@ -231,10 +233,10 @@ def test_pause_after_guide_prefix_extends_to_750ms_and_completes(monkeypatch, pr
     assert bare.ok and bare.metrics.tail_wait_ms == 760
 
     def decode(audio):
-        text = f"{prefix}明日方舟" if len(audio) > (18 + 25) * voice.CHUNK_SAMPLES else prefix
+        text = f"{prefix}此电脑" if len(audio) > (18 + 25) * voice.CHUNK_SAMPLES else prefix
         return voice.VoiceResult(ok=True, text=text, engine="mock")
 
     full, _ = listen([tone(700)] * 18 + [tone(0)] * 25 + [tone(900)] * 20 + [tone(0)] * 50,
                      decode, fast_command_matcher=instant.is_complete_fast_command)
-    assert full.ok and full.text == f"{prefix}明日方舟"
-    assert instant.match(full.text) == instant.Intent("guide_target", text="明日方舟")
+    assert full.ok and full.text == f"{prefix}此电脑"
+    assert instant.match(full.text) == instant.Intent("guide_target", text="此电脑")

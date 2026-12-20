@@ -594,3 +594,74 @@ def test_behind_hud_never_reuses_exclude_rect_as_focus_roi(screen, monkeypatch):
     assert search.call_args.kwargs["focus_rect"] is None
     assert search.call_args.kwargs["mode"] == "guide"
 
+
+@pytest.mark.parametrize("phrase,label", [
+    ("给我看看此电脑", "此电脑"),
+    ("给我看此电脑", "此电脑"),
+    ("给我看一下设置", "设置"),
+    ("点给我看此电脑", "此电脑"),
+    ("点给我看设置", "设置"),
+    ("点给我看看明日方舟", "明日方舟"),
+    ("点给我看一下回收站", "回收站"),
+    ("帮我看设置", "设置"),
+    ("帮我看看此电脑", "此电脑"),
+    ("帮我看一下回收站", "回收站"),
+    ("请给我看看此电脑", "此电脑"),
+])
+def test_give_me_look_and_dian_gei_wo_kan_match_guide_target(phrase, label):
+    intent = instant.match(phrase)
+    assert intent is not None and intent.kind == "guide_target" and intent.text == label
+    assert instant.is_complete_fast_command(phrase)
+
+
+@pytest.mark.parametrize("phrase", [
+    "给我看看屏幕",
+    "给我看屏幕",
+    "给我看看这个页面",
+    "给我看这个页面",
+    "帮我看看当前页面有什么报错",
+    "帮我看一下网页",
+    "给我看看画面内容",
+    "点给我看看屏幕",
+    "点给我看看这个页面",
+])
+def test_fullscreen_analysis_phrases_not_hijacked_by_guide_prefix(phrase):
+    assert instant.match(phrase) is None
+    assert not instant.is_pending_verb_prefix(phrase)
+    assert not instant.is_complete_fast_command(phrase)
+
+
+@pytest.mark.parametrize("phrase", [
+    "点给我看", "点给我看看", "点给我看一下",
+    "给我看", "给我看看", "给我看一下", "给我看看这个",
+    "帮我看", "帮我看看", "帮我看一下",
+])
+def test_give_me_look_bare_prefixes_pending_and_deferred(phrase):
+    assert instant.match(phrase) is None
+    assert instant.is_pending_verb_prefix(phrase)
+    assert instant.defer_preview(phrase)
+    assert not instant.is_complete_fast_command(phrase)
+
+
+@pytest.mark.parametrize("phrase", ["给我看看此电脑", "点给我看此电脑"])
+def test_give_me_look_routes_to_guide_fast_lane_without_slow_planner(screen, monkeypatch, phrase):
+    from freefall.capture import desktop_uia
+
+    ocr_win.take_prefetched_match.return_value = None
+    display = DisplayGeometry(1, 0, 0, 2560, 1600, 1.0, True)
+    monkeypatch.setattr("freefall.capture.displays.pick_display", lambda index: display)
+    own_tk = _win32.ForegroundWindowInfo(90, 90, "TkTopLevel", "TkTopLevel", os.getpid(), "Freefall", False, "self_process")
+    monkeypatch.setattr(_win32, "inspect_foreground_window", lambda: own_tk)
+    monkeypatch.setattr(_win32, "inspect_ocr_target", lambda: None)
+    uia_match = desktop_uia.DesktopIconMatch("此电脑", "此电脑", (4, 8, 112, 108), 1.0, "exact", 12.0)
+    monkeypatch.setattr(desktop_uia, "find_desktop_icon", Mock(return_value=uia_match))
+    slow_req = Mock(side_effect=AssertionError("should not fall back to slow planner"))
+    monkeypatch.setattr(text_planner, "request", slow_req)
+    callback = Mock()
+
+    result = screen.dispatch("screen", phrase, live=True, on_guide=callback)
+    assert result.ok and result.channel == "guide-overlay" and not result.meta["acted"]
+    assert callback.call_args.args[0].bbox == (4, 8, 112, 108)
+    assert result.meta["tier"] == "desktop_uia"
+    slow_req.assert_not_called()
+
