@@ -36,9 +36,12 @@ def test_blank_edge(popup, monkeypatch, word):
 
 
 @pytest.mark.parametrize("word", [
-    "点击任意区域", "点击任意位置", "点击任意地方",
-    "点任意区域", "点任意位置", "点任意地方",
+    "点击任意区域", "点击任意位置", "点击任意地方", "点击任意界面", "点击任意屏幕",
+    "点任意区域", "点任意位置", "点任意地方", "点任意界面", "点任意屏幕", "点任意见面",
+    "点一下任意界面", "任意界面", "任意屏幕", "任意区域",
+    "空白界面", "空白屏幕", "点击空白界面", "点空白界面", "点一下空白界面",
     "点击空白处", "点空白处", "点一下空白处", "点一下空白", "随便点一下", "点一下屏幕",
+    "即任意界面", "即任意见面", "即任意区域", "即任意位置", "点击任意见面",
     "请点击任意区域吧", "点击 任意区域",
 ])
 def test_click_anywhere_routes_without_ocr_or_capture(popup, monkeypatch, word):
@@ -61,9 +64,17 @@ def test_click_anywhere_routes_without_ocr_or_capture(popup, monkeypatch, word):
 
 
 def test_click_anywhere_preserves_normal_text_clicks():
-    for phrase, expected in (("点击设置", "设置"), ("点击开始游戏", "开始游戏"), ("点击区域设置", "区域设置")):
+    for phrase, expected in (
+        ("点击设置", "设置"),
+        ("点击开始游戏", "开始游戏"),
+        ("点击区域设置", "区域设置"),
+        ("点击界面设置", "界面设置"),
+    ):
         got = instant.match(phrase)
         assert got is not None and got.kind == "click_text" and got.text == expected
+    for non_anywhere in ("愿意见面", "见面", "任意见面", "我们愿意见面"):
+        got = instant.match(non_anywhere)
+        assert got is None or got.kind != "click_anywhere"
 
 
 def test_click_anywhere_behind_hud_dodges_exclude_rect(popup, monkeypatch):

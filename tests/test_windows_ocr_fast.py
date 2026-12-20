@@ -76,3 +76,56 @@ def test_ocr_frame_cache_hit_miss_and_ttl(monkeypatch):
     ocr.clear_ocr_cache()
     assert not cached()
     assert ocr._run_winrt_pass.call_count == 4
+
+
+def test_rapidocr_downscales_hires_frame_and_maps_coordinates_precisely():
+    pytest.importorskip("numpy")
+    seen_shapes = []
+    factory = sys.modules["rapidocr_onnxruntime"].RapidOCR
+
+    def fake_rapid(arr, use_cls=False):
+        seen_shapes.append(arr.shape)
+        if arr.shape == (800, 1280, 3):
+            return ([([[587.5, 600.0], [740.0, 600.0], [740.0, 640.0], [587.5, 640.0]], "START", 0.98)], None)
+        if arr.shape == (600, 800, 3):
+            return ([([[100, 200], [180, 200], [180, 240], [100, 240]], "START", 0.97)], None)
+        if arr.shape == (536, 1280, 3):
+            return ([([[640, 268], [768, 268], [768, 300], [640, 300]], "START", 0.96)], None)
+        return ([], None)
+
+    factory.return_value.side_effect = fake_rapid
+
+    # 1. Direct _run_rapid_pass downscales 2560x1600 -> 1280x800 and maps bbox accurately back.
+    hi = Image.new("RGB", (2560, 1600))
+    boxes = ocr._bounded(lambda: ocr._run_rapid_pass(hi, high_res=False), 2.0)
+    assert seen_shapes[-1] == (800, 1280, 3)
+    assert [(b.text, b.bbox) for b in boxes] == [("START", (1175, 1200, 1480, 1280))]
+
+    # 2. Small 800x600 frame is never upscaled.
+    small = Image.new("RGB", (800, 600))
+    small_boxes = ocr._bounded(lambda: ocr._run_rapid_pass(small, high_res=False), 2.0)
+    assert seen_shapes[-1] == (600, 800, 3)
+    assert [(b.text, b.bbox) for b in small_boxes] == [("START", (100, 200, 180, 240))]
+
+    # 3. Ultrawide 3440x1440 uses actual rounded work dimensions for exact back-projection.
+    wide = Image.new("RGB", (3440, 1440))
+    wide_boxes = ocr._bounded(lambda: ocr._run_rapid_pass(wide, high_res=True), 2.0)
+    assert seen_shapes[-1] == (536, 1280, 3)
+    assert wide_boxes[0].bbox == (1720, 720, 2064, 806)
+
+    # 4. End-to-end find_text_on_image fallback runs both rapid_fast and rapid_high at <=1280px.
+    seen_shapes.clear()
+    calls = [0]
+
+    def fast_miss_high_hit(arr, use_cls=False):
+        seen_shapes.append(arr.shape)
+        calls[0] += 1
+        if calls[0] == 1:
+            return ([], None)
+        return ([([[588, 600], [740, 600], [740, 640], [588, 640]], "START", 0.98)], None)
+
+    factory.return_value.side_effect = fast_miss_high_hit
+    hit = ocr.find_text_on_image(hi, "START", bypass_cache=True)
+    assert hit is not None and hit.tier == "rapid_high"
+    assert hit.bbox == (1176, 1200, 1480, 1280)
+    assert seen_shapes == [(800, 1280, 3), (800, 1280, 3)]

@@ -301,14 +301,29 @@ def _win_boxes(lines) -> list[OCRBox]:
     return boxes
 
 
-def _rapid_boxes(results) -> list[OCRBox]:
+def _rapid_boxes(
+    results,
+    *,
+    sx: float = 1.0,
+    sy: float = 1.0,
+    bounds: tuple[int, int] | None = None,
+) -> list[OCRBox]:
     boxes = []
     for item in results or []:
         if not item or len(item) < 2:
             continue
         xs, ys = zip(*item[0])
-        boxes.append(OCRBox(str(item[1] or "").strip(),
-                            (round(min(xs)), round(min(ys)), round(max(xs)), round(max(ys))),
+        x1, y1 = round(min(xs) * sx), round(min(ys) * sy)
+        x2, y2 = round(max(xs) * sx), round(max(ys) * sy)
+        if bounds is not None:
+            bw, bh = bounds
+            x1 = max(0, min(bw, x1))
+            y1 = max(0, min(bh, y1))
+            x2 = max(x1, min(bw, x2))
+            y2 = max(y1, min(bh, y2))
+            if x2 <= x1 or y2 <= y1:
+                continue
+        boxes.append(OCRBox(str(item[1] or "").strip(), (x1, y1, x2, y2),
                             float(item[2]) if len(item) > 2 else 1.0))
     return boxes
 
@@ -790,7 +805,7 @@ def _get_rapid_ocr(high_res: bool = False):
     try:
         from rapidocr_onnxruntime import RapidOCR
         engine = RapidOCR(
-            use_cls=False, det_limit_side_len=1152 if high_res else 736,
+            use_cls=False, det_limit_side_len=960 if high_res else 736,
             intra_op_num_threads=min(12, max(4, (os.cpu_count() or 8) // 2)), rec_batch_num=6,
         )
     except Exception:
@@ -871,15 +886,38 @@ def _run_winrt_pass(img: Image.Image | Any) -> list[OCRBox]:
             pass
 
 
+# Downscale >1600px frames to 1280px for crisp CRNN crops while DBNet det_limit_side_len (736/960) stays <=600ms.
+RAPID_HIRES_THRESHOLD = 1600
+RAPID_MAX_SIDE = 1280
+
+
 def _run_rapid_pass(img: Image.Image, *, high_res: bool) -> list[OCRBox]:
     rapid = _get_rapid_ocr(high_res=high_res)
     if rapid is None:
         return []
     import numpy as np
 
+    orig_w, orig_h = img.size
+    longest = max(orig_w, orig_h)
+    work = img
+    if longest > RAPID_HIRES_THRESHOLD:
+        scale = RAPID_MAX_SIDE / longest
+        work = img.resize(
+            (max(1, round(orig_w * scale)), max(1, round(orig_h * scale))),
+            Image.Resampling.BILINEAR,
+        )
+    if work.mode != "RGB":
+        work = work.convert("RGB")
     if high_res:
-        img = ImageEnhance.Sharpness(ImageOps.autocontrast(img, cutoff=1)).enhance(1.6)
-    results, _ = rapid(np.asarray(img), use_cls=False)
+        work = ImageEnhance.Sharpness(ImageOps.autocontrast(work, cutoff=1)).enhance(1.6)
+    results, _ = rapid(np.asarray(work), use_cls=False)
+    if work.size != (orig_w, orig_h):
+        return _rapid_boxes(
+            results,
+            sx=orig_w / max(1, work.width),
+            sy=orig_h / max(1, work.height),
+            bounds=(orig_w, orig_h),
+        )
     return _rapid_boxes(results)
 
 
@@ -1221,10 +1259,10 @@ def find_text_on_image(
         # window behind it. Use full-frame recognition only without a usable crop.
         if focus != full:
             passes.extend([("winrt_roi", focus, winrt_limit), ("rapid_fast", focus, 1024),
-                           ("rapid_high", focus, 1600)])
+                           ("rapid_high", focus, RAPID_MAX_SIDE)])
         else:
-            passes.extend([("winrt_full", full, winrt_limit), ("rapid_fast", full, 1280),
-                           ("rapid_high", full, 1600)])
+            passes.extend([("winrt_full", full, winrt_limit), ("rapid_fast", full, RAPID_MAX_SIDE),
+                           ("rapid_high", full, RAPID_MAX_SIDE)])
     else:
         # Run fast WinRT (ROI then full screen) before slow RapidOCR fallback so
         # a missed background ROI never burns the whole budget before full-screen scan.
@@ -1232,8 +1270,8 @@ def find_text_on_image(
             passes.append(("winrt_roi", focus, winrt_limit))
         passes.append(("winrt_full", full, winrt_limit))
         if focus != full:
-            passes.extend([("rapid_fast", focus, 1024), ("rapid_high", focus, 1600)])
-        passes.extend([("rapid_fast", full, 1280), ("rapid_high", full, 1600)])
+            passes.extend([("rapid_fast", focus, 1024), ("rapid_high", focus, RAPID_MAX_SIDE)])
+        passes.extend([("rapid_fast", full, RAPID_MAX_SIDE), ("rapid_high", full, RAPID_MAX_SIDE)])
     with _STATE:
         _worker()
         generation = _OCR_CACHE.generation
