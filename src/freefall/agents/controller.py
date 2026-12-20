@@ -1817,7 +1817,13 @@ class TriAgentController:
                     )
                     underlying = find_underlying if find_guard else (inspect_ocr_target() if behind_hud else None)
                     if underlying:
-                        info, _ = underlying
+                        u_info, _ = underlying
+                        if (getattr(u_info, "blocked_reason", None) == "self_process"
+                                or getattr(u_info, "pid", None) == os.getpid()):
+                            underlying = None
+                            info = None
+                        else:
+                            info = u_info
                     elif behind_hud:
                         info = None
                     window_class = getattr(info, "root_class_name", "") if info is not None else ""
@@ -1829,7 +1835,7 @@ class TriAgentController:
 
                     can_remember = (opening and info is not None and target_hwnd
                                     and (desktop or getattr(info, "safe", False)) and not info.uipi_blocked)
-                    mode = "explorer" if explorer else "opening" if opening else None
+                    mode = "guide" if step_guide else "explorer" if explorer else "opening" if opening else None
 
                     def missed_open(*, timed_out=False):
                         if not can_remember or guard.stopped or not self.memory.current(epoch):
@@ -1883,7 +1889,14 @@ class TriAgentController:
                             width, height = img.width, img.height
                             sx_scale = width / max(1.0, display.width_pt)
                             img_exclude = image_rect(exclude_rect, display, (width, height))
-                            rect = underlying[1] if underlying else (None if behind_hud else get_active_target_window_rect())
+                            if underlying:
+                                rect = underlying[1]
+                            elif behind_hud or window_class in {"Progman", "WorkerW"}:
+                                rect = None
+                            else:
+                                rect = get_active_target_window_rect()
+                            if exclude_rect and rect == exclude_rect:
+                                rect = None
                             img_focus = image_rect(rect, display, (width, height))
                             emit(f"OCR class={window_class} hwnd={target_hwnd} HUD={behind_hud} "
                                  f"frame={width}x{height} ROI={img_focus} 准备={(time.perf_counter()-search_start)*1000:.1f}ms")

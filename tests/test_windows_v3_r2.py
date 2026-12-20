@@ -86,12 +86,13 @@ def test_cache_dimensions_and_release(frame, monkeypatch):
 
 
 def test_roi_order(frame, monkeypatch):
-    read = Mock(side_effect=[[], [], [], [ocr.OCRBox("设置", (130, 5, 150, 25))]])
+    read = Mock(side_effect=[[], [ocr.OCRBox("设置", (130, 5, 150, 25))]])
     monkeypatch.setattr(ocr, "_read_region", read)
     roi = (0, 0, 80, 80)
     result = ocr.search_text(frame, "设置", focus_rect=roi)
     assert result.match.center == (140, 15)
-    assert [c.args[1] for c in read.call_args_list] == [roi] * 3 + [(0, 0, 200, 100)]
+    assert [c.args[1] for c in read.call_args_list] == [roi, (0, 0, 200, 100)]
+    assert [c.args[2] for c in read.call_args_list] == ["winrt_roi", "winrt_full"]
 
 
 def test_single_character(frame, monkeypatch):

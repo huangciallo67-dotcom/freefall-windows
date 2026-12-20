@@ -385,7 +385,7 @@ def test_cache_and_roi(monkeypatch, empty):
     other = query(left)
     assert read.call_count == before * 2
     fallback = query(left, left)
-    assert read.call_count == before * 3 + (0 if empty else 3)
+    assert read.call_count == before * 3 + (0 if empty else 1)
     if not empty:
         assert first.center == fallback.center == (520, 20)
         assert other.center == (20, 20) and fallback.tier == "winrt_full"

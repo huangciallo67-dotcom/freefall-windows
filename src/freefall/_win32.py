@@ -196,6 +196,94 @@ def is_overlay_window(api, hwnd, class_name=None):
         style & 0x08000000 or style & layered_transparent == layered_transparent)  # WS_EX_NOACTIVATE
 
 
+_INTERACTIVE_GAME_AND_APP_CLASSES = frozenset({
+    "UnityWndClass", "UnrealWindow", "SDL_app", "GLFW30",
+    "CabinetWClass", "ExploreWClass", "ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS",
+})
+
+
+def _get_dwm_attr_fn():
+    """Load DwmGetWindowAttribute once per scan; returns None if unavailable or mocked."""
+    try:
+        dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        fn = getattr(dwmapi, "DwmGetWindowAttribute", None)
+        if not isinstance(fn, ctypes._CFuncPtr):
+            return None
+        fn.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        fn.restype = ctypes.c_long
+        return fn
+    except Exception:
+        return None
+
+
+def _is_cloaked_window(hwnd: int, dwm_fn=None) -> bool:
+    """True when DWM marks a window cloaked (invisible UWP/virtual-desktop shell window)."""
+    if not hwnd or hwnd <= 0:
+        return False
+    fn = dwm_fn if dwm_fn is not None else _get_dwm_attr_fn()
+    if fn is None:
+        return False
+    try:
+        cloaked = wintypes.DWORD(0)
+        rc = fn(wintypes.HWND(hwnd), 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))  # DWMWA_CLOAKED
+        return rc == 0 and bool(cloaked.value)
+    except Exception:
+        return False
+
+
+def _is_non_app_roi_window(
+    api,
+    hwnd: int,
+    cls_name: str,
+    my_pid: int,
+    skip_classes: set[str],
+    *,
+    dwm_fn=None,
+) -> tuple[bool, int | None, int | None]:
+    """Return (exclude, ex_style_or_none, title_len_or_none) for ROI filtering.
+
+    Excludes tool windows, transparent/cloaked widgets, disabled shells and desktop gadgets,
+    while preserving fullscreen games and interactive layered app windows.
+    """
+    if not hwnd or cls_name in skip_classes or is_overlay_window(api, hwnd, cls_name):
+        return True, None, None
+    ex_style = api.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
+    ex_int = ex_style if isinstance(ex_style, int) else None
+    title_len_raw = api.GetWindowTextLengthW(hwnd) if callable(getattr(api, "GetWindowTextLengthW", None)) else None
+    title_len = title_len_raw if isinstance(title_len_raw, int) else None
+    if ex_int is not None:
+        # WS_EX_TOOLWINDOW (0x80), WS_EX_TRANSPARENT (0x20), WS_EX_NOACTIVATE (0x08000000)
+        if ex_int & (0x00000080 | 0x00000020 | 0x08000000):
+            return True, ex_int, title_len
+        if ex_int & 0x00080000:  # WS_EX_LAYERED: skip invisible/mostly transparent gadgets
+            glwa = getattr(api, "GetLayeredWindowAttributes", None)
+            if callable(glwa):
+                cr = wintypes.COLORREF(0)
+                alpha = ctypes.c_ubyte(255)
+                flags = wintypes.DWORD(0)
+                ok = glwa(hwnd, ctypes.byref(cr), ctypes.byref(alpha), ctypes.byref(flags))
+                if isinstance(ok, int) and ok and (flags.value & 0x2) and alpha.value < 64:
+                    return True, ex_int, title_len
+    wnd_style = api.GetWindowLongW(hwnd, -16)  # GWL_STYLE
+    if isinstance(wnd_style, int) and (wnd_style & 0x08000000):  # WS_DISABLED
+        return True, ex_int, title_len
+    get_win = getattr(api, "GetWindow", None)
+    if callable(get_win):
+        owner = get_win(hwnd, 4)  # GW_OWNER
+        if isinstance(owner, int) and owner:
+            owner_pid = wintypes.DWORD(0)
+            api.GetWindowThreadProcessId(owner, ctypes.byref(owner_pid))
+            if int(owner_pid.value) == my_pid:
+                return True, ex_int, title_len
+            owner_cls = ctypes.create_unicode_buffer(128)
+            api.GetClassNameW(owner, owner_cls, 128)
+            if owner_cls.value in skip_classes:
+                return True, ex_int, title_len
+    if _is_cloaked_window(hwnd, dwm_fn):
+        return True, ex_int, title_len
+    return False, ex_int, title_len
+
+
 def _active_target_window() -> tuple[int, tuple[int, int, int, int]] | None:
     """Return the HWND and physical bounds of the same visible non-Freefall app.
 
@@ -219,7 +307,22 @@ def _active_target_window() -> tuple[int, tuple[int, int, int, int]] | None:
     user32.IsIconic.restype = wintypes.BOOL
     user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     user32.GetClassNameW.restype = ctypes.c_int
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = wintypes.LONG
+    for attr, args, res in (
+        ("GetWindowTextLengthW", [wintypes.HWND], ctypes.c_int),
+        ("GetWindow", [wintypes.HWND, wintypes.UINT], wintypes.HWND),
+        ("GetLayeredWindowAttributes", [
+            wintypes.HWND, ctypes.POINTER(wintypes.COLORREF),
+            ctypes.POINTER(ctypes.c_ubyte), ctypes.POINTER(wintypes.DWORD),
+        ], wintypes.BOOL),
+    ):
+        fn = getattr(user32, attr, None)
+        if isinstance(fn, ctypes._CFuncPtr):
+            fn.argtypes = args
+            fn.restype = res
 
+    dwm_fn = _get_dwm_attr_fn()
     my_pid = os.getpid()
     skip_classes = {"Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW", "Windows.UI.Core.CoreWindow"}
 
@@ -236,7 +339,11 @@ def _active_target_window() -> tuple[int, tuple[int, int, int, int]] | None:
                 return None
         cls_buf = ctypes.create_unicode_buffer(128)
         user32.GetClassNameW(root, cls_buf, 128)
-        if cls_buf.value in skip_classes or is_overlay_window(user32, root, cls_buf.value):
+        cls_name = cls_buf.value
+        excluded, ex_int, title_len = _is_non_app_roi_window(
+            user32, root, cls_name, my_pid, skip_classes, dwm_fn=dwm_fn,
+        )
+        if excluded:
             return None
         rect = wintypes.RECT()
         if not user32.GetWindowRect(root, ctypes.byref(rect)):
@@ -245,6 +352,13 @@ def _active_target_window() -> tuple[int, tuple[int, int, int, int]] | None:
         h = rect.bottom - rect.top
         if w < 240 or h < 160:
             return None
+        # Filter untitled non-fullscreen topmost widgets/toolbars without rejecting fullscreen games.
+        is_topmost_non_app = ex_int is not None and bool(ex_int & 0x00000008) and not (ex_int & 0x00040000)
+        if cls_name not in _INTERACTIVE_GAME_AND_APP_CLASSES:
+            if is_topmost_non_app and title_len == 0 and (w < 1200 or h < 700):
+                return None
+            if (title_len == 0 or is_topmost_non_app) and (w < 320 or h < 200):
+                return None
         return root, (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
 
     # 1. Foreground window if it isn't Freefall itself

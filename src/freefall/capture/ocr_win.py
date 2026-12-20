@@ -949,6 +949,7 @@ def _foreground():
 
 
 EXPLORER_WINRT_LIMIT = 2560
+RAPID_MIN_BUDGET_S = 0.35
 
 
 def _window_winrt_limit(hwnd):
@@ -1143,6 +1144,7 @@ def search_text(img, query, *, timeout_s=4.0, recapture=None, cancelled=None,
         _JOB.cancelled = cancelled
         _JOB.window = hwnd, dpi_scale
         _JOB.timing = timing
+        _JOB.deadline = deadline
         if cancelled and cancelled():
             return OCRResult("empty")
         frame = recapture() if extra else img
@@ -1208,22 +1210,41 @@ def find_text_on_image(
 
     passes = []
     winrt_limit = EXPLORER_WINRT_LIMIT if mode == "explorer" else 1600
-    if focus != full:
-        passes.extend([("winrt_roi", focus, winrt_limit), ("rapid_fast", focus, 1024),
-                       ("rapid_high", focus, 1600)])
-    # Explorer opens are scoped to the current folder. Never search an unrelated
-    # window behind it. Use full-frame recognition only without a usable crop.
-    if not passes or mode != "explorer":
-        passes.extend([("winrt_full", full, winrt_limit), ("rapid_fast", full, 1280),
-                       ("rapid_high", full, 1600)])
+    if mode == "explorer":
+        # Explorer opens are scoped to the current folder. Never search an unrelated
+        # window behind it. Use full-frame recognition only without a usable crop.
+        if focus != full:
+            passes.extend([("winrt_roi", focus, winrt_limit), ("rapid_fast", focus, 1024),
+                           ("rapid_high", focus, 1600)])
+        else:
+            passes.extend([("winrt_full", full, winrt_limit), ("rapid_fast", full, 1280),
+                           ("rapid_high", full, 1600)])
+    else:
+        # Run fast WinRT (ROI then full screen) before slow RapidOCR fallback so
+        # a missed background ROI never burns the whole budget before full-screen scan.
+        if focus != full:
+            passes.append(("winrt_roi", focus, winrt_limit))
+        passes.append(("winrt_full", full, winrt_limit))
+        if focus != full:
+            passes.extend([("rapid_fast", focus, 1024), ("rapid_high", focus, 1600)])
+        passes.extend([("rapid_fast", full, 1280), ("rapid_high", full, 1600)])
     with _STATE:
         _worker()
         generation = _OCR_CACHE.generation
     regions = {}
+    deadline = getattr(_JOB, "deadline", None)
+    winrt_succeeded = False
     for tier, roi, limit in passes:
         _worker()
         if _JOB.cancelled and _JOB.cancelled():
             return None
+        if not tier.startswith("winrt") and deadline is not None:
+            remaining = deadline - time.monotonic()
+            # When WinRT ran normally, require enough budget before starting slow RapidOCR.
+            # If WinRT itself errored out, still permit rapid_fast while any budget remains.
+            min_needed = RAPID_MIN_BUDGET_S if (winrt_succeeded or tier != "rapid_fast") else 0.0
+            if remaining <= 0.0 or remaining < min_needed:
+                continue
         if roi not in regions:
             region = img if roi == full else img.crop(roi)
             thumb = compute_thumbnail(region)
@@ -1250,6 +1271,8 @@ def find_text_on_image(
                     _, begin = timing.pop("active")
                     timing[engine] = timing.get(engine, 0.0) + (time.perf_counter() - begin) * 1000
             _OCR_CACHE.put(key, tier, digest, boxes, generation=generation, thumb=thumb, frame_size=region.size)
+        if tier.startswith("winrt"):
+            winrt_succeeded = True
         hit = match_ocr_boxes(query, boxes, min_score=min_score, exclude_rect=exclude_rect, tier=tier,
                               strict=True, focus=focus)
         if hit:

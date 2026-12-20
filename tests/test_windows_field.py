@@ -532,13 +532,14 @@ def test_click_and_empty_open_keep_rapid(monkeypatch, explorer_ocr, task, first)
     info.root_class_name = "UnityWndClass"
     monkeypatch.setattr(_win32, "inspect_foreground_window", lambda: info)
     read = Mock(side_effect=[[ocr.OCRBox(first, (130, 90, 230, 120))] if first else [],
+                             [],
                              [ocr.OCRBox(task[2:], (130, 90, 230, 120))]])
     monkeypatch.setattr(ocr, "_read_region", read)
     monkeypatch.setattr(_win32, "focus_window_at", lambda *a: 17)
     monkeypatch.setattr(_win32, "decide_click_count_at", lambda *a, **kw: SimpleNamespace(click_count=1, reason="test"))
     result = explorer_ocr.run(task)
     assert result.ok and result.meta["tier"] == "rapid_fast"
-    assert [c.args[2] for c in read.call_args_list] == ["winrt_roi", "rapid_fast"]
+    assert [c.args[2] for c in read.call_args_list] == ["winrt_roi", "winrt_full", "rapid_fast"]
     assert not explorer_ocr.app.memory.pending_open
 
 

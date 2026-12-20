@@ -463,3 +463,134 @@ def test_image_rect_and_ocr_roi_clamp_bounds(monkeypatch):
     monkeypatch.setattr(_win32, "inspect_ocr_target", lambda: (app_info, (0, 0, 1200, 900)))
     assert ocr_win._foreground() == (303, (0, 0, 1200, 900))
 
+
+def test_winrt_full_runs_before_rapidocr_and_hits_in_guide_mode(monkeypatch):
+    monkeypatch.setattr(ocr_win, "sys", NS(platform="win32"))
+    monkeypatch.setattr(ocr_win, "_OCR_CACHE", ocr_win.OCRFrameCache())
+    calls = []
+
+    def fake_read(region, roi, tier, limit):
+        calls.append((tier, roi))
+        if tier == "winrt_roi":
+            return [ocr_win.OCRBox("无关文字", (760, 1280, 900, 1320))]
+        if tier == "winrt_full":
+            return [ocr_win.OCRBox("此电脑", (40, 60, 120, 90))]
+        raise AssertionError(f"RapidOCR should not run before full-screen WinRT: {tier}")
+
+    monkeypatch.setattr(ocr_win, "_read_region", fake_read)
+    img = Image.new("RGB", (2560, 1600))
+    res = ocr_win.search_text(img, "此电脑", focus_rect=(746, 1270, 2070, 1600), mode="guide")
+    assert res.status == "ok" and res.match is not None and res.match.tier == "winrt_full"
+    assert calls == [("winrt_roi", (746, 1270, 2070, 1600)), ("winrt_full", (0, 0, 2560, 1600))]
+
+
+def test_rapidocr_skipped_when_budget_too_tight_after_winrt(monkeypatch):
+    monkeypatch.setattr(ocr_win, "sys", NS(platform="win32"))
+    monkeypatch.setattr(ocr_win, "_OCR_CACHE", ocr_win.OCRFrameCache())
+    tiers = []
+
+    def fake_read(region, roi, tier, limit):
+        tiers.append(tier)
+        return []
+
+    monkeypatch.setattr(ocr_win, "_read_region", fake_read)
+    img = Image.new("RGB", (640, 480))
+    res = ocr_win.search_text(img, "此电脑", focus_rect=(100, 100, 400, 300), timeout_s=0.20, mode="guide")
+    assert res.status == "empty"
+    assert tiers == ["winrt_roi", "winrt_full"]
+
+    # If WinRT itself fails, rapid_fast fallback still gets a chance while budget > 0.
+    tiers.clear()
+    monkeypatch.setattr(ocr_win, "_OCR_CACHE", ocr_win.OCRFrameCache())
+
+    def winrt_broken(region, roi, tier, limit):
+        tiers.append(tier)
+        if tier.startswith("winrt"):
+            raise RuntimeError("winrt unavailable")
+        return [ocr_win.OCRBox("此电脑", (120, 120, 200, 150))]
+
+    monkeypatch.setattr(ocr_win, "_read_region", winrt_broken)
+    res2 = ocr_win.search_text(img, "此电脑", focus_rect=(100, 100, 400, 300), timeout_s=0.20, mode="guide")
+    assert res2.status == "ok" and res2.match is not None and res2.match.tier == "rapid_fast"
+    assert tiers == ["winrt_roi", "winrt_full", "rapid_fast"]
+
+
+def test_active_target_filters_toolwindow_transparent_tiny_and_disabled(monkeypatch):
+    api = Mock()
+    my_pid = os.getpid()
+    windows = [
+        (10, my_pid, "TkTopLevel", 0, 0, (746, 1270, 2070, 1600), 10, 0),
+        (20, my_pid + 1, "ThunderRT5Form", 0x00000080, 0, (746, 1270, 2070, 1600), 8, 0),  # WS_EX_TOOLWINDOW
+        (30, my_pid + 2, "WidgetClass", 0x00000020, 0, (100, 100, 900, 700), 6, 0),       # WS_EX_TRANSPARENT
+        (40, my_pid + 3, "TinyBar", 0, 0, (100, 100, 300, 220), 5, 0),                     # < 240x160 (200x120)
+        (50, my_pid + 4, "DisabledGadget", 0, 0x08000000, (100, 100, 900, 700), 5, 0),     # WS_DISABLED
+        (60, my_pid + 5, "UntitledTopmost", 0x00000008, 0, (100, 100, 900, 700), 0, 0),    # untitled non-fullscreen TOPMOST
+        (70, my_pid + 6, "Chrome_WidgetWin_1", 0, 0, (50, 40, 1650, 1040), 12, 0),         # real app
+    ]
+    by_hwnd = {row[0]: row for row in windows}
+    api.GetForegroundWindow.return_value = 10
+    api.GetAncestor.side_effect = lambda h, _: h
+    api.IsWindowVisible.return_value = True
+    api.IsIconic.return_value = False
+    api.GetWindow.side_effect = lambda h, cmd: by_hwnd[int(h)][7]
+    api.GetWindowTextLengthW.side_effect = lambda h: by_hwnd[int(h)][6]
+    api.GetWindowLongW.side_effect = lambda h, idx: by_hwnd[int(h)][3] if idx == -20 else by_hwnd[int(h)][4]
+
+    def get_pid(h, ptr):
+        ptr._obj.value = by_hwnd[int(h)][1]
+        return 1
+
+    def get_cls(h, buf, _n):
+        buf.value = by_hwnd[int(h)][2]
+        return len(buf.value)
+
+    def get_rect(h, ptr):
+        l, t, r, b = by_hwnd[int(h)][5]
+        ptr._obj.left, ptr._obj.top, ptr._obj.right, ptr._obj.bottom = l, t, r, b
+        return 1
+
+    api.GetWindowThreadProcessId.side_effect = get_pid
+    api.GetClassNameW.side_effect = get_cls
+    api.GetWindowRect.side_effect = get_rect
+    api.EnumWindows.side_effect = lambda cb, lp: all(cb(row[0], lp) for row in windows)
+    monkeypatch.setattr(_win32, "sys", NS(platform="win32"))
+    monkeypatch.setattr(_win32, "ensure_dpi_aware", Mock())
+    monkeypatch.setattr(_win32, "_is_cloaked_window", lambda hwnd, *_a: False)
+    monkeypatch.setattr(ctypes, "WinDLL", Mock(return_value=api), raising=False)
+    monkeypatch.setattr(ctypes, "WINFUNCTYPE", lambda *a: lambda fn: fn, raising=False)
+
+    assert _win32._active_target_window() == (70, (50, 40, 1650, 1040))
+
+    # Fullscreen untitled Unity game with WS_EX_TOPMOST must NOT be falsely excluded.
+    by_hwnd[80] = (80, my_pid + 7, "UnityWndClass", 0x00000008, 0, (0, 0, 2560, 1600), 0, 0)
+    api.EnumWindows.side_effect = lambda cb, lp: all(cb(h, lp) for h in (10, 20, 80))
+    assert _win32._active_target_window() == (80, (0, 0, 2560, 1600))
+
+    # Without the real app (only own Tk + tool/floating widgets), fall back to full screen (None).
+    api.EnumWindows.side_effect = lambda cb, lp: all(cb(row[0], lp) for row in windows[:-1])
+    assert _win32._active_target_window() is None
+
+
+def test_behind_hud_never_reuses_exclude_rect_as_focus_roi(screen, monkeypatch):
+    ocr_win.take_prefetched_match.return_value = None
+    display = DisplayGeometry(1, 0, 0, 2560, 1600, 1.0, True)
+    monkeypatch.setattr("freefall.capture.displays.pick_display", lambda index: display)
+    capture = Mock()
+    capture.grab.return_value = Image.new("RGB", (2560, 1600))
+    monkeypatch.setattr("freefall.capture.backends.make_backend", lambda name: capture)
+    own_tk = _win32.ForegroundWindowInfo(90, 90, "TkTopLevel", "TkTopLevel", os.getpid(), "Freefall", False, "self_process")
+    stale_widget = _win32.ForegroundWindowInfo(67796, 67796, "ThunderRT5Form", "ThunderRT5Form", os.getpid() + 2, "", False, None)
+    hud_rect = (746, 1270, 2070, 1600)
+    monkeypatch.setattr(_win32, "inspect_foreground_window", lambda: own_tk)
+    monkeypatch.setattr(_win32, "inspect_ocr_target", lambda: (stale_widget, hud_rect))
+    hit = ocr_win.OCRMatch("此电脑", "此电脑", 1.0, 80, 80, 60, 20)
+    search = Mock(return_value=NS(status="hit", match=hit))
+    monkeypatch.setattr(ocr_win, "search_text", search)
+    callback = Mock()
+    res = asyncio.run(screen.run_screen_task(
+        "只给我看此电脑", live=False, guide=True, on_guide=callback, exclude_rect=hud_rect,
+    ))
+    assert res.ok and callback.called
+    assert search.call_args.kwargs["focus_rect"] is None
+    assert search.call_args.kwargs["mode"] == "guide"
+
