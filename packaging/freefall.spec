@@ -10,7 +10,17 @@ hiddenimports = collect_submodules("freefall") + [
     "rapidocr_onnxruntime", "cv2", "mss", "PIL", "win32api", "win32gui",
     "win32con", "pywintypes", "winrt", "winrt.runtime", "winrt.windows.media.ocr",
     "winrt.windows.graphics.imaging", "winrt.windows.graphics.capture",
-    "winrt.windows.storage.streams", "winrt.windows.globalization",
+    "winrt.system",
+    "winrt.windows.foundation",
+    "winrt.windows.foundation.collections",
+    "winrt.windows.graphics",
+    "winrt.windows.graphics.capture.interop",
+    "winrt.windows.graphics.directx",
+    "winrt.windows.graphics.directx.direct3d11",
+    "winrt.windows.graphics.directx.direct3d11.interop",
+    "winrt.windows.storage.streams",
+    "winrt.windows.globalization",
+    "winrt.windows.security.cryptography",
 ]
 
 
@@ -22,7 +32,20 @@ def optional(collector, package):
         return []
 
 
-for package in ("sherpa_onnx", "onnxruntime", "rapidocr_onnxruntime", "pypinyin",
+for winrt_ns in (
+    "winrt.runtime",
+    "winrt.system",
+    "winrt.windows.foundation",
+    "winrt.windows.graphics.capture",
+    "winrt.windows.graphics.directx",
+    "winrt.windows.graphics.imaging",
+    "winrt.windows.media.ocr",
+    "winrt.windows.storage.streams",
+    "winrt.windows.globalization",
+    "winrt.windows.security.cryptography",
+):
+    hiddenimports += optional(collect_submodules, winrt_ns)
+for package in ("winrt", "sherpa_onnx", "onnxruntime", "rapidocr_onnxruntime", "pypinyin",
                 "sounddevice", "_sounddevice_data"):
     datas += optional(collect_data_files, package)
     binaries += optional(collect_dynamic_libs, package)

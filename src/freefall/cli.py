@@ -395,7 +395,12 @@ def cmd_doctor(args) -> int:
     print(f"freefall {__version__} doctor\n")
     if sys.platform == "win32":
         from .voice_win import default_model_dir, find_sensevoice_files
+        from .capture.wgc_win import wgc_capture_status
+        from .capture.ocr_win import ocr_engine_status
 
+        capture = wgc_capture_status()
+        print(f"Capture backend: {capture['backend'].upper()} ({capture['reason']})")
+        print(f"Windows OCR:     {ocr_engine_status()['mode']}")
         root = default_model_dir()
         if find_sensevoice_files(root):
             print(f"SenseVoice ASR: ready ({root})")
@@ -816,7 +821,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="read VENDOR's key from env var ENV (e.g. anthropic=MY_CLAUDE_KEY)")
         sp.add_argument("--display", type=int, help="0 = display under cursor (default), N = Nth display")
         sp.add_argument("--exclude-app", action="append", metavar="BUNDLE_ID", help="hide an app from capture (macOS only)")
-        sp.add_argument("--capture-backend", default="auto", choices=["auto", "sck", "mss"])
+        sp.add_argument("--capture-backend", default="auto", choices=["auto", "sck", "wgc", "mss"])
 
     r = sub.add_parser("run", help="run the agent loop")
     common(r)

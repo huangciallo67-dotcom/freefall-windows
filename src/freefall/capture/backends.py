@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import os
 import sys
 import threading
 import time
@@ -162,6 +163,19 @@ class MSSBackend:
         return downscale(img, max_edge)
 
 
+def __getattr__(name: str):
+    # wgc_win derives from MSSBackend and can also be imported directly.
+    if name == "WGCBackend":
+        from .wgc_win import WGCBackend
+        return WGCBackend
+    raise AttributeError(name)
+
+
+def is_wgc_supported() -> bool:
+    from .wgc_win import is_wgc_supported as supported
+    return supported()
+
+
 def make_backend(prefer: str = "auto", exclude_bundle_ids: list[str] | None = None):
     errors = []
     if sys.platform == "win32":
@@ -170,7 +184,16 @@ def make_backend(prefer: str = "auto", exclude_bundle_ids: list[str] | None = No
         if prefer in ("sck", "screencapturekit"):
             raise CaptureError("sck is macOS-only; use --capture-backend mss on Windows")
         if prefer == "auto":
+            override = os.getenv("FREEFALL_CAPTURE_BACKEND", "").lower()
+            if override in ("wgc", "mss"):
+                prefer = override
+        if prefer == "wgc" or (prefer == "auto" and is_wgc_supported()):
+            from .wgc_win import WGCBackend
+            return WGCBackend(allow_fallback=True)
+        if prefer == "auto":
             prefer = "mss"
+    elif prefer == "wgc":
+        raise CaptureError("wgc is Windows-only")
     if prefer in ("auto", "sck", "screencapturekit"):
         try:
             return SCKBackend(exclude_bundle_ids)

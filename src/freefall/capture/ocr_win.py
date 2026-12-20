@@ -15,6 +15,7 @@ import threading
 import time
 import unicodedata
 from collections import OrderedDict
+from importlib.util import find_spec
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
@@ -24,6 +25,9 @@ if TYPE_CHECKING:
     import numpy as np
 
 from PIL import Image, ImageEnhance, ImageOps
+
+from . import winrt_ocr_native
+from .frame_diff import FrameDiffDetector, compute_thumbnail
 
 _WORKER_PS = r'''
 $ErrorActionPreference = 'Stop'
@@ -171,9 +175,11 @@ def compute_frame_hash(img: Image.Image | np.ndarray) -> str:
         h, w = img.shape[:2]
         img = Image.fromarray(img[::max(1, h // 180), ::max(1, w // 320)])
     # Preserve RGB channels at 160x90 so subtle color/highlight/popup shifts invalidate cache.
-    rgb = img.convert("RGB") if img.mode != "RGB" else img
-    mini = rgb.resize((160, 90), Image.Resampling.BILINEAR)
-    return hashlib.blake2b(mini.tobytes(), digest_size=16).hexdigest()
+    return _thumbnail_hash(compute_thumbnail(img))
+
+
+def _thumbnail_hash(thumb: Image.Image) -> str:
+    return hashlib.blake2b(thumb.tobytes(), digest_size=16).hexdigest()
 
 
 class OCRFrameCache:
@@ -183,13 +189,17 @@ class OCRFrameCache:
         self._lock = _STATE
         self._entries = OrderedDict()
         self._generation = 0
+        self._diff = FrameDiffDetector(ttl_s, max_entries, lock=self._lock)
 
     @property
     def generation(self):
         with self._lock:
             return self._generation
 
-    def get(self, roi_key, tier, frame_hash) -> list[OCRBox] | None:
+    def get(self, roi_key, tier, frame_hash, thumb: Image.Image | None = None,
+            frame_size: tuple[int, int] | None = None) -> list[OCRBox] | None:
+        if thumb is not None:
+            return self._diff.get((roi_key, tier, frame_size), frame_hash, thumb, now=time.monotonic())[0]
         key = (roi_key, tier, frame_hash)
         with self._lock:
             entry = self._entries.get(key)
@@ -202,12 +212,17 @@ class OCRFrameCache:
             self._entries.move_to_end(key)
             return list(boxes)
 
-    def put(self, roi_key, tier, frame_hash, boxes, *, generation=None) -> None:
+    def put(self, roi_key, tier, frame_hash, boxes, *, generation=None, thumb: Image.Image | None = None,
+            frame_size: tuple[int, int] | None = None) -> None:
         key = (roi_key, tier, frame_hash)
         with self._lock:
             if generation is not None and generation != self._generation:
                 return  # A click cleared the cache while recognition was in flight.
-            self._entries[key] = (time.monotonic() + self.ttl_s, tuple(boxes))
+            now = time.monotonic()
+            if thumb is not None:
+                self._diff.put((roi_key, tier, frame_size), frame_hash, thumb, boxes,
+                               now=now, generation=generation)
+            self._entries[key] = (now + self.ttl_s, tuple(boxes))
             self._entries.move_to_end(key)
             while len(self._entries) > self.max_entries:
                 self._entries.popitem(last=False)
@@ -216,6 +231,7 @@ class OCRFrameCache:
         with self._lock:
             self._generation += 1
             self._entries.clear()
+            self._diff.invalidate()
 
 
 _OCR_CACHE = OCRFrameCache()
@@ -735,6 +751,8 @@ def _bounded(fn, timeout_s, *, prefetch_epoch=None):
         _prefetch_token = None
         _ACTIVE = None
         _IDLE.notify_all()
+        if not finished or (isinstance(result, OCRResult) and result.status == "timeout"):
+            winrt_ocr_native.reset_native_ocr()
         if prefetch_epoch is not None and (not finished or prefetch_epoch != _prefetch_epoch
                                            or isinstance(result, OCRResult)):
             # Detach the interrupted pipe before another job can read its response.
@@ -787,7 +805,10 @@ def _get_rapid_ocr(high_res: bool = False):
 def warm_up_ocr() -> None:
     def warm():
         try:
-            _worker()._ensure_started()
+            if winrt_ocr_native.is_native_winrt_ocr_available():
+                winrt_ocr_native.warm_up_native_ocr()
+            else:
+                _worker()._ensure_started()
         except Exception:
             pass
         _get_rapid_ocr()
@@ -797,7 +818,40 @@ def warm_up_ocr() -> None:
         _bounded(warm, 8.0)
 
 
-def _run_winrt_pass(img: Image.Image) -> list[OCRBox]:
+_NATIVE_WARNED = False
+
+
+def ocr_engine_status() -> dict[str, Any]:
+    status = winrt_ocr_native.native_ocr_status()
+    try:
+        rapid = find_spec("rapidocr_onnxruntime") is not None
+    except (ImportError, ValueError):
+        rapid = False
+    return dict(native=status["available"], mode=status["mode"], fallback="PowerShell WinRT",
+                rapidocr=not _RAPID_UNAVAILABLE and rapid,
+                diff_cache=_OCR_CACHE._diff.stats())
+
+
+def _run_winrt_pass(img: Image.Image | Any) -> list[OCRBox]:
+    global _NATIVE_WARNED
+    reason = "disabled or unavailable"
+    if winrt_ocr_native.is_native_winrt_ocr_available():
+        try:
+            return _win_boxes(winrt_ocr_native.recognize_frame_or_image(img))
+        except TimeoutError:
+            raise
+        except Exception as exc:
+            reason = str(exc)
+    with _STATE:
+        if not _NATIVE_WARNED:
+            _LOG.warning("Native WinRT OCR %s, using PowerShell fallback", reason)
+            _NATIVE_WARNED = True
+    if not isinstance(img, Image.Image):
+        try:
+            img = img.to_pil() if hasattr(img, "to_pil") else img.image
+        except Exception as exc:
+            _LOG.warning("WGC frame unavailable for PowerShell fallback: %s", exc)
+            return []
     fd, name = tempfile.mkstemp(prefix="ff_ocr_frame_", suffix=".bmp")
     path = Path(name)
     try:
@@ -831,6 +885,10 @@ def _read_region(image: Image.Image, roi: Rect, tier: str, limit: int) -> list[O
         work = image.resize(tuple(max(1, round(n * scale)) for n in image.size), Image.Resampling.BILINEAR)
     if work.mode != "RGB":
         work = work.convert("RGB")
+    if winrt and scale == 1 and work is not image and getattr(image, "_wgc_bitmap", None) is not None:
+        setattr(work, "_wgc_bitmap", image._wgc_bitmap)
+        if getattr(image, "_wgc_frame", None) is not None:
+            setattr(work, "_wgc_frame", image._wgc_frame)
     boxes = _run_winrt_pass(work) if winrt else _run_rapid_pass(work, high_res=tier == "rapid_high")
     # Store original image coordinates, using the actual rounded width and height.
     sx, sy = image.width / work.width, image.height / work.height
@@ -894,9 +952,12 @@ def _capture_prefetch(epoch, ttl_s):
     hwnd, rect = target
     display = pick_display(0)
     timestamp = time.monotonic()
+    backend = make_backend("auto")
     try:
-        img = make_backend("mss").grab(display, max(int(display.width_pt), int(display.height_pt), 1920))
+        img = backend.grab(display, max(int(display.width_pt), int(display.height_pt), 1920))
     finally:
+        if getattr(backend, "supports_wgc_frame", False) is True:
+            backend.close()
         MSSBackend.close_current_thread_handle()
     if epoch != _prefetch_epoch or target != _foreground():
         return None
@@ -985,9 +1046,12 @@ def observe_window_boxes(hwnd, rect, *, use_prefetch=True, exclude_rect=None, ra
             raise InterruptedError
     else:
         width, height = right - left, bottom - top
+        backend = make_backend("auto")
         try:
-            image = make_backend("mss").grab_region(left, top, width, height, max(width, height))
+            image = backend.grab_region(left, top, width, height, max(width, height))
         finally:
+            if getattr(backend, "supports_wgc_frame", False) is True:
+                backend.close()
             MSSBackend.close_current_thread_handle()
         if image.size != (width, height):
             raise ValueError("Window resized")
@@ -1136,12 +1200,13 @@ def find_text_on_image(
             return None
         if roi not in regions:
             region = img if roi == full else img.crop(roi)
-            regions[roi] = region, compute_frame_hash(region)
-        region, digest = regions[roi]
+            thumb = compute_thumbnail(region)
+            digest = _thumbnail_hash(thumb)
+            regions[roi] = region, digest, thumb
+        region, digest, thumb = regions[roi]
         # Isolate even empty full-screen passes by focus and exclusion.
-        key = (hwnd, roi, dpi_scale, mode, generation)
-        digest = (digest, focus_rect, exclude_rect, limit)
-        boxes = None if bypass_cache else _OCR_CACHE.get(key, tier, digest)
+        key = (hwnd, roi, dpi_scale, mode, generation, focus_rect, exclude_rect, limit, img.size)
+        boxes = None if bypass_cache else _OCR_CACHE.get(key, tier, digest, thumb, region.size)
         cached = boxes is not None
         if not cached:
             timing = getattr(_JOB, "timing", None)
@@ -1158,7 +1223,7 @@ def find_text_on_image(
                 if timing is not None:
                     _, begin = timing.pop("active")
                     timing[engine] = timing.get(engine, 0.0) + (time.perf_counter() - begin) * 1000
-            _OCR_CACHE.put(key, tier, digest, boxes, generation=generation)
+            _OCR_CACHE.put(key, tier, digest, boxes, generation=generation, thumb=thumb, frame_size=region.size)
         hit = match_ocr_boxes(query, boxes, min_score=min_score, exclude_rect=exclude_rect, tier=tier,
                               strict=True, focus=focus)
         if hit:

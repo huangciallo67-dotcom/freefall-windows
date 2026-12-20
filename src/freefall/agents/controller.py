@@ -168,9 +168,12 @@ def _popup_target(kind, rect):
 
     left, top, right, bottom = rect
     width, height = right - left, bottom - top
+    backend = make_backend("auto")
     try:
-        frame = make_backend("mss").grab_region(left, top, width, height, max(width, height))
+        frame = backend.grab_region(left, top, width, height, max(width, height))
     finally:
+        if getattr(backend, "supports_wgc_frame", False) is True:
+            backend.close()
         MSSBackend.close_current_thread_handle()
     if frame.size != (width, height):
         raise ValueError("抓屏尺寸与窗口不一致")
@@ -1841,12 +1844,25 @@ class TriAgentController:
                     # asyncio.run waits for its default pool even after cancellation.
                     timing = None
                     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="screen-ocr")
+                    cap_backend = wgc_frame = None
+
+                    def capture_ocr_image():
+                        nonlocal wgc_frame
+                        if wgc_frame is not None:
+                            wgc_frame.close()
+                            wgc_frame = None
+                        if getattr(cap_backend, "supports_wgc_frame", False) is True:
+                            wgc_frame = cap_backend.grab_frame(display, native_edge)
+                            if wgc_frame is not None:
+                                return wgc_frame.attach_to_image(wgc_frame.image)
+                        return cap_backend.grab(display, native_edge)
+
                     try:
                         if guard.stopped:
                             return ocr_aborted()
 
                         display = pick_display(0)
-                        cap_backend = make_backend("mss")
+                        cap_backend = make_backend("auto")
                         # Capture at FULL native display resolution so Chinese game/UI fonts stay razor-sharp for OCR
                         native_edge = max(int(display.width_pt), int(display.height_pt), 1920)
                         search_start = time.perf_counter()
@@ -1857,7 +1873,7 @@ class TriAgentController:
                             hit, (width, height) = cached
                         else:
                             hit = None
-                            img = cap_backend.grab(display, native_edge)
+                            img = capture_ocr_image()
                             width, height = img.width, img.height
                             sx_scale = width / max(1.0, display.width_pt)
                             img_exclude = image_rect(exclude_rect, display, (width, height))
@@ -1940,7 +1956,7 @@ class TriAgentController:
                             else:
                                 if await _async_interruptible_sleep(delay, guard):
                                     return ocr_aborted()
-                                fresh = cap_backend.grab(display, native_edge)
+                                fresh = capture_ocr_image()
                                 if (not ocr_deadline and fresh.size == img.size
                                         and compute_frame_hash(fresh) == compute_frame_hash(img)):
                                     # No new evidence. Only try the contrast pass, once.
@@ -2042,6 +2058,10 @@ class TriAgentController:
                     finally:
                         cancelled.set()
                         pool.shutdown(wait=False, cancel_futures=True)
+                        if wgc_frame is not None:
+                            wgc_frame.close()
+                        if getattr(cap_backend, "supports_wgc_frame", False) is True:
+                            cap_backend.close()
                         if executor is not None:
                             executor.release_all()
                         if timing:
@@ -2115,6 +2135,7 @@ class TriAgentController:
         ks = killswitch or KillSwitch()
         tele = Telemetry(cfg.runs_dir, clock)
         tasks_store = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
+        cap_backend = None
         capturer = None
         monitor = None
         executor = None
@@ -2122,7 +2143,7 @@ class TriAgentController:
             provider = get_provider(cfg.provider, cfg)
             decider = get_decider(cfg.decider, cfg)
             display = pick_display(cfg.display)
-            cap_backend = make_backend("mss")
+            cap_backend = make_backend("auto")
             ring = FrameRing(cfg.ring_size)
             capturer = Capturer(
                 cap_backend,
@@ -2229,8 +2250,12 @@ class TriAgentController:
                 duration_sec=round(time.perf_counter() - started, 2),
             )
         finally:
-            if capturer is not None:
-                capturer.stop()
+            try:
+                if capturer is not None:
+                    capturer.stop()
+            finally:
+                if getattr(cap_backend, "supports_wgc_frame", False) is True:
+                    cap_backend.close()
             if monitor is not None:
                 monitor.stop()
             if executor is not None:
