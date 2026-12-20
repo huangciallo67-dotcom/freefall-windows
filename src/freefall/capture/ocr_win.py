@@ -270,6 +270,12 @@ def invalidate_cache(hwnd=None, reason="click") -> None:
     with _STATE:
         cancel_prefetch()
         _OCR_CACHE.clear()
+    try:
+        from .desktop_uia import invalidate_desktop_icon_cache
+
+        invalidate_desktop_icon_cache()
+    except Exception:
+        pass
 
 
 def clear_ocr_cache() -> None:

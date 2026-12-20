@@ -1874,141 +1874,184 @@ class TriAgentController:
                             return ocr_aborted()
 
                         display = pick_display(0)
-                        cap_backend = make_backend("auto")
-                        # Capture at FULL native display resolution so Chinese game/UI fonts stay razor-sharp for OCR
-                        native_edge = max(int(display.width_pt), int(display.height_pt), 1920)
                         search_start = time.perf_counter()
-                        timing = {"WinRT": 0.0, "RapidOCR": 0.0}
-                        cached = take_prefetched_match(target_hwnd, display, labels[0], exclude_rect)
-                        emit(f"OCR 预热{'命中' if cached else '未命中'} {(time.perf_counter()-search_start)*1000:.1f}ms")
-                        if cached:
-                            hit, (width, height) = cached
+                        uia_hit = None
+                        try_desktop_uia = (
+                            sys.platform == "win32"
+                            and not explorer
+                            and (
+                                window_class in {"Progman", "WorkerW"}
+                                or (behind_hud and underlying is None)
+                                or step_guide
+                            )
+                        )
+                        if try_desktop_uia:
+                            from ..capture.desktop_uia import find_desktop_icon
+
+                            uia_hit = find_desktop_icon(labels, exclude_rect=exclude_rect, display=display)
+                        if uia_hit is not None:
+                            hit = uia_hit
+                            width = height = 0
+                            emit(f"⚡ 桌面 UIA 命中「{uia_hit.name}」@ {uia_hit.center} {uia_hit.elapsed_ms:.1f}ms")
                         else:
-                            hit = None
-                            img = capture_ocr_image()
-                            width, height = img.width, img.height
-                            sx_scale = width / max(1.0, display.width_pt)
-                            img_exclude = image_rect(exclude_rect, display, (width, height))
-                            if underlying:
-                                rect = underlying[1]
-                            elif behind_hud or window_class in {"Progman", "WorkerW"}:
-                                rect = None
+                            cap_backend = make_backend("auto")
+                            # Capture at FULL native display resolution so Chinese game/UI fonts stay razor-sharp for OCR
+                            native_edge = max(int(display.width_pt), int(display.height_pt), 1920)
+                            timing = {"WinRT": 0.0, "RapidOCR": 0.0}
+                            cached = take_prefetched_match(target_hwnd, display, labels[0], exclude_rect)
+                            emit(f"OCR 预热{'命中' if cached else '未命中'} {(time.perf_counter()-search_start)*1000:.1f}ms")
+                            if cached:
+                                hit, (width, height) = cached
                             else:
-                                rect = get_active_target_window_rect()
-                            if exclude_rect and rect == exclude_rect:
-                                rect = None
-                            img_focus = image_rect(rect, display, (width, height))
-                            emit(f"OCR class={window_class} hwnd={target_hwnd} HUD={behind_hud} "
-                                 f"frame={width}x{height} ROI={img_focus} 准备={(time.perf_counter()-search_start)*1000:.1f}ms")
-                        if guard.stopped:
-                            return ocr_aborted()
-                        emit(f"🔍 本地极速找字：「{target_label}」...")
-                        ocr_deadline = time.monotonic() + ocr_wait_s if ocr_wait_s > 0 else None
-                        budget_end = search_start + OCR_FAST_BUDGET_S
-                        attempt = 0
-                        stretched = ocr_failed = False
-                        while hit is None:
-                            for label in labels:
-                                if guard.stopped:
-                                    return ocr_aborted()
-                                remaining = 4.0 if ocr_deadline else budget_end - time.perf_counter()
-                                if remaining <= 0:
-                                    return timeout_result()
-                                pass_start = time.perf_counter()
-                                recognize = partial(
-                                    search_text, img, label, exclude_rect=img_exclude,
-                                    hwnd=target_hwnd, dpi_scale=getattr(display, "scale", sx_scale),
-                                    cancelled=cancelled.is_set,
-                                    timing=timing, timeout_s=remaining,
-                                    focus_rect=img_focus, bypass_cache=attempt > 0,
-                                    **({"mode": mode} if mode else {}),
-                                )
-                                future = asyncio.get_running_loop().run_in_executor(pool, recognize)
-                                while not future.done():
-                                    if guard.stopped:
-                                        future.cancel()
-                                        return ocr_aborted()
-                                    await asyncio.wait([future], timeout=0.015)
-                                if guard.stopped:
-                                    if not future.cancelled():
-                                        future.exception()  # Discard a late failure as well as a late hit.
-                                    return ocr_aborted()
-                                try:
-                                    result = future.result()
-                                except TimeoutError:
-                                    return timeout_result()
-                                except Exception as ocr_exc:
-                                    emit("本地 OCR 暂不可用" if text_only else f"本地 OCR 暂不可用({ocr_exc})，回退 Codex 视觉")
-                                    ocr_failed = True
-                                    break
-                                pass_s = time.perf_counter() - pass_start
-                                emit(f"OCR 第{attempt + 1}轮 {result.status} 耗时={pass_s*1000:.1f}ms "
-                                     f"预算={remaining*1000:.1f}ms")
-                                if result.status == "timeout":
-                                    return timeout_result()
-                                if result.status == "ambiguous":
-                                    return local_result(False, "找到多个同名目标，请指定位置", ocr=True, status=result.status)
-                                hit = result.match
-                                if hit is not None:
-                                    break
-                            if hit is not None or ocr_failed or stretched:
-                                break
+                                hit = None
+                                img = capture_ocr_image()
+                                width, height = img.width, img.height
+                                sx_scale = width / max(1.0, display.width_pt)
+                                img_exclude = image_rect(exclude_rect, display, (width, height))
+                                if underlying:
+                                    rect = underlying[1]
+                                elif behind_hud or window_class in {"Progman", "WorkerW"}:
+                                    rect = None
+                                else:
+                                    rect = get_active_target_window_rect()
+                                if exclude_rect and rect == exclude_rect:
+                                    rect = None
+                                img_focus = image_rect(rect, display, (width, height))
+                                emit(f"OCR class={window_class} hwnd={target_hwnd} HUD={behind_hud} "
+                                     f"frame={width}x{height} ROI={img_focus} 准备={(time.perf_counter()-search_start)*1000:.1f}ms")
                             if guard.stopped:
                                 return ocr_aborted()
-                            if opening and not ocr_deadline and getattr(result, "readable", False):
-                                break
-                            # A completed Explorer miss is useful evidence. Don't kill the
-                            # resident worker on a speculative pass unlikely to fit.
-                            if explorer and not ocr_deadline and budget_end - time.perf_counter() < pass_s + 0.15:
-                                break
-                            delay = OCR_RESCAN_INTERVAL_MS / 1000
-                            if ocr_deadline is not None:
-                                delay = min(delay, ocr_deadline - time.monotonic())
-                            elif attempt >= OCR_RESCAN_MAX_RETRIES:
-                                delay = 0
-                            else:
-                                delay = min(0.1, budget_end - time.perf_counter())
-                            attempt += 1
-                            if delay <= 0:
-                                img = stretch_image_contrast(img)
-                                stretched = True
-                            else:
-                                if await _async_interruptible_sleep(delay, guard):
+                            emit(f"🔍 本地极速找字：「{target_label}」...")
+                            ocr_deadline = time.monotonic() + ocr_wait_s if ocr_wait_s > 0 else None
+                            budget_end = search_start + OCR_FAST_BUDGET_S
+                            attempt = 0
+                            stretched = ocr_failed = False
+                            while hit is None:
+                                for label in labels:
+                                    if guard.stopped:
+                                        return ocr_aborted()
+                                    remaining = 4.0 if ocr_deadline else budget_end - time.perf_counter()
+                                    if remaining <= 0:
+                                        return timeout_result()
+                                    pass_start = time.perf_counter()
+                                    recognize = partial(
+                                        search_text, img, label, exclude_rect=img_exclude,
+                                        hwnd=target_hwnd, dpi_scale=getattr(display, "scale", sx_scale),
+                                        cancelled=cancelled.is_set,
+                                        timing=timing, timeout_s=remaining,
+                                        focus_rect=img_focus, bypass_cache=attempt > 0,
+                                        **({"mode": mode} if mode else {}),
+                                    )
+                                    future = asyncio.get_running_loop().run_in_executor(pool, recognize)
+                                    while not future.done():
+                                        if guard.stopped:
+                                            future.cancel()
+                                            return ocr_aborted()
+                                        await asyncio.wait([future], timeout=0.015)
+                                    if guard.stopped:
+                                        if not future.cancelled():
+                                            future.exception()  # Discard a late failure as well as a late hit.
+                                        return ocr_aborted()
+                                    try:
+                                        result = future.result()
+                                    except TimeoutError:
+                                        return timeout_result()
+                                    except Exception as ocr_exc:
+                                        emit("本地 OCR 暂不可用" if text_only else f"本地 OCR 暂不可用({ocr_exc})，回退 Codex 视觉")
+                                        ocr_failed = True
+                                        break
+                                    pass_s = time.perf_counter() - pass_start
+                                    emit(f"OCR 第{attempt + 1}轮 {result.status} 耗时={pass_s*1000:.1f}ms "
+                                         f"预算={remaining*1000:.1f}ms")
+                                    if result.status == "timeout":
+                                        return timeout_result()
+                                    if result.status == "ambiguous":
+                                        return local_result(False, "找到多个同名目标，请指定位置", ocr=True, status=result.status)
+                                    hit = result.match
+                                    if hit is not None:
+                                        break
+                                if hit is not None or ocr_failed or stretched:
+                                    break
+                                if guard.stopped:
                                     return ocr_aborted()
-                                fresh = capture_ocr_image()
-                                if (not ocr_deadline and fresh.size == img.size
-                                        and compute_frame_hash(fresh) == compute_frame_hash(img)):
-                                    # No new evidence. Only try the contrast pass, once.
-                                    fresh = stretch_image_contrast(fresh)
+                                if opening and not ocr_deadline and getattr(result, "readable", False):
+                                    break
+                                # A completed Explorer miss is useful evidence. Don't kill the
+                                # resident worker on a speculative pass unlikely to fit.
+                                if explorer and not ocr_deadline and budget_end - time.perf_counter() < pass_s + 0.15:
+                                    break
+                                delay = OCR_RESCAN_INTERVAL_MS / 1000
+                                if ocr_deadline is not None:
+                                    delay = min(delay, ocr_deadline - time.monotonic())
+                                elif attempt >= OCR_RESCAN_MAX_RETRIES:
+                                    delay = 0
+                                else:
+                                    delay = min(0.1, budget_end - time.perf_counter())
+                                attempt += 1
+                                if delay <= 0:
+                                    img = stretch_image_contrast(img)
                                     stretched = True
-                                img = fresh
-                                width, height = img.width, img.height
+                                else:
+                                    if await _async_interruptible_sleep(delay, guard):
+                                        return ocr_aborted()
+                                    fresh = capture_ocr_image()
+                                    if (not ocr_deadline and fresh.size == img.size
+                                            and compute_frame_hash(fresh) == compute_frame_hash(img)):
+                                        # No new evidence. Only try the contrast pass, once.
+                                        fresh = stretch_image_contrast(fresh)
+                                        stretched = True
+                                    img = fresh
+                                    width, height = img.width, img.height
                         if guard.stopped:
                             return ocr_aborted()
                         if hit is not None:
-                            sx = display.x + hit.x * (display.width_pt / max(1, width))
-                            sy = display.y + hit.y * (display.height_pt / max(1, height))
-                            meta = {
-                                "ocr": True, "x": int(sx), "y": int(sy), "matched": hit.matched_text,
-                                "ocr_ms": (time.perf_counter() - search_start) * 1000, "click_ms": 0.0,
-                                "tier": getattr(hit, "tier", ""), "cache_hit": getattr(hit, "cache_hit", False),
-                            }
+                            if uia_hit is not None:
+                                sx, sy = float(uia_hit.center[0]), float(uia_hit.center[1])
+                                matched_name = uia_hit.name
+                                dx1, dy1 = round(display.x), round(display.y)
+                                dx2, dy2 = round(display.x + display.width_pt), round(display.y + display.height_pt)
+                                ux1, uy1, ux2, uy2 = uia_hit.bbox
+                                hit_bbox = (
+                                    max(dx1, min(dx2 - 1, ux1)),
+                                    max(dy1, min(dy2 - 1, uy1)),
+                                    max(dx1 + 1, min(dx2, ux2)),
+                                    max(dy1 + 1, min(dy2, uy2)),
+                                )
+                                hit_channel, hit_model = "instant-uia", "windows-uia"
+                                meta = {
+                                    "uia": True, "ocr": False, "x": int(sx), "y": int(sy), "matched": matched_name,
+                                    "uia_ms": uia_hit.elapsed_ms, "click_ms": 0.0,
+                                    "tier": "desktop_uia", "cache_hit": False,
+                                }
+                            else:
+                                sx = display.x + hit.x * (display.width_pt / max(1, width))
+                                sy = display.y + hit.y * (display.height_pt / max(1, height))
+                                matched_name = hit.matched_text
+                                hit_bbox = None
+                                hit_channel, hit_model = "instant-ocr", "windows-ocr (zh-CN)"
+                                meta = {
+                                    "ocr": True, "x": int(sx), "y": int(sy), "matched": matched_name,
+                                    "ocr_ms": (time.perf_counter() - search_start) * 1000, "click_ms": 0.0,
+                                    "tier": getattr(hit, "tier", ""), "cache_hit": getattr(hit, "cache_hit", False),
+                                }
                             if step_guide:
-                                dx = display.width_pt / max(1, width)
-                                dy = display.height_pt / max(1, height)
-                                l, t, r, b = hit.bbox
-                                bbox = (round(display.x + l*dx), round(display.y + t*dy),
-                                        round(display.x + r*dx), round(display.y + b*dy))
+                                if hit_bbox is None:
+                                    dx = display.width_pt / max(1, width)
+                                    dy = display.height_pt / max(1, height)
+                                    l, t, r, b = hit.bbox
+                                    hit_bbox = (round(display.x + l*dx), round(display.y + t*dy),
+                                                round(display.x + r*dx), round(display.y + b*dy))
                                 action = ("right_click" if click_button == "right" else
                                           "double_click" if click_count == 2 or smart else "click")
-                                return self._annotate(on_guide, bbox, hit.matched_text, action, meta)
+                                return self._annotate(on_guide, hit_bbox, matched_name, action, meta)
                             if not live:
+                                tag = "桌面 UIA" if uia_hit is not None else "OCR"
                                 return AgentResult(
                                     target="screen",
                                     ok=True,
-                                    channel="instant-ocr",
-                                    model="windows-ocr (zh-CN)",
-                                    output=f"[演练] OCR 已命中「{hit.matched_text}」(匹配度 {hit.score}) @ ({int(sx)}, {int(sy)})",
+                                    channel=hit_channel,
+                                    model=hit_model,
+                                    output=f"[演练] {tag} 已命中「{matched_name}」(匹配度 {hit.score}) @ ({int(sx)}, {int(sy)})",
                                     duration_sec=round(time.perf_counter() - started, 3),
                                     meta=meta,
                                 )
@@ -2026,9 +2069,9 @@ class TriAgentController:
                                     target="screen",
                                     ok=False,
                                     channel="instant-ocr-uipi",
-                                    model="windows-ocr (zh-CN)",
+                                    model=hit_model,
                                     error=(
-                                        f"已找到「{hit.matched_text}」@ ({int(sx)}, {int(sy)})，但「{win_title}」正在以管理员权限运行，"
+                                        f"已找到「{matched_name}」@ ({int(sx)}, {int(sy)})，但「{win_title}」正在以管理员权限运行，"
                                         "Windows 安全隔离（UIPI）拦截了点击。请点右上角【🛡️ 管理员重启】或双击「Freefall-Windows-管理员.bat」启动。"
                                     ),
                                     duration_sec=round(time.perf_counter() - started, 3),
@@ -2058,9 +2101,9 @@ class TriAgentController:
                             return AgentResult(
                                 target="screen",
                                 ok=True,
-                                channel="instant-ocr",
-                                model="windows-ocr (zh-CN)",
-                                output=f"已极速{'双击' if click_count == 2 else '点击'}「{hit.matched_text}」@ ({int(sx)}, {int(sy)})",
+                                channel=hit_channel,
+                                model=hit_model,
+                                output=f"已极速{'双击' if click_count == 2 else '点击'}「{matched_name}」@ ({int(sx)}, {int(sy)})",
                                 duration_sec=round(time.perf_counter() - started, 3),
                                 meta={**meta, "clicks": click_count},
                             )
