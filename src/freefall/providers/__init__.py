@@ -3,10 +3,15 @@ from __future__ import annotations
 
 import importlib
 import inspect
-from typing import Any
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
 
-from ..config import Config, split_spec
+from .presets import PRESETS, resolve_preset
+
 from .base import Frame, Message, Provider, ProviderError, StreamTiming, ToolSpec
+
+if TYPE_CHECKING:
+    from ..config import Config
 
 __all__ = ["get_provider", "VENDORS", "Provider", "Message", "Frame", "ToolSpec", "StreamTiming", "ProviderError"]
 
@@ -34,6 +39,12 @@ VENDORS: dict[str, str] = {
 }
 
 
+for _preset in PRESETS:
+    _module = VENDORS.setdefault(_preset.id, _preset.protocol.replace("-", "_"))
+    for _alias in _preset.aliases:
+        VENDORS.setdefault(_alias, _module)
+
+
 def instantiate(module: Any, suffix: str, rest: str, config: Config, **extra: Any) -> Any:
     """Call module.create(rest, config) or fall back to a `*<suffix>` class."""
     create = getattr(module, "create", None)
@@ -53,6 +64,8 @@ def instantiate(module: Any, suffix: str, rest: str, config: Config, **extra: An
 
 
 def get_provider(spec: str, config: Config | None = None) -> Provider:
+    from ..config import Config, split_spec
+
     config = config or Config()
     vendor, model = split_spec(spec)
     mod_name = VENDORS.get(vendor)
@@ -64,5 +77,11 @@ def get_provider(spec: str, config: Config | None = None) -> Provider:
         module = importlib.import_module(f"{__name__}.{mod_name}")
     except ModuleNotFoundError as exc:
         raise ValueError(f"provider {vendor!r} is not available in this build ({exc.name})") from exc
-    extra = {"vendor": vendor} if mod_name == "openai_compatible" else {}
+    extra = {}
+    if mod_name == "openai_compatible":
+        # The adapter selects the generic key for names missing from key_envs.
+        preset = resolve_preset(vendor)
+        if preset and preset.env_var and vendor not in config.key_envs:
+            config = replace(config, key_envs={**config.key_envs, vendor: []})
+        extra["vendor"] = vendor
     return instantiate(module, "Provider", model, config, **extra)

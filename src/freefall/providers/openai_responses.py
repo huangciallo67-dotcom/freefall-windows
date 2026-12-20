@@ -7,6 +7,9 @@ from dataclasses import asdict
 
 import httpx
 
+from ..redact import redact, remember_secret
+from . import _http
+
 from .base import Frame, Message, ProviderError, StreamTiming
 
 
@@ -54,7 +57,9 @@ class OpenAIResponses:
         key = self.api_key or os.environ.get("OPENAI_API_KEY")
         if not key:
             raise ProviderError("no OpenAI API key (set OPENAI_API_KEY)")
-        async with httpx.AsyncClient(timeout=60) as client:
+        remember_secret(key)
+        client = _http.client(self.base_url)
+        try:
             async with client.stream(
                 "POST",
                 f"{self.base_url}/responses",
@@ -63,7 +68,8 @@ class OpenAIResponses:
             ) as response:
                 self.timing.mark_headers()
                 if not response.is_success:
-                    raise ProviderError(f"OpenAI Responses: HTTP {response.status_code}")
+                    detail = _http._safe_error_text(await response.aread())
+                    raise ProviderError(f"OpenAI Responses: HTTP {response.status_code}: {detail}")
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -78,7 +84,7 @@ class OpenAIResponses:
                         yield event["delta"]
                     elif kind == "response.completed":
                         self.timing.mark_done()
-                        usage = event["response"].get("usage") or {}
+                        usage = event["response"].get("usage") or event.get("usage") or {}
                         self.timing.input_tokens = usage.get("input_tokens")
                         self.timing.output_tokens = usage.get("output_tokens")
                         return
@@ -90,6 +96,8 @@ class OpenAIResponses:
                     ):
                         raise ProviderError(f"OpenAI Responses: {kind}")
                 raise ProviderError("Responses stream ended prematurely")
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"OpenAI Responses network error: {redact(str(exc), [key])[:300]}") from None
 
 
 def create(model, config):

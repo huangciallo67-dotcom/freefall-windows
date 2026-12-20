@@ -12,13 +12,20 @@ works without the key touching disk.
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
+import re
+import tempfile
 import sys
 import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+from .providers.presets import PRESETS, canonical_vendor, resolve_preset
+from .redact import remember_secret
+from .secrets import get_default_secret_store
 
 # vendor -> env var names tried in order
 DEFAULT_KEY_ENVS: dict[str, list[str]] = {
@@ -47,6 +54,20 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "openai-compatible": "http://localhost:8000/v1",
 }
 
+for _preset in PRESETS:
+    if _preset.env_var:
+        DEFAULT_KEY_ENVS.setdefault(_preset.id, [_preset.env_var])
+    if _preset.default_base_url:
+        DEFAULT_BASE_URLS.setdefault(_preset.id, _preset.default_base_url)
+
+
+def _vendors(vendor: str) -> tuple[str, ...]:
+    name = vendor.lower()
+    canonical = canonical_vendor(name)
+    legacy = ("openai-compatible",) if canonical == "custom" else ()
+    return tuple(dict.fromkeys((name, canonical, *legacy)))
+
+
 FREEFALL_ENVS = {
     "FREEFALL_POINTER": "pointer",
     "FREEFALL_DEXTER_URL": "dexter_url",
@@ -66,7 +87,7 @@ CONFIG_PATHS = [
 # variables still apply.
 CWD_CONFIG_UNTRUSTED = frozenset({
     "base_urls", "keys", "key_envs", "decider", "risk_check", "risk_threshold", "risk_timeout_s",
-    "confirmations",
+    "confirmations", "planner_provider", "vision_provider", "chat_provider", "mcp_default_mode",
     "pointer", "dexter_url", "dexter_allow_cleartext", "codex_bin",
 })
 
@@ -181,12 +202,21 @@ class Config:
     mode: str = "act"
     guide_duration_s: float = 4.0
 
+    planner_provider: str = ""
+    vision_provider: str = ""
+    chat_provider: str = ""
+    mcp_default_mode: str = "dry-run"
+
     # ---- secrets (never stored, read from env at call time) ----
     @staticmethod
     def _env_lookup(name: str) -> tuple[str | None, str | None]:
         value = os.environ.get(name)
         if value:
             return value, name
+        value = get_default_secret_store().get(name)
+        if value:
+            remember_secret(value)
+            return value, f"{name} (DPAPI)"
         if sys.platform == "win32":
             try:
                 import winreg
@@ -199,6 +229,7 @@ class Config:
                         with winreg.OpenKey(root, subkey) as key:
                             reg_val, _ = winreg.QueryValueEx(key, name)
                             if isinstance(reg_val, str) and reg_val.strip():
+                                remember_secret(reg_val.strip())
                                 return reg_val.strip(), name
                     except OSError:
                         continue
@@ -208,7 +239,7 @@ class Config:
             for env_file in (Path.home() / ".gemini" / "config" / "deepseek.env", Path.home() / ".deepseek.env"):
                 if env_file.is_file():
                     try:
-                        for raw in env_file.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                        for raw in env_file.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff").splitlines():
                             line = raw.strip()
                             if line.startswith("#") or "=" not in line:
                                 continue
@@ -216,29 +247,41 @@ class Config:
                             if k.strip().removeprefix("export ").strip() == name:
                                 v = v.strip().strip("\"'")
                                 if v:
+                                    remember_secret(v)
                                     return v, f"{name} ({env_file.name})"
                     except OSError:
                         continue
         return None, None
 
-    def api_key(self, vendor: str) -> str | None:
-        for name in self.key_envs.get(vendor, []):
-            value, _ = self._env_lookup(name)
+    def _key_lookup(self, vendor: str) -> tuple[str | None, str | None]:
+        names = _vendors(vendor)
+        ordered = [self.key_envs.get(n, []) for n in names
+                   if self.key_envs.get(n) != DEFAULT_KEY_ENVS.get(n)]
+        ordered.extend(self.key_envs.get(n, []) for n in names)
+        for name in dict.fromkeys(name for group in ordered for name in group):
+            value, source = self._env_lookup(name)
             if value:
-                return value
-        return None
+                remember_secret(value)
+                return value, source
+        return None, None
+
+    def api_key(self, vendor: str) -> str | None:
+        return self._key_lookup(vendor)[0]
 
     def api_key_source(self, vendor: str) -> str | None:
-        """Name of the env var that supplies the key (never the value)."""
-        for name in self.key_envs.get(vendor, []):
-            value, src = self._env_lookup(name)
-            if value:
-                return src
-        return None
+        return self._key_lookup(vendor)[1]
 
     def base_url(self, vendor: str) -> str:
-        env = os.environ.get(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL")
-        url = (env or self.base_urls.get(vendor) or "").rstrip("/")
+        default = ""
+        for name in _vendors(vendor):
+            env = os.getenv(f"FREEFALL_{name.upper().replace('-', '_')}_BASE_URL")
+            url = env or self.base_urls.get(name, "")
+            if env or (url and url != DEFAULT_BASE_URLS.get(name)):
+                break
+            default = default or url
+        else:
+            url = default
+        url = url.rstrip("/")
         if url:
             check_base_url(vendor, url)
         return url
@@ -287,6 +330,8 @@ def _checked(key: str, current: Any, value: Any) -> Any:
         return value
     if not ok:
         raise ValueError(f"config {key!r} must be {expected}, got {value!r}")
+    if key == "mcp_default_mode" and value not in {"dry-run", "guide", "live"}:
+        raise ValueError("invalid mcp_default_mode")
     if key == "mode":
         value = value.lower()
         if value not in {"act", "dry-run", "live", "guide"}:
@@ -343,8 +388,7 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         if path is None and not p.is_file():
             continue
         try:
-            with p.open("rb") as fh:
-                data = tomllib.load(fh)
+            data = tomllib.loads(p.read_text(encoding="utf-8-sig"))
             if path is None and p == CWD_CONFIG:
                 data = _untrusted(data)
             _apply(cfg, data)
@@ -370,3 +414,64 @@ def split_spec(spec: str) -> tuple[str, str]:
     if not sep:
         return vendor.strip().lower(), ""
     return vendor.strip().lower(), rest.strip()
+
+
+def _toml_value(value: Any) -> str:
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{_toml_value(k)} = {_toml_value(v)}" for k, v in value.items()) + "}"
+    if isinstance(value, list):
+        return "[" + ", ".join(map(_toml_value, value)) + "]"
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+    if isinstance(value, (bool, int, float)):
+        return str(value).lower()
+    # tomllib also returns date, time and datetime values.
+    return value.isoformat()
+
+
+def save_user_config(updates: dict[str, Any], path: Path | None = None) -> Path:
+    """Atomically merge non-secret settings, preserving existing TOML values."""
+    from .redact import redact
+
+    path = path or CONFIG_PATHS[0]
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        data = {}
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"cannot read config {path}: {exc}") from None
+    defaults = Config()
+    allowed = {f.name for f in fields(defaults)} - {"key_envs"}
+    for raw, value in updates.items():
+        key = raw.replace("-", "_")
+        if key not in allowed:
+            raise ConfigError("unsupported or secret config field")
+        value = _checked(key, getattr(defaults, key), value)
+        old = data.pop(key.replace("_", "-"), {})
+        if key == "base_urls":
+            for vendor, url in value.items():
+                if not isinstance(vendor, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", vendor):
+                    raise ConfigError("invalid base_urls vendor name")
+                if resolve_preset(vendor) is None and vendor.lower() not in DEFAULT_BASE_URLS:
+                    raise ConfigError(f"unknown base_urls vendor {vendor!r}")
+                if not isinstance(url, str) or "?" in url or "#" in url:
+                    raise ConfigError("expected a base URL without query or fragment")
+                check_base_url(vendor, url)
+            prev_old = old if isinstance(old, dict) else {}
+            prev_cur = data.get(key) if isinstance(data.get(key), dict) else {}
+            value = {**prev_old, **prev_cur, **value}
+        data[key] = value
+
+    text = "".join(f"{_toml_value(k)} = {_toml_value(v)}\n" for k, v in data.items())
+    if redact(text) != text:
+        raise ConfigError("refusing to save credentials in TOML")
+    tomllib.loads(text)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    return path

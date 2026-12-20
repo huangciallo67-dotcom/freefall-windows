@@ -51,3 +51,7 @@ def resolve_aliases_path() -> Path:
         local_app_data_dir() / "config" / "app_aliases.json" if is_frozen()
         else bundled_aliases_path()
     )
+
+
+def secrets_dpapi_path() -> Path:
+    return local_app_data_dir() / "secrets.dpapi"

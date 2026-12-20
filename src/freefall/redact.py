@@ -10,11 +10,15 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 
 MARK = "[redacted]"
 
 # Env var names that hold keys, beyond the defaults in config.DEFAULT_KEY_ENVS.
 # Config.set_key_env adds names chosen with --key-env or a config file.
+_lock = threading.RLock()
+_extra_values: list[str] = []
+_MAX_EXTRA_VALUES = 1024
 _extra_envs: set[str] = set()
 _SECRET_SUFFIXES = ("_API_KEY", "_KEY", "_TOKEN", "_SECRET")
 _MIN_SECRET_LEN = 8  # shorter values are not keys and would scrub ordinary words
@@ -53,13 +57,25 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
 def remember_env(name: str) -> None:
     """Treat env var `name` as holding a secret from now on."""
     if name:
-        _extra_envs.add(name)
+        with _lock:
+            _extra_envs.add(name)
+
+
+def remember_secret(value: str) -> None:
+    if isinstance(value, str) and len(value) >= _MIN_SECRET_LEN:
+        with _lock:
+            if value in _extra_values:
+                _extra_values.remove(value)
+            elif len(_extra_values) >= _MAX_EXTRA_VALUES:
+                _extra_values.pop(0)
+            _extra_values.append(value)
 
 
 def _secret_env_names() -> set[str]:
     from .config import DEFAULT_KEY_ENVS
 
-    names = {n for envs in DEFAULT_KEY_ENVS.values() for n in envs} | _extra_envs
+    with _lock:
+        names = {n for envs in DEFAULT_KEY_ENVS.values() for n in envs} | _extra_envs
     names |= {k for k in os.environ if k.upper().endswith(_SECRET_SUFFIXES)}
     return names
 
@@ -67,6 +83,8 @@ def _secret_env_names() -> set[str]:
 def configured_secrets() -> list[str]:
     """Values of every key env var that is set, longest first."""
     values = {os.environ.get(n, "") for n in _secret_env_names()}
+    with _lock:
+        values.update(_extra_values)
     return sorted((v for v in values if len(v) >= _MIN_SECRET_LEN), key=len, reverse=True)
 
 

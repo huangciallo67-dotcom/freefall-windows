@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from typing import Any, AsyncIterator
 
 import httpx
@@ -10,6 +11,7 @@ import httpx
 from ..config import _is_loopback
 from ..redact import redact
 from .base import ProviderError, StreamTiming
+from .presets import direct_no_proxy_hosts
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
 USER_AGENT = "freefall/0.1"
@@ -28,15 +30,15 @@ def _origin(url: str) -> str:
 
 
 def _bypass_proxy(url: str) -> bool:
-    """Loopback servers and official CN DeepSeek endpoint default to direct (no local overseas proxy)."""
     host = (httpx.URL(url).host or "").lower()
     if _is_loopback(host):
         return True
+    flags = ["FREEFALL_RESPECT_PROXY"]
     if host == "api.deepseek.com":
-        import os
-
-        return os.environ.get("FREEFALL_DEEPSEEK_USE_PROXY", "").strip() not in ("1", "true", "yes")
-    return False
+        flags.append("FREEFALL_DEEPSEEK_USE_PROXY")
+    if any(os.getenv(flag, "").strip().lower() in {"1", "true", "yes"} for flag in flags):
+        return False
+    return host in direct_no_proxy_hosts()
 
 
 def client(base_url: str = "") -> httpx.AsyncClient:
@@ -44,7 +46,6 @@ def client(base_url: str = "") -> httpx.AsyncClient:
     loop = asyncio.get_running_loop()
     entry = _clients.get(base_url)
     if entry is None or entry[0] is not loop or entry[1].is_closed:
-        # Match doctor: local servers and official api.deepseek.com connect directly.
         c = httpx.AsyncClient(
             timeout=DEFAULT_TIMEOUT,
             headers={"user-agent": USER_AGENT},
