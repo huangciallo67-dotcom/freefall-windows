@@ -1,6 +1,6 @@
 """Windows GUI dialogs for multi-vendor Model Settings and MCP Center.
 
-All Tk widget updates happen strictly on the Tk main thread via `win.after(0, ...)`.
+All Tk widget updates happen strictly on the Tk main thread.
 API keys are never written to TOML; they are encrypted locally with Windows DPAPI.
 """
 from __future__ import annotations
@@ -162,6 +162,26 @@ def build_role_update(
     return update
 
 
+ASR_LANGUAGES = {"zh": "中文优先（推荐）", "auto": "自动检测", "en": "英文"}
+
+
+def microphone_options(devices):
+    return [("跟随系统默认", None)] + [
+        (f"{d['name']} ({d['hostapi']} · #{d['id']})", d["id"]) for d in devices
+    ]
+
+
+def microphone_error(error: str) -> str:
+    reason = error.lower()
+    if any(s in reason for s in ("permission", "access denied", "access is denied", "0x80070005",
+                                 "not permitted", "权限", "拒绝访问")):
+        return "请在系统设置中允许麦克风访问"
+    if any(s in reason for s in ("disconnected", "unplugged", "invalid device", "device unavailable",
+                                 "no devices", "device invalidated", "-9985", "-9996", "断开", "拔出")):
+        return "麦克风已断开，请重新连接"
+    return error
+
+
 class ModelSettingsDialog:
     """Multi-vendor model & DPAPI secret configuration dialog with async Ping."""
 
@@ -170,6 +190,8 @@ class ModelSettingsDialog:
         parent,
         cfg: Config,
         *,
+        voice_engine,
+        on_switch: Callable[[int | None], None],
         on_saved: Callable[[Config], None] | None = None,
     ) -> None:
         import tkinter as tk
@@ -180,6 +202,10 @@ class ModelSettingsDialog:
         self.parent = parent
         self.cfg = cfg
         self.on_saved = on_saved
+        self.voice_engine = voice_engine
+        self.on_switch = on_switch
+        self.audio_stop = threading.Event()
+        self._audio_after_id = None
         self._closed = False
         self._ping_gen = 0
 
@@ -214,15 +240,16 @@ class ModelSettingsDialog:
 
         win = tk.Toplevel(parent)
         self.win = win
-        win.title("Freefall · 模型与 API 设置")
+        win.title("Freefall · 模型、API 与语音设置")
         win.configure(bg=BG)
-        win.geometry("660x510")
-        win.minsize(600, 460)
+        win.minsize(660, 590)
         win.transient(parent)
         win.protocol("WM_DELETE_WINDOW", self._close)
+        win.bind("<Destroy>", self._on_destroy, add="+")
 
         self._build_ui()
         self._load_role_into_form(self.active_role)
+        self._refresh_audio()
 
     def _build_ui(self) -> None:
         tk = self.tk
@@ -230,7 +257,7 @@ class ModelSettingsDialog:
 
         header = tk.Frame(self.win, bg=PANEL, padx=14, pady=10, highlightbackground=BORDER, highlightthickness=1)
         header.pack(fill="x")
-        tk.Label(header, text="⚙️ 模型与 API 设置", bg=PANEL, fg=ACCENT,
+        tk.Label(header, text="⚙️ 模型、API 与语音设置", bg=PANEL, fg=ACCENT,
                  font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
         tk.Label(header, text="密钥由 Windows 在本机加密保存，绝不写入配置文件",
                  bg=PANEL, fg=MUTED, font=("Microsoft YaHei UI", 8)).pack(side="right")
@@ -315,6 +342,8 @@ class ModelSettingsDialog:
                                    bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8), anchor="w")
         self.ping_label.pack(side="left", fill="x", expand=True)
 
+        self._build_audio()
+
         # Bottom action buttons
         foot = tk.Frame(self.win, bg=BG, padx=14, pady=10)
         foot.pack(fill="x")
@@ -324,6 +353,86 @@ class ModelSettingsDialog:
                   padx=12, pady=5, font=("Microsoft YaHei UI", 9), cursor="hand2").pack(side="right", padx=(6, 0))
         tk.Button(foot, text="✅ 保存并生效", command=self._save_all, bg=ACCENT, fg=ACCENT_DARK, relief="flat",
                   padx=14, pady=5, font=("Microsoft YaHei UI", 9, "bold"), cursor="hand2").pack(side="right")
+
+    def _build_audio(self):
+        tk, ttk = self.tk, self.ttk
+        panel = tk.Frame(self.win, bg=CARD, padx=16, pady=8)
+        panel.pack(fill="x", padx=14)
+        panel.columnconfigure(1, weight=1)
+        for row, text in enumerate(("输入麦克风", "输入电平", "识别语种")):
+            tk.Label(panel, text=text, bg=CARD, fg=FG).grid(row=row, column=0, sticky="w", padx=(0, 12), pady=4)
+        self.mic_combo = ttk.Combobox(panel, state="disabled", values=["跟随系统默认"])
+        self.mic_combo.current(0)
+        self.mic_combo.grid(row=0, column=1, columnspan=3, sticky="ew")
+        self.mic_combo.bind("<<ComboboxSelected>>", self._select_mic)
+        self.level_bar = ttk.Progressbar(panel, maximum=1.0, length=140)
+        self.level_bar.grid(row=1, column=1, sticky="ew")
+        self.vad_light = tk.Label(panel, bg=CARD)
+        self.vad_light.grid(row=1, column=2, padx=12)
+        self.vad_status = tk.Label(panel, bg=CARD, fg=MUTED)
+        self.vad_status.grid(row=1, column=3)
+        self.language_combo = ttk.Combobox(panel, state="readonly", values=list(ASR_LANGUAGES.values()))
+        self.language_combo.set(ASR_LANGUAGES[self.cfg.asr_language])
+        self.language_combo.grid(row=2, column=1, sticky="ew")
+        self.language_combo.bind("<<ComboboxSelected>>", self._select_language)
+        self.audio_msg = tk.Label(panel, bg=CARD, fg=MUTED, text="语音设置即时生效", anchor="w",
+                                  wraplength=520, justify="left")
+        self.audio_msg.grid(row=3, column=1, columnspan=3, sticky="ew")
+
+    def set_devices(self, devices, switching=False):
+        if self._closed:
+            return
+        self._mic_options = microphone_options(devices)
+        self.mic_combo.configure(values=[label for label, _ in self._mic_options],
+                                 state="readonly" if devices and not switching else "disabled")
+        info = self.voice_engine.get_audio_telemetry()
+        device = self.cfg.mic_device
+        if info["last_switch_error"] or isinstance(device, str):
+            device = info["active_device"]
+        self._show_device(device)
+        if not devices:
+            self.mic_combo.set("未找到麦克风")
+
+    def _show_device(self, device):
+        selected = next((i for i, (_, key) in enumerate(self._mic_options) if key == device), 0)
+        self.mic_combo.current(selected)
+
+    def _select_mic(self, _event=None):
+        index = self.mic_combo.current()
+        if index >= 0:
+            self.mic_combo.configure(state="disabled")
+            self.audio_msg.configure(text="正在切换麦克风…", fg=MUTED)
+            self.on_switch(self._mic_options[index][1])
+
+    def finish_switch(self, device, message, color):
+        if self._closed:
+            return
+        if hasattr(self, "_mic_options") and len(self._mic_options) > 1:
+            self._show_device(device)
+            self.mic_combo.configure(state="readonly")
+        self.audio_msg.configure(text=message, fg=color)
+
+    def _select_language(self, _event=None):
+        language = list(ASR_LANGUAGES)[self.language_combo.current()]
+        try:
+            save_user_config({"asr_language": language})
+        except Exception as exc:
+            self.language_combo.set(ASR_LANGUAGES[self.cfg.asr_language])
+            self.audio_msg.configure(text=f"保存失败：{redact(str(exc))}", fg=ERR)
+            return
+        self.cfg.asr_language = self.voice_engine.config.asr_language = language
+        self.audio_msg.configure(text="识别语种已切换", fg=OK)
+
+    def _refresh_audio(self):
+        self._audio_after_id = None
+        if self._closed:
+            return
+        info = self.voice_engine.get_audio_telemetry()
+        self.level_bar.configure(value=min(1.0, max(0.0, info["rms"]) ** 0.5 * 2))
+        speaking = info["vad_active"]
+        self.vad_light.configure(text="● 检测到人声" if speaking else "● 等待人声", fg=OK if speaking else MUTED)
+        self.vad_status.configure(text="Silero VAD 运行中" if info["vad_backend"] == "silero" else "能量 VAD 兜底中")
+        self._audio_after_id = self.win.after(80, self._refresh_audio)
 
     def _current_vendor_id(self) -> str:
         return self._label_to_id.get(self.vendor_var.get(), "deepseek")
@@ -470,8 +579,21 @@ class ModelSettingsDialog:
             self.on_saved(new_cfg)
         self._close()
 
-    def _close(self) -> None:
+    def _on_destroy(self, event):
+        if event.widget is self.win:
+            self._stop_audio()
+
+    def _stop_audio(self):
         self._closed = True
+        self.audio_stop.set()
+        if self._audio_after_id is not None:
+            self.win.after_cancel(self._audio_after_id)
+            self._audio_after_id = None
+
+    def _close(self) -> None:
+        if self._closed:
+            return
+        self._stop_audio()
         if self.win.winfo_exists():
             self.win.destroy()
 

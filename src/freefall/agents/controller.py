@@ -46,6 +46,86 @@ WAIT_POLL_MS = 120
 OCR_RESCAN_MAX_RETRIES = 4
 OCR_RESCAN_INTERVAL_MS = 260
 OCR_FAST_BUDGET_S = 1.8
+_VOICE_CONTEXT = (
+    "处理语音指令时，仅在当前屏幕 OCR 文本和活动窗口上下文能唯一确认目标时纠正同音字。"
+    "不得臆造屏幕中不存在的控件，目标有歧义时请用户澄清。"
+)
+
+
+def _voice_system(system: str | None) -> str:
+    return f"{system}\n{_VOICE_CONTEXT}" if system else _VOICE_CONTEXT
+
+
+def _needs_pinyin_check(label, hit):
+    return (bool(re.search("[一-鿿]", label)) and hit is not None
+            and getattr(hit, "match_type", "exact") not in {"exact", "stitched_exact", "substring"})
+
+
+def _rerank_ocr_frame(img, target, *, hwnd, dpi, mode, focus, exclude, tier, readable=False):
+    """Read the same frame's cached candidates. Never trust a lone fuzzy OCRMatch."""
+    from ..capture import ocr_win as ocr
+
+    # search_text exposes only the winner. Mirror find_text_on_image's cache key
+    # and require an exact frame hash. A cache miss/invalidation fails closed.
+    cache = ocr._OCR_CACHE
+    generation = cache.generation
+    full = (0, 0, img.width, img.height)
+    roi = full
+    if focus is not None:
+        rect = tuple(max(0, min(bound, round(coord)))
+                     for coord, bound in zip(focus, img.size * 2))
+        if rect[2] > rect[0] and rect[3] > rect[1]:
+            roi = rect
+    limit = ocr.EXPLORER_WINRT_LIMIT if mode == "explorer" else 1600
+    regions = [roi]
+    if roi != full and mode != "explorer":
+        regions.append(full)
+    # WinRT precedes RapidOCR. Cropped fast passes use 1024, including Explorer.
+    passes = [("winrt_full" if region == full else "winrt_roi", region, limit)
+              for region in regions]
+    for region in regions:
+        passes.append(("rapid_fast", region, ocr.RAPID_MAX_SIDE if region == full else 1024))
+        passes.append(("rapid_high", region, ocr.RAPID_MAX_SIDE))
+    # A readable opening/Explorer miss terminates the native scan before RapidOCR.
+    # Ignore any RapidOCR entries left by an earlier scan of that same image.
+    native_only = readable and mode in {"explorer", "opening"}
+    tiers = ("winrt_roi", "winrt_full")
+    if tier:
+        tiers = (tier,)
+    elif not native_only:
+        tiers += ("rapid_fast", "rapid_high")
+    hashes = {}
+    for name, region, size in passes:
+        if name not in tiers:
+            continue
+        key = (hwnd, region, dpi, mode or "default", generation, focus, exclude, size, img.size)
+        if region not in hashes:
+            hashes[region] = ocr.compute_frame_hash(img if region == full else img.crop(region))
+        boxes = cache.get(key, name, hashes[region])
+        if not boxes:
+            continue
+        visible = []
+        for box in boxes:
+            x, y, r, b = box.bbox
+            if not (roi[0] <= x < r <= roi[2] and roi[1] <= y < b <= roi[3]):
+                continue
+            if exclude and x < exclude[2] and r > exclude[0] and y < exclude[3] and b > exclude[1]:
+                continue
+            visible.append(box)
+        candidates = ocr.stitch_wide_kerning_lines(visible)
+        ranked = instant.rank_ocr_pinyin(target, [b.text for b in candidates])
+        if generation != cache.generation:
+            return None
+        if ranked is None:
+            if native_only and any(box.text.strip() for box in boxes):
+                break
+            continue
+        index, score = ranked
+        box = candidates[index]
+        x, y, r, b = box.bbox
+        return ocr.OCRMatch(target, box.text, score, (x + r) / 2, (y + b) / 2,
+                            r - x, b - y, "pinyin_ranked", name)
+    return None
 
 
 def _delay(name: str, default_ms: int) -> float:
@@ -1054,9 +1134,11 @@ class TriAgentController:
 
     # ---- 2. Chat providers ----
     def run_llm(self, prompt: str, *, provider_spec: str | None = None, system: str | None = None,
-                timeout: float = 60.0) -> AgentResult:
+                timeout: float = 60.0, voice_input: bool = False) -> AgentResult:
         started = time.monotonic()
         spec = provider_spec or self.config.chat_provider or self.config.planner_provider or "deepseek:deepseek-chat"
+        if voice_input:
+            system = _voice_system(system)
         messages = [Message("system", system)] if system else []
         messages.append(Message("user", prompt))
         try:
@@ -1076,6 +1158,7 @@ class TriAgentController:
         model: str = "deepseek-chat",
         system: str | None = None,
         timeout: int = 120,
+        voice_input: bool = False,
     ) -> AgentResult:
         started = time.perf_counter()
         api_key = self.config.api_key("deepseek")
@@ -1091,9 +1174,9 @@ class TriAgentController:
         base_url = self.config.base_url("deepseek").rstrip("/")
         endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
 
-        messages: list[dict[str, str]] = []
-        if system:
-            messages.append({"role": "system", "content": system})
+        if voice_input:
+            system = _voice_system(system)
+        messages = [{"role": "system", "content": system}] if system else []
         messages.append({"role": "user", "content": prompt})
 
         payload: dict[str, Any] = {"model": model, "messages": messages, "stream": False}
@@ -2112,6 +2195,8 @@ class TriAgentController:
                             native_edge = max(int(display.width_pt), int(display.height_pt), 1920)
                             timing = {"WinRT": 0.0, "RapidOCR": 0.0}
                             cached = take_prefetched_match(target_hwnd, display, labels[0], exclude_rect)
+                            if cached and _needs_pinyin_check(labels[0], cached[0]):
+                                cached = None  # Recheck against all candidates on a fresh frame.
                             emit(f"OCR 预热{'命中' if cached else '未命中'} {(time.perf_counter()-search_start)*1000:.1f}ms")
                             if cached:
                                 hit, (width, height) = cached
@@ -2140,6 +2225,8 @@ class TriAgentController:
                             attempt = 0
                             stretched = ocr_failed = False
                             while hit is None:
+                                fuzzy = None
+                                target_readable = False
                                 for label in labels:
                                     if guard.stopped:
                                         return ocr_aborted()
@@ -2183,8 +2270,28 @@ class TriAgentController:
                                     if result.status == "ambiguous":
                                         return local_result(False, "找到多个同名目标，请指定位置", ocr=True, status=result.status)
                                     hit = result.match
+                                    if label == target_label:
+                                        target_readable = getattr(result, "readable", False)
+                                    if _needs_pinyin_check(label, hit):
+                                        if label == target_label:
+                                            fuzzy = hit
+                                        hit = None
                                     if hit is not None:
                                         break
+                                if (hit is None and not ocr_failed and not guard.stopped
+                                        and re.search(r"[\u3400-\u9fff].*[\u3400-\u9fff]", target_label)):
+                                    check = partial(
+                                        _rerank_ocr_frame, img, target_label, hwnd=target_hwnd,
+                                        dpi=getattr(display, "scale", sx_scale), mode=mode,
+                                        focus=img_focus, exclude=img_exclude, tier=getattr(fuzzy, "tier", None),
+                                        readable=target_readable,
+                                    )
+                                    hit = await asyncio.get_running_loop().run_in_executor(pool, check)
+                                if guard.stopped:
+                                    return ocr_aborted()
+                                if fuzzy and hit is None:
+                                    return local_result(False, "未找到唯一安全的同音目标，未点击。",
+                                                        ocr=True, status="ambiguous")
                                 if hit is not None or ocr_failed or stretched:
                                     break
                                 if guard.stopped:
@@ -2578,6 +2685,7 @@ class TriAgentController:
         provider_spec: str | None = None,
         vision_provider: str | None = None,
         deepseek_model: str = "deepseek-chat",
+        voice_input: bool = False,
         live: bool = False,
         auto_send_agy_ui: bool = False,
         on_log=None,
@@ -2593,11 +2701,11 @@ class TriAgentController:
         if guide or self.config.mode == "guide" or (intent and intent.kind in {"guide_mode", "guide_target"}):
             chosen = "screen"
         if chosen == "llm":
-            return self.run_llm(prompt, provider_spec=provider_spec)
+            return self.run_llm(prompt, provider_spec=provider_spec, voice_input=voice_input)
         if chosen == "codex":
             return self.run_codex(prompt, cwd=cwd, sandbox=sandbox)
         if chosen == "deepseek":
-            return self.run_deepseek(prompt, model=deepseek_model)
+            return self.run_deepseek(prompt, model=deepseek_model, voice_input=voice_input)
         if chosen == "antigravity":
             return self.run_antigravity(prompt, auto_send_ui=auto_send_agy_ui)
         if chosen == "screen":

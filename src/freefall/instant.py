@@ -35,6 +35,64 @@ DEFAULT_NOTCHES = 3
 MAX_NOTCHES = 30
 MAX_OPEN_CHARS = 60
 
+_RISKY_OCR = re.compile(
+    "删除|移除|清空|清除|卸载|格式化|擦除|抹掉|重置|恢复出厂|销毁|覆盖|注销|"
+    "支付|付款|转账|汇款|购买|下单|订阅|发送|提交|发布|授权|同意|允许|批准|关机|重启|"
+    "退出|取消|终止|屏蔽"
+)
+_OCR_ASCII = re.compile(r"[a-zA-Z0-9]+")
+
+
+def _ocr_initial(syllable: str) -> str:
+    match = re.match(r"zh|ch|sh|[bpmfdtnlgkhjqxrzcsyw]", syllable)
+    return match[0] if match else ""
+
+
+def rank_ocr_pinyin(target: str, candidates: list[str]) -> tuple[int, float] | None:
+    """Rank distinct screen locations, including duplicates, after a literal miss."""
+    from .app_index import _features, _ratio, lazy_pinyin
+
+    # Matching IDs are mandatory but must not inflate the Chinese similarity.
+    segments = _OCR_ASCII.findall(target.lower())
+    target = "".join(_OCR_ASCII.sub("", target).split())
+    if (not lazy_pinyin or not re.fullmatch(r"[\u3400-\u9fff]{2,}", target)
+            or _RISKY_OCR.search(target)):
+        return None
+
+    def initials(features):
+        return tuple(map(_ocr_initial, features.pinyin_syllables))
+
+    query = _features(target)
+    onset = initials(query)
+    best = second = 0.0
+    winner = None
+    best_label = ""
+    for i, raw in enumerate(candidates):
+        if _OCR_ASCII.findall(raw.lower()) != segments:
+            continue
+        label = "".join(_OCR_ASCII.sub("", raw).split())
+        if not re.fullmatch(r"[\u3400-\u9fff]{2,}", label):
+            continue
+        item = _features(label)
+        score = (0.8 * _ratio(query.pinyin_joined, item.pinyin_joined)
+                 + 0.2 * _ratio(onset, initials(item)))
+        if score > best:
+            second, best = best, score
+            winner = i
+            best_label = label
+        else:
+            second = max(second, score)
+    if winner is None or _RISKY_OCR.search(best_label):
+        return None
+    short = len(target) == 2
+    if short and second >= 0.85:
+        return None
+    minimum = 0.90 if short else 0.85
+    margin = 0.15 if short or second >= 0.85 else 0.08
+    if best < minimum or best - second + 1e-12 < margin:
+        return None
+    return winner, best
+
 # Words that make a phrase a task for the model rather than an instant command.
 _TASKY = re.compile(r"\b(and|then|in|into|on|onto|to|with|for|from|at|about|after|before|until|so|that|which|if)\b|[,;:!?]", re.I)
 _ARTICLE = re.compile(r"^(a|an|the|my|some|this|that|new)\b", re.I)

@@ -29,7 +29,7 @@ from .agents.controller import (
     TriAgentController,
     set_windows_clipboard,
 )
-from .config import Config, load_config
+from .config import Config, load_config, save_user_config
 from .guide_overlay import GuideAnnotation, GuideOverlay
 from .capture.ocr_win import cancel_prefetch, prefetch_active_window_ocr
 from .instant import is_complete_fast_command, is_session_cancel
@@ -201,8 +201,10 @@ class FreefallWindowsApp:
         self._toast_until = 0.0
         self._last_toast_state: tuple[str, str] = ("", "")
         self._continuous_rearm_id: str | None = None
-        self.task_queue: collections.deque[tuple[str, str]] = collections.deque()
+        self.task_queue: collections.deque[tuple[str, str, bool]] = collections.deque()
         self.voice_engine = get_voice_engine()
+        self._settings = None
+        self._mic_switching = False
         self._mcp_mode: str = self.cfg.mcp_default_mode if self.cfg.mcp_default_mode in ("dry-run", "guide", "live") else "dry-run"
         self._mcp_bridge: GuiBridgeServer | None = None
         self._bridge_killswitch: KillSwitch | None = None
@@ -251,7 +253,7 @@ class FreefallWindowsApp:
             backend = self.voice_engine.backend_name()
             if ok and backend == "sensevoice-local" and not self._closing:
                 try:
-                    self.voice_engine.ensure_warm_mic()
+                    self.voice_engine.ensure_warm_mic(cancelled=lambda: self._closing)
                 except Exception:
                     pass
             self.ui_queue.put(("voice_ready", (ok, backend)))
@@ -273,7 +275,7 @@ class FreefallWindowsApp:
         if enable_mcp_bridge and sys.platform == "win32":
             self._start_gui_bridge()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.root.after(16, self._poll_queue)
+        self._poll_id = self.root.after(16, self._poll_queue)
 
     def _build_ui(self) -> None:
         tk = self.tk
@@ -876,7 +878,7 @@ class FreefallWindowsApp:
 
         def _listen_worker() -> None:
             try:
-                warm = self.voice_engine.ensure_warm_mic()
+                warm = self.voice_engine.ensure_warm_mic(cancelled=lambda: self._closing)
                 if generation != self._voice_generation:
                     return
                 vres = self.voice_engine.listen_once(
@@ -955,7 +957,7 @@ class FreefallWindowsApp:
                 "ok",
             )
             if self.voice_autosend_var.get() or in_cont:
-                self._submit()
+                self._submit(voice_input=True)
             else:
                 self._set_toast(f"🎤 识别到：{vres.text[:28]}（按回车执行）", OK)
         else:
@@ -998,7 +1000,7 @@ class FreefallWindowsApp:
         else:
             self._set_toast("🛑 已停止语音监听并清空队列", MUTED)
 
-    def _submit(self) -> None:
+    def _submit(self, *, voice_input: bool = False) -> None:
         self._clear_guide()
         prompt = self.prompt_entry.get().strip()
         if not prompt:
@@ -1013,7 +1015,7 @@ class FreefallWindowsApp:
 
         # Non-blocking FIFO queue: accept follow-up voice/text commands while current task is running!
         if self.running:
-            self.task_queue.append((chosen, prompt))
+            self.task_queue.append((chosen, prompt, voice_input))
             qlen = len(self.task_queue)
             self.send_btn.configure(text=f"执行中(队列+{qlen})")
             self.toast_label.configure(text=f"📋 已排队(待执行 {qlen} 条)：{prompt[:24]}", fg=ACCENT)
@@ -1021,9 +1023,9 @@ class FreefallWindowsApp:
             self._append_log(f"[{stamp}] [排队 #{qlen}] [{chosen}] {prompt}\n", "meta")
             return
 
-        self._start_task(chosen, prompt)
+        self._start_task(chosen, prompt, voice_input)
 
-    def _start_task(self, chosen: str, prompt: str) -> None:
+    def _start_task(self, chosen: str, prompt: str, voice_input: bool = False) -> None:
         self._clear_guide()
         self._cancel_rearm()
         self.running = True
@@ -1060,7 +1062,7 @@ class FreefallWindowsApp:
                     chosen,
                     prompt,
                     cwd=cwd, sandbox=sandbox, deepseek_model=model,
-                    live=live, guide=guide,
+                    live=live, guide=guide, voice_input=voice_input,
                     on_guide=lambda ann: self.ui_queue.put(("guide_show", ann, guide_generation)),
                     auto_send_agy_ui=auto_send,
                     on_log=lambda line: self.ui_queue.put(("log", (f"  | {line}\n", "meta"))),
@@ -1090,6 +1092,9 @@ class FreefallWindowsApp:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _poll_queue(self) -> None:
+        self._poll_id = None
+        if getattr(self, "_closing", False):
+            return
         latest_level: tuple[float, bool] | None = None
         latest_interim: tuple[str, bool, float] | None = None
         processed = 0
@@ -1116,6 +1121,11 @@ class FreefallWindowsApp:
                     self._clear_guide()
                 elif kind == "hotkey_voice":
                     self._voice_input()
+                elif kind == "mic_devices":
+                    dialog, devices = payload
+                    dialog.set_devices(devices, self._mic_switching)
+                elif kind == "mic_switched":
+                    self._finish_mic_switch(*payload)
                 elif kind == "model_progress":
                     stage = {"downloading": "⬇️ 正在下载本地语音模型", "extracting": "正在解压模型",
                              "verifying": "正在校验模型", "done": "语音模型已就绪",
@@ -1188,7 +1198,7 @@ class FreefallWindowsApp:
             prefix = "🎤 已听到声音(说完自动执行)" if speaking else "🎤 等待说话(热麦秒响应)"
             self._set_toast(f"{prefix}  {meter}", OK if speaking else ACCENT)
 
-        self.root.after(16, self._poll_queue)
+        self._poll_id = self.root.after(16, self._poll_queue)
 
     def _apply_status(self, st: dict[str, Any]) -> None:
         p = st.get("planner") or {}
@@ -1275,8 +1285,7 @@ class FreefallWindowsApp:
             return
         # Drain next queued task immediately without pause!
         if not was_stopped and self.task_queue:
-            next_target, next_prompt = self.task_queue.popleft()
-            self._start_task(next_target, next_prompt)
+            self._start_task(*self.task_queue.popleft())
             return
         # Flush any click/beep echo frames (with 80ms acoustic mute gate) and re-arm continuous loop quickly
         if not was_stopped and self.continuous_voice_var.get() and not self._voice_listening:
@@ -1304,7 +1313,65 @@ class FreefallWindowsApp:
     def _open_model_settings(self) -> None:
         from .win_dialogs import ModelSettingsDialog
 
-        ModelSettingsDialog(self.root, self.cfg, on_saved=self._on_model_config_saved)
+        if self._settings and not self._settings.audio_stop.is_set():
+            self._settings.win.lift()
+            return
+        dialog = self._settings = ModelSettingsDialog(
+            self.root, self.cfg, voice_engine=self.voice_engine, on_switch=self._switch_mic,
+            on_saved=self._on_model_config_saved,
+        )
+
+        def _monitor():
+            devices = self.voice_engine.list_input_devices()
+            stop = dialog.audio_stop
+            if stop.is_set():
+                return
+            self.ui_queue.put(("mic_devices", (dialog, devices)))
+            if devices:
+                self.voice_engine.monitor_input(stop)
+
+        threading.Thread(target=_monitor, name="freefall-mic-meter", daemon=True).start()
+
+    def _switch_mic(self, device):
+        if self._mic_switching or self._closing:
+            return
+        self._mic_switching = True
+
+        def _worker():
+            try:
+                ok = self.voice_engine.switch_input_device(device)
+                info = self.voice_engine.get_audio_telemetry()
+                result = (ok, device, info["active_device"], info["last_switch_error"])
+            except Exception as exc:
+                result = (False, device, None, str(exc))
+            if self._closing:
+                self.voice_engine.stop_warm_mic()
+            else:
+                self.ui_queue.put(("mic_switched", result))
+
+        threading.Thread(target=_worker, name="freefall-mic-switch", daemon=False).start()
+
+    def _finish_mic_switch(self, ok, device, active, error):
+        from .win_dialogs import microphone_error
+
+        self._mic_switching = False
+        if ok:
+            self.cfg.mic_device = device
+            message, color = "麦克风已切换", OK
+            try:
+                save_user_config({"mic_device": device})
+            except Exception as exc:
+                message, color = f"麦克风已切换，保存失败：{redact(str(exc))}", WARN
+        else:
+            device = active
+            reason = microphone_error(error or "无法打开麦克风")
+            if active is not None:
+                message, color = f"已回退默认：{reason}", WARN
+            else:
+                message, color = f"切换失败：{reason}", ERR
+        if self._settings:
+            self._settings.finish_switch(device, message, color)
+        self._set_toast(message, color)
 
     def _on_model_config_saved(self, new_cfg: Config) -> None:
         self.cfg = new_cfg
@@ -1456,6 +1523,11 @@ class FreefallWindowsApp:
 
     def _on_close(self) -> None:
         self._closing = True
+        if self._settings:
+            self._settings._close()
+        if self._poll_id is not None:
+            self.root.after_cancel(self._poll_id)
+            self._poll_id = None
         self._stop_gui_bridge()
         self.guide_overlay.destroy()
         self._voice_generation += 1

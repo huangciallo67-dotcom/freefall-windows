@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import errno
+import math
 import os
 import sys
 import time
@@ -390,9 +391,103 @@ def _port_open(host: str, port: int) -> bool:
         return s.connect_ex((host, port)) == 0
 
 
+def _doctor_print(line: str, fallback: str | None = None) -> None:
+    """Keep diagnostics readable on redirected Windows consoles with limited encodings."""
+    encoding = getattr(getattr(sys, "stdout", None), "encoding", None) or "utf-8"
+    try:
+        line.encode(encoding)
+    except UnicodeEncodeError:
+        line = (fallback or line).encode(encoding, "backslashreplace").decode(encoding)
+    print(line, flush=True)
+
+
+def _audio_overview(cfg: Config) -> None:
+    name, rate, channels = None, 0, 0
+    try:
+        from .voice_win import list_input_devices
+
+        devices = list_input_devices()
+        device = next((d for d in devices if cfg.mic_device in (d["id"], d["name"])), None)
+        if device is None:
+            device = next((d for d in devices if d["is_default"]), None)
+        if device:
+            name, rate, channels = device["name"], device["sample_rate"], device["channels"]
+    except Exception:
+        pass  # Audio dependencies and devices are optional for doctor.
+    vad = "energy_fallback (silero_vad.onnx unavailable)"
+    try:
+        from .voice_win import SileroVadAdapter, models_root_dir
+
+        path = models_root_dir() / "silero_vad.onnx"
+        if not path.is_file():
+            vad = "energy_fallback (silero_vad.onnx missing)"
+        elif SileroVadAdapter(path).vad_backend == "silero":
+            vad = "silero (silero_vad.onnx loaded)"
+        else:
+            vad = "energy_fallback (silero_vad.onnx load failed)"
+    except Exception:
+        pass
+    _doctor_print(f"设备:{name or '未找到麦克风'} {rate}Hz {channels}声道 VAD:{vad}",
+                  f"Device:{name or 'none'} {rate}Hz {channels}ch VAD:{vad}")
+
+
+def _sample_mic(device, rate: int, seconds: float):
+    import sounddevice as sd
+
+    stream = sd.InputStream(device=device, samplerate=rate, channels=1, dtype="float32")
+    try:
+        stream.start()
+        samples, overflow = stream.read(int(rate * seconds))
+        if overflow:
+            raise RuntimeError("microphone input overflow")
+        return samples
+    finally:
+        try:
+            stream.stop()
+        finally:
+            stream.close()
+
+
+_SYSTEM_SAMPLER = _sample_mic
+
+
+def _mic_test(cfg: Config) -> int:
+    if _sample_mic is _SYSTEM_SAMPLER and ("CI" in os.environ or "GITHUB_ACTIONS" in os.environ):
+        _doctor_print("[SKIP] CI 环境，跳过麦克风采样", "[SKIP] CI: microphone test skipped")
+        return 0
+    try:
+        import numpy as np
+        from .voice_win import SAMPLE_RATE, is_speech_frame
+
+        _doctor_print("请对麦克风说话，采样 0.5 秒", "Speak into the microphone for 0.5 seconds")
+        samples = np.asarray(_sample_mic(cfg.mic_device, SAMPLE_RATE, 0.5), dtype=np.float32).reshape(-1)
+        if samples.size != SAMPLE_RATE // 2 or not np.isfinite(samples).all():
+            raise ValueError("invalid or incomplete microphone samples")
+        samples = samples - samples.mean()
+        peak = float(np.max(np.abs(samples)))
+        if peak < 0.005:
+            _doctor_print("[WARN] 疑似静音或增益过低", "[WARN] Muted or low gain")
+            return 1
+        # Match the Windows energy VAD's three consecutive 20 ms onset frames.
+        voiced = 0
+        for frame in samples.reshape(-1, SAMPLE_RATE // 50):
+            voiced = voiced + 1 if is_speech_frame(frame) else 0
+            if voiced >= 3:
+                db = 20 * math.log10(peak)
+                _doctor_print(f"[OK] 收音正常，峰值 {db:.1f} dB", f"[OK] Microphone peak {db:.1f} dB")
+                return 0
+        _doctor_print("[WARN] 未检出人声，请排查虚拟麦", "[WARN] No speech detected, check virtual microphone")
+        return 1
+    except Exception as exc:
+        _doctor_print(f"[FAIL] 无法采样：{exc}", f"[FAIL] Cannot sample: {exc}")
+        return 2
+
+
 def cmd_doctor(args) -> int:
+    print = _doctor_print
     cfg = _config_from_args(args)
     print(f"freefall {__version__} doctor\n")
+    _audio_overview(cfg)
     if sys.platform == "win32":
         from .voice_win import default_model_dir, find_sensevoice_files
         from .capture.wgc_win import wgc_capture_status
@@ -490,7 +585,7 @@ def cmd_doctor(args) -> int:
         print(f"\nTo fix ({len(fixes)}):")
         for i, fix in enumerate(fixes, 1):
             print(f"  {i}. {fix}")
-    return 0
+    return _mic_test(cfg) if getattr(args, "mic_test", False) else 0
 
 
 # ------------------------------------------------------------------------- run
@@ -859,6 +954,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     d = sub.add_parser("doctor", help="check permissions, keys and providers")
     common(d)
+    d.add_argument("--mic-test", action="store_true", help="sample the microphone for 0.5 seconds")
     d.add_argument("--ping", action="store_true", help="send a tiny request to each provider with a key")
     d.add_argument("--ping-spec", action="append", help="provider spec to ping (repeatable)")
     d.set_defaults(func=cmd_doctor)

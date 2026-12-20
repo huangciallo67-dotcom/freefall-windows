@@ -7,7 +7,7 @@ click elevated PC games/launchers like Hypergryph / Arknights). Win+H also steal
 from games.
 
 This module records 16 kHz mono audio directly from the default Windows microphone with
-adaptive spectral VAD (plus 300ms pre-roll so the first syllable is never cut)
+Silero or adaptive spectral VAD and 288ms pre-roll
 and transcribes locally in ~0.12s using `sherpa-onnx` SenseVoiceSmall (int8 ONNX,
 zh/en/ja/ko/yue), with automatic offline `System.Speech` (`zh-CN`) fallback.
 """
@@ -26,11 +26,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
-from .paths import legacy_sensevoice_model_dir, sensevoice_model_dir
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Literal
+
+from .paths import legacy_sensevoice_model_dir, models_root_dir, sensevoice_model_dir
 
 if TYPE_CHECKING:
     import numpy as np
+    from .config import Config
 
 SAMPLE_RATE = 16000
 DEFAULT_END_SILENCE_S: float = 0.42
@@ -47,6 +49,10 @@ VAD_WEAK_HANGOVER_MS: int = 200
 
 CHUNK_MS = 20
 CHUNK_SAMPLES = SAMPLE_RATE * CHUNK_MS // 1000
+SILERO_FRAME = 512
+PRE_ROLL_SAMPLES = 9 * SILERO_FRAME
+VadBackend = Literal["silero", "energy_fallback"]
+_LOG = logging.getLogger(__name__)
 
 _SPECIAL_TAG_RE = re.compile(r"<\|[^|]+\|>")
 _FILLER_NOISE = frozenset({"啊", "嗯", "哦", "呃", "哎", "喂", "哈", "嘿", "嘶", "嗯哼", "好的", "呃嗯"})
@@ -129,6 +135,24 @@ def get_default_asr_threads() -> int:
     return override if override > 0 else min(12, max(4, os.cpu_count() or 8))
 
 
+def normalize_utterance(samples: np.ndarray, *, noise_floor: float = 0.005,
+                        target_peak: float = 0.85, ceiling_peak: float = 0.75,
+                        max_gain: float = 12.0) -> np.ndarray:
+    import numpy as np
+
+    clean = np.nan_to_num(samples, nan=0.0, posinf=0.0, neginf=0.0)
+    x = clean.astype(np.float32, copy=False)
+    if not x.size:
+        return x
+    x -= float(np.mean(clean))
+    peak = float(np.max(np.abs(x)))
+    if peak <= noise_floor:
+        return x
+    if peak < ceiling_peak:
+        x *= min(target_peak / peak, max_gain)
+    return np.clip(x, -1.0, 1.0)
+
+
 def _rms(frame: np.ndarray) -> float:
     return float((frame @ frame / frame.size) ** 0.5) if frame.size else 0.0
 
@@ -169,62 +193,267 @@ def trim_trailing_silence(audio: np.ndarray, threshold: float, keep_tail_ms: int
     return audio[:0]
 
 
+def _trim_silero_tail(audio: np.ndarray, silence_ms: float) -> np.ndarray:
+    trim = int(max(0, silence_ms - 80) * SAMPLE_RATE / 1000)
+    return audio[:max(0, audio.size - trim)]
+
+
+class SileroVadAdapter:
+    """Reframe on the consumer thread. None delegates a decision to spectral VAD."""
+
+    def __init__(self, model_path: Path | None = None):
+        import numpy as np
+
+        self._detector = None
+        self._partial = np.empty(SILERO_FRAME, dtype=np.float32)
+        self._used = 0
+        try:
+            path = model_path or models_root_dir() / "silero_vad.onnx"
+            if not path.is_file():
+                raise FileNotFoundError(path)
+            import sherpa_onnx as sherpa
+
+            # The outer state machine owns the endpoint, including verb pauses.
+            model = sherpa.SileroVadModelConfig(
+                model=str(path), window_size=SILERO_FRAME,
+                min_speech_duration=0.064, min_silence_duration=0.032,
+            )
+            config = sherpa.VadModelConfig(silero_vad=model, sample_rate=SAMPLE_RATE)
+            self._detector = sherpa.VoiceActivityDetector(config, buffer_size_in_seconds=30)
+            if not callable(self._detector.is_speech_detected):
+                raise TypeError("is_speech_detected unavailable")
+        except Exception as exc:
+            self._fallback(exc)
+
+    @property
+    def vad_backend(self) -> VadBackend:
+        return "silero" if self._detector is not None else "energy_fallback"
+
+    def _fallback(self, exc: Exception) -> None:
+        detector, self._detector = self._detector, None
+        _LOG.warning("Silero VAD unavailable, using energy fallback: %s", exc)
+        try:
+            if hasattr(detector, "close"):
+                detector.close()
+        except Exception:
+            _LOG.warning("Failed to close Silero VAD", exc_info=True)
+
+    def reset(self) -> None:
+        self._partial.fill(0)
+        self._used = 0
+        if self._detector is not None:
+            try:
+                self._detector.reset()
+            except Exception as exc:
+                self._fallback(exc)
+
+    def frames(self, chunk: np.ndarray):
+        if self._detector is None:
+            # A failed inference may follow a read that already buffered the
+            # beginning of the next frame. Do not drop that audio on fallback.
+            if self._used:
+                import numpy as np
+
+                chunk = np.concatenate((self._partial[:self._used], chunk))
+                self._used = 0
+            yield chunk
+            return
+        while chunk.size:
+            n = min(SILERO_FRAME - self._used, chunk.size)
+            self._partial[self._used:self._used + n] = chunk[:n]
+            self._used += n
+            chunk = chunk[n:]
+            if self._used == SILERO_FRAME:
+                self._used = 0
+                yield self._partial.copy()
+
+    def classify(self, frame: np.ndarray, noise_floor: float = 0.002) -> bool | None:
+        if self._detector is not None:
+            try:
+                self._detector.accept_waveform(frame)
+                return bool(self._detector.is_speech_detected())
+            except Exception as exc:
+                self._fallback(exc)
+                return is_speech_frame(frame, noise_floor)
+        return None
+
+
+class _PreRoll:
+    """Sample-counted history. Only the consumer allocates snapshots."""
+
+    def __init__(self, capacity: int = PRE_ROLL_SAMPLES):
+        import numpy as np
+
+        self.lock = threading.RLock()
+        self._data = np.empty(capacity, dtype=np.float32)
+        self._end = self._size = 0
+        self.total_samples = self.consumed_until = 0
+
+    def consume(self):
+        with self.lock:
+            self.consumed_until = self.total_samples
+
+    def clear(self):
+        with self.lock:
+            self._end = self._size = 0
+            self.consumed_until = self.total_samples
+
+    def append(self, frame):
+        with self.lock:
+            self._append_locked(frame)
+
+    def _append_locked(self, frame):
+        self.total_samples += frame.size
+        capacity = self._data.size
+        frame = frame[-capacity:]
+        first = min(frame.size, capacity - self._end)
+        self._data[self._end:self._end + first] = frame[:first]
+        if first < frame.size:
+            self._data[:frame.size - first] = frame[first:]
+        self._end = (self._end + frame.size) % capacity
+        self._size = min(capacity, self._size + frame.size)
+
+    def snapshot(self) -> np.ndarray:
+        import numpy as np
+
+        with self.lock:
+            count = min(self.total_samples - self.consumed_until, self._size, PRE_ROLL_SAMPLES)
+            start = self._end - count
+            if start >= 0:
+                return self._data[start:self._end].copy()
+            return np.concatenate((self._data[start:], self._data[:self._end]))
+
+
+def list_input_devices() -> list[dict]:
+    try:
+        import sounddevice as sd
+
+        default = sd.default.device[0]
+        hosts = sd.query_hostapis()
+        return [
+            dict(id=i, name=d["name"], sample_rate=int(d["default_samplerate"]),
+                 channels=int(d["max_input_channels"]), is_default=i == default,
+                 hostapi=hosts[d["hostapi"]]["name"])
+            for i, d in enumerate(sd.query_devices()) if d["max_input_channels"] > 0
+        ]
+    except Exception:
+        _LOG.warning("Cannot enumerate input devices", exc_info=True)
+        return []
+
+
 class WarmMicStream:
-    """One PortAudio producer, one recording consumer. Lock-free audio callback."""
+    """One PortAudio producer, one recording consumer. No I/O in the callback."""
 
     def __init__(self, sample_rate: int = SAMPLE_RATE, chunk_ms: int = CHUNK_MS,
-                 pre_roll_ms: int = 300, device: int | None = None):
+                 pre_roll_ms: int = 288, device: str | int | None = None):
+        import numpy as np
+
         self.sample_rate = sample_rate
         self.chunk_ms = chunk_ms
         self.device = device
         self._stream = None
         self._lifecycle = threading.RLock()
         self._data_event = threading.Event()
-        self._frames: collections.deque = collections.deque(maxlen=250)
-        self._pre: collections.deque = collections.deque(maxlen=max(1, pre_roll_ms // chunk_ms))
+        self._pre = _PreRoll(max(1, sample_rate * pre_roll_ms // 1000))
+        self._block = sample_rate * chunk_ms // 1000
+        self.device_name = ""
+        self.active_device = None
+        self.fallback_error = None
+        self.generation = 0
         # Process the last two seconds lazily, even when the mic has been idle.
-        self._pending: collections.deque = collections.deque(maxlen=max(1, 2000 // chunk_ms))
-        self._noise: collections.deque = collections.deque(maxlen=self._pending.maxlen)
+        self._noise: collections.deque = collections.deque(maxlen=max(1, 2000 // chunk_ms))
+        self._backlog = 250
+        slots = max(self._backlog, self._noise.maxlen)
+        self._slots = np.empty((slots, self._block), dtype=np.float32)
+        self._flat = self._slots.reshape(-1)
+        self._lengths = np.empty(slots, dtype=np.int32)
+        self._written = self._next_read = self._next_noise = 0
         self._floor = 0.002
+        self._latest_rms = 0.0
         self._hangover = 0
         self._mute_until = 0.0
         self.error: str | None = None
 
     def _callback(self, indata, frames, time_info, status):
-        if time.monotonic() < self._mute_until:
+        now = time.monotonic()
+        if not frames or now < self._mute_until:
             return
-        frame = indata[:, 0].copy()
-        # CPython deque.append() is atomic and lock-free — zero mutex contention in PortAudio thread.
-        self._frames.append(frame)
-        self._pre.append(frame)
-        self._pending.append(frame)
+        samples = indata[:frames, 0]
+        block, capacity = self._block, len(self._slots)
+        count = (samples.size + block - 1) // block
+        tail = samples[(count - 1) * block:]
+        rms = _rms(tail)
+        # Both consumers have independent cursors. Even an oversized callback
+        # needs at most two contiguous writes per ring, including a short tail.
+        end = self._written + count
+        kept = min(count, capacity)
+        start = (end - kept) % capacity
+        batch = samples[(count - kept) * block:]
+        first = min(batch.size, (capacity - start) * block)
+        with self._pre.lock:
+            if now < self._mute_until:
+                return
+            self._flat[start * block:start * block + first] = batch[:first]
+            self._lengths[start:start + kept] = block
+            if first < batch.size:
+                self._flat[:batch.size - first] = batch[first:]
+                self._lengths[:start + kept - capacity] = block
+            self._lengths[(end - 1) % capacity] = tail.size
+            self._pre._append_locked(samples)
+            self._written = end
+            self._next_read = max(self._next_read, end - self._backlog)
+            self._next_noise = max(self._next_noise, end - self._noise.maxlen)
+            self._latest_rms = rms
         self._data_event.set()
+
+    def _copy_slot(self, index):
+        slot = index % len(self._slots)
+        return self._slots[slot, :self._lengths[slot]].copy()
 
     def start(self) -> None:
         with self._lifecycle:
             if self.is_running():
                 return
             self.stop()
-            try:
-                import sounddevice as sd
+            self.fallback_error = None
+            if not self._open() and self.device is not None:
+                self.fallback_error = self.error or "input stream unavailable"
+                self.device = None
+                self._open()
 
-                self._stream = sd.InputStream(
-                    samplerate=self.sample_rate, channels=1, dtype="float32",
-                    blocksize=self.sample_rate * self.chunk_ms // 1000,
-                    device=self.device, callback=self._callback,
-                )
-                self._stream.start()
-                self.error = None
-                atexit.register(self.stop)
-            except Exception as exc:
-                self.error = str(exc)
-                self.stop()
+    def _open(self) -> bool:
+        try:
+            import sounddevice as sd
+
+            self._stream = sd.InputStream(
+                samplerate=self.sample_rate, channels=1, dtype="float32",
+                blocksize=self._block, device=self.device, callback=self._callback,
+            )
+            self._stream.start()
+            if not self.is_running():
+                raise RuntimeError("input stream inactive")
+            self.active_device = getattr(self._stream, "device", self.device)
+            try:
+                self.device_name = sd.query_devices(self._stream.device, "input")["name"]
+            except Exception:
+                self.device_name = str(self.device) if self.device is not None else "系统默认"
+            self.error = None
+            atexit.register(self.stop)
+            return True
+        except Exception as exc:
+            self.error = str(exc)
+            _LOG.warning("Cannot start microphone %r: %s", self.device, exc)
+            self.stop()
+            return False
 
     def stop(self) -> None:
         with self._lifecycle:
             stream, self._stream = self._stream, None
             if stream is None:
                 return
+            self.generation += 1
+            self.device_name = ""
+            self.active_device = None
             atexit.unregister(self.stop)
             try:
                 try:
@@ -233,8 +462,11 @@ class WarmMicStream:
                     stream.close()
             except Exception as exc:
                 self.error = str(exc)
+                _LOG.warning("Cannot stop microphone: %s", exc)
             finally:
                 self.flush()
+                self._noise.clear()
+                self._floor, self._hangover = 0.002, 0
                 self._data_event.set()
 
     def is_running(self) -> bool:
@@ -244,21 +476,28 @@ class WarmMicStream:
             return False
 
     def flush(self, mute_ms: int = 0) -> None:
-        if mute_ms > 0:
-            self._mute_until = max(self._mute_until, time.monotonic() + mute_ms / 1000.0)
-        self._frames.clear()
-        self._pre.clear()
-        self._pending.clear()
-        self._data_event.clear()
+        with self._pre.lock:
+            if mute_ms > 0:
+                self._mute_until = max(self._mute_until, time.monotonic() + mute_ms / 1000.0)
+            self._next_read = self._next_noise = self._written
+            self._latest_rms = 0.0
+            self._pre.clear()
+            self._data_event.clear()
+
+    def latest_rms(self) -> float:
+        return self._latest_rms
 
     def get_noise_floor(self) -> float:
-        pending = []
-        while True:
-            try:
-                pending.append(self._pending.popleft())
-            except IndexError:
-                break
-        for frame in pending:
+        return self._floor
+
+    def _update_noise_floor(self) -> None:
+        """Run spectral analysis on the recording consumer, never on telemetry reads."""
+        for _ in range(self._written - self._next_noise):
+            with self._pre.lock:
+                if self._next_noise >= self._written:
+                    break
+                frame = self._copy_slot(self._next_noise)
+                self._next_noise += 1
             if is_speech_frame(frame, self._floor, self.sample_rate):
                 self._hangover = 320 // self.chunk_ms + 1
             if self._hangover:
@@ -271,38 +510,37 @@ class WarmMicStream:
                 continue
             floor = levels[(len(levels) - 1) // 5]
             self._floor = min(0.035, max(0.002, 0.9 * self._floor + 0.1 * floor))
-        return self._floor
 
     def get_pre_roll(self) -> list[np.ndarray]:
-        return list(self._pre)
+        data = self._pre.snapshot()
+        # Right-align full callback blocks, keeping the partial oldest block.
+        return [data[max(0, end - self._block):end]
+                for end in range(data.size, 0, -self._block)][::-1]
 
     def _begin_utterance(self, replay_pre_roll: bool = True) -> list[np.ndarray]:
         # Discard backlog atomically; continuous re-arm disables pre-roll replay to prevent echo self-triggering.
-        if not replay_pre_roll:
-            self._frames.clear()
-            self._pre.clear()
+        self._update_noise_floor()
+        with self._pre.lock:
+            snap = self.get_pre_roll() if replay_pre_roll else []
+            self._next_read = self._written
+            self._pre.consume()
             self._data_event.clear()
-            return []
-        snap = list(self._pre)
-        self._frames.clear()
-        self._data_event.clear()
-        return snap
+            return snap
 
     def read_chunk(self, timeout_s: float = 0.05) -> np.ndarray | None:
-        try:
-            return self._frames.popleft()
-        except IndexError:
-            pass
-        self._data_event.clear()
-        try:
-            return self._frames.popleft()
-        except IndexError:
-            pass
-        self._data_event.wait(timeout_s)
-        try:
-            return self._frames.popleft()
-        except IndexError:
-            return None
+        with self._pre.lock:
+            wait = self._next_read == self._written
+            if wait:
+                self._data_event.clear()
+        if wait:
+            self._data_event.wait(timeout_s)
+        with self._pre.lock:
+            chunk = None
+            if self._next_read < self._written:
+                chunk = self._copy_slot(self._next_read)
+                self._next_read += 1
+        self._update_noise_floor()
+        return chunk
 
 
 @dataclass(frozen=True)
@@ -319,8 +557,17 @@ class VoiceResult:
 class LocalVoiceEngine:
     """Warm, thread-safe local Chinese/English voice recognition engine."""
 
-    def __init__(self, model_dir: Path | None = None) -> None:
+    def __init__(self, model_dir: Path | None = None, *, config: Config | None = None) -> None:
         self.model_dir = model_dir or default_model_dir()
+        self._config = config
+        self._vad: SileroVadAdapter | None = None
+        self._vad_backend: VadBackend = "energy_fallback"
+        self._level = (0.0, False)
+        self._monitor_level = None
+        self._preview_owner: threading.Event | None = None
+        self._recording_mic: WarmMicStream | None = None
+        self._switch_lock = threading.Lock()
+        self._last_switch_error: str | None = None
         self._lock = threading.Lock()
         self._utterance_seq = 0
         self._infer_lock = threading.Lock()
@@ -329,14 +576,130 @@ class LocalVoiceEngine:
         self.warm_stream: WarmMicStream | None = None
         self.last_metrics: VoiceMetrics | None = None
         self._recognizer = None
+        self._recognizer_language = None
         self._load_error: str | None = None
         self._stop_event = threading.Event()
         self._listening = False
 
-    def ensure_warm_mic(self) -> WarmMicStream | None:
+    @property
+    def config(self) -> Config:
+        if self._config is None:
+            from .config import load_config
+
+            self._config = load_config()
+        return self._config
+
+    @property
+    def vad_backend(self) -> VadBackend:
+        return self._vad_backend
+
+    list_input_devices = staticmethod(list_input_devices)
+
+    def monitor_input(self, stop: threading.Event) -> None:
+        """Run a separate VAD on new history while settings are open, without consuming ASR audio."""
+        try:
+            self.ensure_warm_mic(cancelled=stop.is_set, preview=stop)
+            if not stop.is_set():
+                self._monitor_idle(stop)
+        finally:
+            with self._mic_lock:
+                if self._monitor_level and self._monitor_level[0] is stop:
+                    self._monitor_level = None
+                # A normal warm-up or F8 may have taken ownership during preview.
+                if self._preview_owner is stop and self.warm_stream is not None:
+                    self.warm_stream.stop()
+                    self.warm_stream = self._preview_owner = None
+
+    def _monitor_idle(self, stop: threading.Event) -> None:
+        vad = SileroVadAdapter()
+        source = None
+        cursor = 0
+        while not stop.wait(0.08):
+            mic = self.warm_stream
+            if self._listening or mic is None or not mic.is_running():
+                source = None
+                continue
+            if source != (mic, mic.generation):
+                source = (mic, mic.generation)
+                vad.reset()
+                cursor = 0
+            with mic._pre.lock:
+                end = mic._pre.total_samples
+                samples = mic._pre.snapshot() if end > cursor else None
+            active = False
+            if samples is not None:
+                for frame in vad.frames(samples[-(end - cursor):]):
+                    decision = vad.classify(frame)
+                    active |= is_speech_frame(frame, mic.get_noise_floor()) if decision is None else decision
+            cursor = end
+            if not stop.is_set():
+                self._monitor_level = (stop, source, active, vad.vad_backend)
+
+    def get_audio_telemetry(self) -> dict:
+        mic = self._recording_mic or self.warm_stream
+        if isinstance(mic, WarmMicStream) and mic._stream is None:
+            mic = self.warm_stream
+        rms, active = self._level
+        backend = self.vad_backend
+        if not self._listening:
+            rms, active = mic.latest_rms() if mic else 0.0, False
+            level = self._monitor_level
+            if level and not level[0].is_set() and mic and level[1] == (mic, mic.generation):
+                active, backend = level[2:]
+        return dict(rms=rms, vad_active=active, vad_backend=backend,
+                    noise_floor=mic.get_noise_floor() if mic else 0.002,
+                    active_device=getattr(mic, "active_device", None),
+                    last_switch_error=self._last_switch_error,
+                    device_name=getattr(mic, "device_name", ""),
+                    sample_rate=getattr(mic, "sample_rate", SAMPLE_RATE), channels=1)
+
+    def switch_input_device(self, device: str | int | None) -> bool:
+        """Confirm the requested stream before committing the device preference."""
+        if device is not None and type(device) not in (int, str):
+            self._last_switch_error = "Invalid microphone device"
+            return False
+        if not self._switch_lock.acquire(blocking=False):
+            self._last_switch_error = "Microphone switch in progress"
+            return False
+        try:
+            with self._mic_lock:
+                config = self.config
+                mic = self.warm_stream
+                recording = self._recording_mic
+                if recording is not mic and isinstance(recording, WarmMicStream):
+                    recording.stop()
+                if mic is None:
+                    mic = self.warm_stream = WarmMicStream()
+                else:
+                    mic.stop()
+                mic.device = device
+                mic.start()
+                if not mic.is_running() or mic.device != device:
+                    reason = mic.fallback_error or mic.error or "input stream inactive"
+                    self._last_switch_error = f"{device!r}: {reason}"
+                    if mic.fallback_error and mic.error:
+                        self._last_switch_error += f" (default: {mic.error})"
+                    return False
+                config.mic_device = device
+                self._last_switch_error = None
+                return True
+        except Exception as exc:
+            self._last_switch_error = str(exc) or type(exc).__name__
+            _LOG.warning("Microphone switch failed", exc_info=True)
+            return False
+        finally:
+            self._switch_lock.release()
+
+    def ensure_warm_mic(self, *, cancelled: Callable[[], bool] | None = None,
+                        preview: threading.Event | None = None) -> WarmMicStream | None:
         with self._mic_lock:
+            if cancelled and cancelled():
+                return None
             if self.warm_stream is None:
-                self.warm_stream = WarmMicStream()
+                self.warm_stream = WarmMicStream(device=self.config.mic_device)
+                self._preview_owner = preview
+            elif self._preview_owner is not None:
+                self._preview_owner = preview
             self.warm_stream.start()
             return self.warm_stream if self.warm_stream.is_running() else None
 
@@ -345,11 +708,13 @@ class LocalVoiceEngine:
             if self.warm_stream is not None:
                 self.warm_stream.stop()
                 self.warm_stream = None
+                self._preview_owner = None
 
     def flush_warm_mic(self, mute_ms: int = 0) -> None:
-        with self._mic_lock:
-            if self.warm_stream is not None:
-                self.warm_stream.flush(mute_ms=mute_ms)
+        # flush() uses the history lock. UI callers needn't wait for PortAudio to open.
+        mic = self.warm_stream
+        if mic is not None:
+            mic.flush(mute_ms=mute_ms)
 
     @property
     def is_listening(self) -> bool:
@@ -380,10 +745,9 @@ class LocalVoiceEngine:
             return False
 
     def _get_recognizer(self):
-        if self._recognizer is not None:
-            return self._recognizer
         with self._lock:
-            if self._recognizer is not None:
+            language = self.config.asr_language
+            if self._recognizer is not None and self._recognizer_language in (None, language):
                 return self._recognizer
             files = find_sensevoice_files(self.model_dir)
             if files is None:
@@ -399,10 +763,11 @@ class LocalVoiceEngine:
                     tokens=str(tokens_path),
                     num_threads=threads,
                     sample_rate=SAMPLE_RATE,
-                    language="auto",
+                    language=language,
                     use_itn=True,
                     provider="cpu",
                 )
+                self._recognizer_language = language
                 self._load_error = None
                 return self._recognizer
             except Exception as exc:
@@ -419,10 +784,6 @@ class LocalVoiceEngine:
         rec = self._get_recognizer()
         if rec is None:
             return VoiceResult(ok=False, engine="sensevoice-local", error=self._load_error or "本地语音模型未就绪")
-        # Gentle peak normalization for quiet laptop mics (never amplify pure silence)
-        peak = float(np.max(np.abs(arr)))
-        if 0.004 < peak < 0.35:
-            arr = np.clip(arr * (0.65 / peak), -0.98, 0.98)
         t0 = time.perf_counter()
         with self._infer_lock:
             stream = rec.create_stream()
@@ -497,6 +858,8 @@ class LocalVoiceEngine:
             with self._lock:
                 if utterance_seq == self._utterance_seq:
                     self._listening = False
+                    self._recording_mic = None
+                    self._level = (0.0, False)
 
     def _listen_sensevoice(
         self, *, initial_silence_s: float, end_silence_s: float,
@@ -519,10 +882,18 @@ class LocalVoiceEngine:
             return VoiceResult(ok=False, engine="sensevoice-local", error=message)
 
         owned = warm_stream is None or not warm_stream.is_running()
-        mic = WarmMicStream() if owned else warm_stream
+        mic = WarmMicStream(device=self.config.mic_device) if owned else warm_stream
+        self._recording_mic = mic
+        with self._lock:
+            vad, self._vad = self._vad, None
+        if vad is None:
+            vad = SileroVadAdapter()
+        else:
+            vad.reset()
+        self._vad_backend = vad.vad_backend
         pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="voice-preview") if speculate else None
         future = candidate = None
-        tail_ms = silence = streak = last_voice = voiced_ms = 0
+        tail_ms = silence = voiced_ms = speech_ms = elapsed_ms = 0
         speech_version = last_preview_voice_ms = 0
         last_pause_preview_voice_ms = submitted_rev = -1
         preview_seq = last_applied_seq = submitted_seq = 0
@@ -530,17 +901,34 @@ class LocalVoiceEngine:
         early_stop_text = base_crossing_t = None
         preview_start = 0.0
         frames = []
-        # Reserve the full pre-roll *before* the three attack frames.
-        history = collections.deque(maxlen=300 // CHUNK_MS + 3)
+        # Consumer history stops at the onset, even when the producer is ahead.
+        history = _PreRoll()
+        attack = []
+        ready = collections.deque()
+        generation = None
         threshold = _threshold(0.002)
+
+        def collected_audio():
+            audio = np.concatenate(frames)
+            if silero_speech:
+                # Energy trimming could remove quiet speech identified by Silero.
+                return _trim_silero_tail(audio, silence)
+            # The sample-accurate prefix may not be a multiple of a 20 ms block.
+            offset = frames[0].size
+            return audio[:offset + trim_trailing_silence(audio[offset:], threshold).size]
+
+        silero_speech = False
         try:
             if owned:
                 opening = time.perf_counter()
-                mic.start()
+                with self._mic_lock:
+                    mic.start()
+                    generation = mic.generation
                 stats["cold_start_ms"] = (time.perf_counter() - opening) * 1000
                 if not mic.is_running():
                     return failure(f"麦克风录音失败：{mic.error or '无法启动'}")
             if not owned:
+                generation = getattr(mic, "generation", 0)
                 begin = getattr(mic, "_begin_utterance", None)
                 if begin is not None:
                     replay = collections.deque(begin(replay_pre_roll=replay_pre_roll))
@@ -555,21 +943,36 @@ class LocalVoiceEngine:
                 if utterance_seq != self._utterance_seq:
                     return failure("录音已被替换")
                 if speech_start is None:
-                    if max(time.monotonic() - started, waiting * CHUNK_MS / 1000) >= initial_silence_s:
+                    if max(time.monotonic() - started, waiting / SAMPLE_RATE) >= initial_silence_s:
                         return failure("未检测到说话（请靠近麦克风重试）")
                 elif time.monotonic() - speech_start >= max_record_s:
                     break
 
-                frame = replay.popleft() if replay else mic.read_chunk(timeout_s=0.02)
-                if frame is None:
-                    if not mic.is_running():
-                        return failure("麦克风已停止")
-                    continue
+                if not ready:
+                    chunk = replay.popleft() if replay else mic.read_chunk(timeout_s=0.02)
+                    if chunk is None:
+                        if not mic.is_running():
+                            return failure("麦克风已停止")
+                        continue
+                    ready.extend(vad.frames(chunk))
+                    if not ready:
+                        continue
+                if getattr(mic, "generation", 0) != generation:
+                    return failure("麦克风已切换")
+                frame = ready.popleft()
+                frame_ms = frame.size * 1000 / SAMPLE_RATE
                 rms = _rms(frame)
                 if not frames:
                     noise_floor = mic.get_noise_floor()
                     threshold = _threshold(noise_floor)
-                    strong_voiced = rms >= threshold and speech_band_ratio(frame) >= VAD_ONSET_BAND_RATIO
+                decision = vad.classify(frame, noise_floor)
+                self._vad_backend = vad.vad_backend
+                if decision is not None and self._vad_backend == "silero":
+                    strong_voiced = voiced = decision
+                    silero_speech |= decision
+                elif not frames:
+                    strong_voiced = (decision if decision is not None else
+                                     rms >= threshold and speech_band_ratio(frame) >= VAD_ONSET_BAND_RATIO)
                     voiced = strong_voiced
                 else:
                     band_ratio = speech_band_ratio(frame) if rms >= min(sustain_rms, locked_onset_rms) else 0.0
@@ -580,51 +983,58 @@ class LocalVoiceEngine:
                         weak_budget_ms = VAD_WEAK_HANGOVER_MS
                     elif weak_voiced and weak_budget_ms > 0:
                         voiced = True
-                        weak_budget_ms = max(0, weak_budget_ms - CHUNK_MS)
+                        weak_budget_ms = max(0, weak_budget_ms - frame_ms)
                     else:
                         voiced = False
+                self._level = (rms, voiced)
                 if on_level:
                     try:
                         on_level(min(1.0, rms / max(0.025, threshold * 3)), bool(frames) or voiced)
                     except Exception:
                         pass
                 if not frames:
-                    waiting += 1
-                    history.append(frame)
-                    streak = streak + 1 if voiced else 0
-                    if streak < 3:
+                    waiting += frame.size
+                    if not voiced:
+                        for previous in attack:
+                            history.append(previous)
+                        attack.clear()
+                        history.append(frame)
+                        continue
+                    attack.append(frame)
+                    if self._vad_backend != "silero" and len(attack) < 3:
                         continue
                     speech_start = time.monotonic()
-                    frames.extend(history)
+                    frames.append(history.snapshot())
+                    frames.extend(attack)
+                    history.clear()
                     # This transition happens once per utterance. Only submit work here.
                     if on_speech_start and utterance_seq == self._utterance_seq and not self._stop_event.is_set():
                         try:
                             on_speech_start()
                         except Exception:
                             logging.getLogger(__name__).debug("Speech start callback failed", exc_info=True)
-                    lead = len(frames) - streak
                     locked_noise_floor = noise_floor
                     locked_onset_rms = threshold
                     sustain_rms = max(locked_noise_floor * VAD_SUSTAIN_FLOOR_MULT,
                                       locked_onset_rms * VAD_SUSTAIN_RMS_FACTOR)
                     weak_budget_ms = VAD_WEAK_HANGOVER_MS
                     # The common voiced branch counts the final attack frame.
-                    voiced_ms = (streak - 1) * CHUNK_MS
+                    elapsed_ms = voiced_ms = sum(f.size for f in attack[:-1]) * 1000 / SAMPLE_RATE
                 else:
                     frames.append(frame)
+                elapsed_ms += frame_ms
                 if voiced:
-                    last_voice = len(frames)
+                    speech_ms = elapsed_ms
                     silence = 0
                 else:
-                    silence += CHUNK_MS
+                    silence += frame_ms
                 # Keep weak frames for decoding without moving the fast/pending endpoint.
-                tail_ms = 0 if strong_voiced else tail_ms + CHUNK_MS
+                tail_ms = 0 if strong_voiced else tail_ms + frame_ms
                 if strong_voiced:
                     speech_version += 1
-                    voiced_ms += CHUNK_MS
+                    voiced_ms += frame_ms
                     early_stop_text = base_crossing_t = None
                     candidate = None
-                speech_ms = (last_voice - lead) * CHUNK_MS
                 stats.update(speech_ms=speech_ms, tail_wait_ms=silence)
 
                 if future is not None and future.done():
@@ -665,8 +1075,7 @@ class LocalVoiceEngine:
                                    and last_pause_preview_voice_ms != speech_version)
                     if new_voice or (pause_flush and not (pending_verb_active and submitted_rev == speech_version)):
                         preview_start = time.perf_counter()
-                        audio = trim_trailing_silence(np.concatenate(frames), threshold)
-                        future = pool.submit(self.transcribe_samples, audio)
+                        future = pool.submit(self.transcribe_samples, collected_audio())
                         preview_seq += 1
                         submitted_seq = preview_seq
                         submitted_rev = speech_version
@@ -698,6 +1107,10 @@ class LocalVoiceEngine:
         except Exception as exc:
             return failure(f"麦克风录音失败：{exc}")
         finally:
+            if utterance_seq == self._utterance_seq:
+                self._vad = vad
+                if isinstance(mic, WarmMicStream) and generation == mic.generation:
+                    mic._pre.consume()
             if pool:
                 pool.shutdown(wait=False, cancel_futures=True)
             if owned:
@@ -705,16 +1118,17 @@ class LocalVoiceEngine:
 
         if not frames:
             return failure("已取消录音" if self._stop_event.is_set() else "未检测到有效人声")
-        audio = trim_trailing_silence(np.concatenate(frames), threshold)
-        return self.transcribe_samples(audio)
+        return self.transcribe_samples(normalize_utterance(collected_audio()))
 
     def _listen_sapi(self, *, initial_silence_s: float, end_silence_s: float) -> VoiceResult:
-        """Offline Windows System.Speech (zh-CN) fallback when SenseVoice model is absent."""
+        """System.Speech uses the installed default recognizer in automatic mode."""
         t0 = time.perf_counter()
+        culture = {"zh": "zh-CN", "en": "en-US"}.get(self.config.asr_language)
+        argument = f" ([System.Globalization.CultureInfo]::new('{culture}'))" if culture else ""
         ps = (
             "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);"
             "Add-Type -AssemblyName System.Speech;"
-            "$sre = New-Object System.Speech.Recognition.SpeechRecognitionEngine ([System.Globalization.CultureInfo]::new('zh-CN'));"
+            f"$sre = New-Object System.Speech.Recognition.SpeechRecognitionEngine{argument};"
             "$sre.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar));"
             "$sre.SetInputToDefaultAudioDevice();"
             f"$sre.InitialSilenceTimeout = [TimeSpan]::FromSeconds({initial_silence_s:.1f});"
@@ -747,6 +1161,14 @@ _DEFAULT_ENGINE = LocalVoiceEngine()
 
 def get_voice_engine() -> LocalVoiceEngine:
     return _DEFAULT_ENGINE
+
+
+def switch_input_device(device: str | int | None) -> bool:
+    return get_voice_engine().switch_input_device(device)
+
+
+def get_audio_telemetry() -> dict:
+    return get_voice_engine().get_audio_telemetry()
 
 
 def warm_up_voice() -> bool:

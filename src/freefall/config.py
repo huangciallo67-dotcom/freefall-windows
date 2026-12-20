@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import os
 import re
 import tempfile
@@ -20,7 +21,7 @@ import sys
 import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from .providers.presets import PRESETS, canonical_vendor, resolve_preset
@@ -208,6 +209,12 @@ class Config:
     vision_provider: str = ""
     chat_provider: str = ""
     mcp_default_mode: str = "dry-run"
+    asr_language: Literal["zh", "auto", "en"] = "zh"
+    mic_device: str | int | None = None
+
+    def __post_init__(self) -> None:
+        self.asr_language = _checked("asr_language", None, self.asr_language)
+        self.mic_device = _checked("mic_device", None, self.mic_device)
 
     # ---- secrets (never stored, read from env at call time) ----
     @staticmethod
@@ -311,6 +318,10 @@ def _checked(key: str, current: Any, value: Any) -> Any:
     risk >= threshold). Ints are allowed for float fields: TOML users write
     fps = 4, not 4.0.
     """
+    if key == "asr_language":
+        return value if value in ("zh", "auto", "en") else "zh"
+    if key == "mic_device":
+        return value if type(value) in (str, int) else None
     if isinstance(current, bool):
         expected, ok = "a boolean", isinstance(value, bool)
     elif isinstance(current, int):
@@ -401,12 +412,21 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         raw = os.environ.get(f"FREEFALL_{f.name.upper()}")
         if raw is not None and not isinstance(getattr(cfg, f.name), dict):
             current = getattr(cfg, f.name)
-            setattr(cfg, f.name, _checked(f.name, current, _coerce(current, raw)))
+            if f.name == "mic_device":
+                if raw.lower() in {"", "default", "none", "auto"}:
+                    cfg.mic_device = None
+                elif re.fullmatch(r"-\d+", raw):
+                    logging.getLogger(__name__).warning("Ignoring negative FREEFALL_MIC_DEVICE=%s", raw)
+                    cfg.mic_device = None
+                else:
+                    cfg.mic_device = int(raw) if re.fullmatch(r"\d+", raw) else raw
+            else:
+                setattr(cfg, f.name, _checked(f.name, current, _coerce(current, raw)))
     for env, name in FREEFALL_ENVS.items():
         if os.environ.get(env):
             setattr(cfg, name, _coerce(getattr(cfg, name), os.environ[env]))
     if overrides:
-        _apply(cfg, {k: v for k, v in overrides.items() if v is not None})
+        _apply(cfg, {k: v for k, v in overrides.items() if v is not None or k.replace("-", "_") == "mic_device"})
     return cfg
 
 
@@ -449,7 +469,11 @@ def save_user_config(updates: dict[str, Any], path: Path | None = None) -> Path:
         if key not in allowed:
             raise ConfigError("unsupported or secret config field")
         value = _checked(key, getattr(defaults, key), value)
+        current = data.pop(key, {})
         old = data.pop(key.replace("_", "-"), {})
+        if key == "mic_device" and value is None:
+            # TOML has no null. An absent key follows the system default.
+            continue
         if key == "base_urls":
             for vendor, url in value.items():
                 if not isinstance(vendor, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", vendor):
@@ -460,7 +484,7 @@ def save_user_config(updates: dict[str, Any], path: Path | None = None) -> Path:
                     raise ConfigError("expected a base URL without query or fragment")
                 check_base_url(vendor, url)
             prev_old = old if isinstance(old, dict) else {}
-            prev_cur = data.get(key) if isinstance(data.get(key), dict) else {}
+            prev_cur = current if isinstance(current, dict) else {}
             value = {**prev_old, **prev_cur, **value}
         data[key] = value
 

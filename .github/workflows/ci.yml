@@ -1,5 +1,5 @@
 # Freefall Windows Edition CI:
-# 1. Windows Python test suite (test_v3_*.py + test_v33_*.py + test_windows_*.py + cross-platform core tests) + doctor smoke check
+# 1. Windows Python test suite (test_v3_*.py + test_v33_*.py + test_v331_*.py + test_windows_*.py + cross-platform core tests) + doctor smoke check
 # 2. Linux cross-platform core & POSIX test suite
 # 3. Full-history secret scan via pinned, checksum-verified gitleaks
 name: CI
@@ -39,8 +39,9 @@ jobs:
         run: |
           $v3Files = (Get-Item tests/test_v3_*.py).FullName
           $v33Files = (Get-Item tests/test_v33_*.py).FullName
+          $v331Files = (Get-Item tests/test_v331_*.py).FullName
           $winFiles = (Get-Item tests/test_windows_*.py).FullName
-          python -m pytest -p no:cacheprovider $v3Files $v33Files $winFiles `
+          python -m pytest -p no:cacheprovider $v3Files $v33Files $v331Files $winFiles `
             tests/test_providers.py `
             tests/test_provider_sse.py `
             tests/test_privacy.py `
