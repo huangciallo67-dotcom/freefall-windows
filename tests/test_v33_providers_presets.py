@@ -33,7 +33,7 @@ def test_registry():
 def test_proxy(monkeypatch):
     assert direct_no_proxy_hosts() == frozenset(
         "api.deepseek.com dashscope.aliyuncs.com open.bigmodel.cn api.moonshot.cn "
-        "ark.cn-beijing.volces.com api.minimaxi.com api.siliconflow.cn localhost".split()
+        "ark.cn-beijing.volces.com api.minimax.cn api.siliconflow.cn localhost".split()
     )
     monkeypatch.delenv("FREEFALL_RESPECT_PROXY", raising=False)
     monkeypatch.setenv("FREEFALL_DEEPSEEK_USE_PROXY", "yes")

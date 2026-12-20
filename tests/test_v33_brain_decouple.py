@@ -106,7 +106,7 @@ def test_cli():
 
 def test_resolution_priority(config, monkeypatch):
     config.api_key = lambda v: "key" if v == "gemini" else None
-    assert planner.resolve_planner_spec(config) == ("gemini:gemini-2.5-flash", False)
+    assert planner.resolve_planner_spec(config) == ("gemini:gemini-3.1-flash-lite", False)
     monkeypatch.setenv("FREEFALL_SLOW_MODEL", "old")
     assert planner.resolve_planner_spec(config) == ("deepseek:old", True)
     config.planner_provider = "ollama:qwen:7b"

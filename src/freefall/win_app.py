@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import collections
 import ctypes
+import math
 import os
 import queue
 import sys
@@ -28,10 +29,13 @@ from .agents.controller import (
     TriAgentController,
     set_windows_clipboard,
 )
-from .config import load_config
-from .guide_overlay import GuideOverlay
+from .config import Config, load_config
+from .guide_overlay import GuideAnnotation, GuideOverlay
 from .capture.ocr_win import cancel_prefetch, prefetch_active_window_ocr
 from .instant import is_complete_fast_command, is_session_cancel
+from .mcp import snippets as mcp_snippets
+from .mcp.windows_backend import GuiBridgeServer, WindowsMcpBackend
+from .redact import redact
 from .safety.killswitch import KillSwitch
 from .voice_win import (
     DEFAULT_EARLY_STOP_SILENCE_S, DEFAULT_END_SILENCE_S,
@@ -59,11 +63,11 @@ BTN_BG = "#21344d"
 BTN_ACTIVE = "#2f4a6d"
 
 TARGET_OPTIONS = [
-    ("screen", "⚡ 语音控屏(Codex)"),
-    ("auto", "✨ 智能路由"),
-    ("codex", "💻 Codex写代码"),
-    ("antigravity", "🚀 反重力"),
-    ("deepseek", "🧠 DeepSeek"),
+    ("screen", "⚡ 控屏"),
+    ("auto", "✨ 自动"),
+    ("llm", "🧠 对话"),
+    ("codex", "💻 Codex"),
+    ("antigravity", "🚀 Antigravity"),
 ]
 
 
@@ -128,7 +132,14 @@ class FreefallWindowsApp:
     EXPANDED_W = 1040
     EXPANDED_H = 600
 
-    def __init__(self, workspace: str | None = None, *, enable_hotkey: bool = True, guide: bool = False) -> None:
+    def __init__(
+        self,
+        workspace: str | None = None,
+        *,
+        enable_hotkey: bool = True,
+        guide: bool = False,
+        enable_mcp_bridge: bool = True,
+    ) -> None:
         ensure_dpi_aware()
         import tkinter as tk
         from tkinter import filedialog, messagebox, scrolledtext
@@ -192,6 +203,10 @@ class FreefallWindowsApp:
         self._continuous_rearm_id: str | None = None
         self.task_queue: collections.deque[tuple[str, str]] = collections.deque()
         self.voice_engine = get_voice_engine()
+        self._mcp_mode: str = self.cfg.mcp_default_mode if self.cfg.mcp_default_mode in ("dry-run", "guide", "live") else "dry-run"
+        self._mcp_bridge: GuiBridgeServer | None = None
+        self._bridge_killswitch: KillSwitch | None = None
+        self._bridge_lock = threading.Lock()
 
         self._build_ui()
         self._select_target("screen")
@@ -255,6 +270,8 @@ class FreefallWindowsApp:
                     "⚠ F8 热键被旧窗口占用：请先关掉旧 Freefall 窗口，或点左侧【🎤 F8 开说】",
                     WARN,
                 )
+        if enable_mcp_bridge and sys.platform == "win32":
+            self._start_gui_bridge()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(16, self._poll_queue)
 
@@ -320,6 +337,38 @@ class FreefallWindowsApp:
             cursor="hand2",
         )
         self.expand_btn.pack(side="right", padx=(0, 4))
+
+        self.mcp_btn = tk.Button(
+            top,
+            text="🔌 MCP",
+            command=self._open_mcp_center,
+            bg=BTN_BG,
+            fg=FG,
+            activebackground=BTN_ACTIVE,
+            activeforeground=FG,
+            relief="flat",
+            padx=7,
+            pady=2,
+            font=("Microsoft YaHei UI", 8),
+            cursor="hand2",
+        )
+        self.mcp_btn.pack(side="right", padx=(0, 4))
+
+        self.model_btn = tk.Button(
+            top,
+            text="⚙️ 模型",
+            command=self._open_model_settings,
+            bg=BTN_BG,
+            fg=FG,
+            activebackground=BTN_ACTIVE,
+            activeforeground=FG,
+            relief="flat",
+            padx=7,
+            pady=2,
+            font=("Microsoft YaHei UI", 8),
+            cursor="hand2",
+        )
+        self.model_btn.pack(side="right", padx=(0, 4))
 
         self.pin_btn = tk.Button(
             top,
@@ -479,7 +528,7 @@ class FreefallWindowsApp:
         pill_row.pack(fill="x", pady=(0, 6))
 
         self.status_labels: dict[str, Any] = {}
-        for key, label in (("codex", "Codex"), ("antigravity", "反重力"), ("deepseek", "DeepSeek")):
+        for key, label in (("planner", "规划"), ("chat", "对话"), ("codex", "Codex"), ("antigravity", "反重力")):
             lbl = tk.Label(pill_row, text=f"● {label}: 检测中", bg=CARD, fg=MUTED, padx=8, pady=2, font=("Microsoft YaHei UI", 8))
             lbl.pack(side="left", padx=(0, 6))
             self.status_labels[key] = lbl
@@ -523,7 +572,8 @@ class FreefallWindowsApp:
         foot = tk.Frame(self.drawer, bg=BG)
         foot.pack(fill="x", pady=(6, 0))
         for text, cmd in (
-            ("🔌 复制 MCP 配置", self._copy_mcp_snippet),
+            ("🔌 MCP 中心", self._open_mcp_center),
+            ("⚙️ 模型设置", self._open_model_settings),
             ("📋 复制日志", self._copy_log),
             ("🧹 清空", self._clear_log),
         ):
@@ -540,7 +590,7 @@ class FreefallWindowsApp:
                 cursor="hand2",
             ).pack(side="right", padx=(6, 0))
 
-        self._append_log("Freefall Windows 悬浮胶囊已就绪：按 F8 全局一键语音，中文常见指令 <50ms 秒执行，复杂操作自动调用本地 Codex 看屏。\n", "accent")
+        self._append_log("Freefall Windows 悬浮胶囊已就绪：按 F8 全局一键语音，本地快车道 <50ms 秒执行，支持全平台模型 API 与通用 MCP 控屏。\n", "accent")
 
     def _select_target(self, key: str) -> None:
         self.target_var.set(key)
@@ -557,13 +607,29 @@ class FreefallWindowsApp:
             child.destroy()
         t = self.target_var.get()
         if t in ("screen", "auto"):
+            planner_spec = self.cfg.planner_provider or "自动"
+            vision_spec = self.cfg.vision_provider or "关闭"
             tk.Label(
                 self.opt_frame,
-                text="快车道：说「打开明日方舟/微信/浏览器/设置/往下滚/回到桌面」0.05s 秒开；复杂看屏自动走本地 Codex。",
+                text=f"离线快车道优先（盘符/快捷方式/UIA/WinRT）；当前规划：{planner_spec} · 视觉回退：{vision_spec} · MCP：{self._mcp_mode}",
                 bg=CARD,
                 fg=MUTED,
                 font=("Microsoft YaHei UI", 8),
             ).pack(side="left")
+        elif t == "llm":
+            chat_spec = self.cfg.chat_provider or self.cfg.planner_provider or "deepseek:deepseek-chat"
+            tk.Label(
+                self.opt_frame,
+                text=f"通用对话（回答问题，不操作桌面）· 当前模型：{chat_spec}",
+                bg=CARD,
+                fg=FG,
+                font=("Microsoft YaHei UI", 8),
+            ).pack(side="left")
+            tk.Button(
+                self.opt_frame, text="切换模型", command=self._open_model_settings,
+                bg=BTN_BG, fg=ACCENT, relief="flat", padx=8, font=("Microsoft YaHei UI", 8, "bold"),
+                cursor="hand2",
+            ).pack(side="right")
         elif t == "codex":
             tk.Label(self.opt_frame, text="目录:", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8)).pack(side="left")
             tk.Entry(self.opt_frame, textvariable=self.codex_cwd_var, bg=BG, fg=FG, relief="flat", width=34, font=("Consolas", 9)).pack(
@@ -762,6 +828,9 @@ class FreefallWindowsApp:
         # Hook thread: signal immediately, leave Tk operations to the UI queue.
         self.ui_queue.put(("guide_clear", None))
         self.controller.memory.clear()
+        bridge_ks = getattr(self, "_bridge_killswitch", None)
+        if bridge_ks is not None:
+            bridge_ks.trigger("Esc pressed twice")
         if self._voice_listening or self.killswitch is not None:
             self._voice_generation += 1
             switch = self.killswitch
@@ -918,6 +987,9 @@ class FreefallWindowsApp:
         self._clear_interim_preview()
         self.voice_engine.flush_warm_mic()
         self.mic_btn.configure(text="🎤 F8 开说", bg="#1d4438", fg=OK, activebackground="#265949")
+        bridge_ks = getattr(self, "_bridge_killswitch", None)
+        if bridge_ks is not None:
+            bridge_ks.trigger("点击急停按钮")
         if self.killswitch is not None:
             self.killswitch.trigger("点击急停按钮")
             extra = f"（已清空 {dropped} 条排队任务）" if dropped else ""
@@ -1119,6 +1191,22 @@ class FreefallWindowsApp:
         self.root.after(16, self._poll_queue)
 
     def _apply_status(self, st: dict[str, Any]) -> None:
+        p = st.get("planner") or {}
+        if "planner" in self.status_labels:
+            pspec = p.get("spec") or "未配置"
+            p_ok = bool(p.get("ready"))
+            self.status_labels["planner"].configure(
+                text=f"● 规划: {pspec.split(':')[0]}{'✓' if p_ok else '(未配Key)'}",
+                fg=OK if p_ok else WARN,
+            )
+        ch = st.get("chat") or {}
+        if "chat" in self.status_labels:
+            cspec = ch.get("spec") or "未配置"
+            c_ok = bool(ch.get("ready"))
+            self.status_labels["chat"].configure(
+                text=f"● 对话: {cspec.split(':')[0]}{'✓' if c_ok else '(未配Key)'}",
+                fg=OK if c_ok else WARN,
+            )
         c = st["codex"]
         self.status_labels["codex"].configure(
             text=f"● Codex: {'就绪' if c['ready'] else c['login_status']}",
@@ -1130,11 +1218,12 @@ class FreefallWindowsApp:
             text="● 反重力: API直连" if a["api_connected"] else ("● 反重力: 窗口就绪" if a["desktop_windows"] else "● 反重力: 未运行"),
             fg=OK if agy_ok else WARN,
         )
-        d = st["deepseek"]
-        self.status_labels["deepseek"].configure(
-            text="● DeepSeek: 就绪" if d["ready"] else "● DeepSeek: 未配Key",
-            fg=OK if d["ready"] else ERR,
-        )
+        if "deepseek" in self.status_labels and "deepseek" in st:
+            d = st["deepseek"]
+            self.status_labels["deepseek"].configure(
+                text="● DeepSeek: 就绪" if d["ready"] else "● DeepSeek: 未配Key",
+                fg=OK if d["ready"] else ERR,
+            )
 
     def _on_done(self, res: AgentResult) -> None:
         if self.controller.memory.snapshot():
@@ -1163,8 +1252,8 @@ class FreefallWindowsApp:
         if res.error:
             self._append_log(f"错误: {res.error}\n", "err")
         self._append_log("-" * 52 + "\n", "meta")
-        # Auto-expand drawer for long non-instant answers (e.g. Codex coding / DeepSeek reasoning)
-        if not self.expanded and res.target in ("codex", "deepseek") and len(res.output or "") > 60:
+        # Auto-expand drawer for long non-instant answers (e.g. Codex coding / LLM chat)
+        if not self.expanded and res.target in ("codex", "deepseek", "llm") and len(res.output or "") > 60:
             self._toggle_expand()
         # One-click UAC elevation prompt when Windows UIPI blocked clicking an elevated game/app
         if not res.ok and not res.meta.get("guide") and res.meta.get("uipi_blocked") and not self.is_admin:
@@ -1212,19 +1301,162 @@ class FreefallWindowsApp:
         self.log_box.delete("1.0", "end")
         self.log_box.configure(state="disabled")
 
-    def _copy_mcp_snippet(self) -> None:
-        exe = sys.executable if getattr(sys, "frozen", False) else str(Path(sys.executable).with_name("freefall.exe"))
-        snippet = (
-            "[mcp_servers.freefall]\n"
-            f'command = "{exe.replace(chr(92), chr(92) * 2)}"\n'
-            'args = ["mcp"]\n'
+    def _open_model_settings(self) -> None:
+        from .win_dialogs import ModelSettingsDialog
+
+        ModelSettingsDialog(self.root, self.cfg, on_saved=self._on_model_config_saved)
+
+    def _on_model_config_saved(self, new_cfg: Config) -> None:
+        self.cfg = new_cfg
+        self.controller.config = new_cfg
+        self.controller.kernel.config = new_cfg
+        self._refresh_options_bar()
+        self._refresh_status_async()
+        self._set_toast("✅ 模型配置已保存并生效", OK)
+        self._append_log(
+            f"[设置] 模型已更新：规划={new_cfg.planner_provider or '自动'} · "
+            f"视觉={new_cfg.vision_provider or '关闭'} · 对话={new_cfg.chat_provider or '自动'}\n",
+            "ok",
         )
-        set_windows_clipboard(snippet)
-        self.toast_label.configure(text="🔌 Codex MCP 配置已复制", fg=OK)
-        self._append_log("[MCP 配置已复制]\n" + snippet + "\n", "ok")
+
+    def _open_mcp_center(self) -> None:
+        from .win_dialogs import McpCenterDialog
+
+        McpCenterDialog(
+            self.root,
+            bridge_enabled=self._mcp_bridge is not None,
+            mcp_mode=self._mcp_mode,
+            on_bridge_toggle=self._set_gui_bridge_enabled,
+            on_mode_change=self._set_mcp_mode,
+            on_copied=lambda label, content: (
+                self._set_toast(f"🔌 {label} MCP 配置已复制", OK),
+                self._append_log(f"[MCP 配置已复制 | {label}]\n{content}\n", "ok"),
+            ),
+        )
+
+    def _set_mcp_mode(self, mode: str) -> None:
+        if mode not in ("dry-run", "guide", "live"):
+            return
+        self._mcp_mode = mode
+        self._refresh_options_bar()
+        self._append_log(f"[MCP] 本地协同桥权限已切换为：{mode}\n", "warn" if mode == "live" else "accent")
+
+    def _set_gui_bridge_enabled(self, enabled: bool) -> bool:
+        if enabled:
+            return self._start_gui_bridge()
+        self._stop_gui_bridge()
+        return False
+
+    def _start_gui_bridge(self, path: Path | None = None) -> bool:
+        if self._mcp_bridge is not None:
+            return True
+        try:
+            server = GuiBridgeServer(self._handle_bridge_request, path=path).start()
+        except Exception as exc:
+            self._append_log(f"[MCP] 本地协同桥启动失败：{redact(str(exc))}\n", "warn")
+            return False
+        self._mcp_bridge = server
+        self._append_log(f"[MCP] 本地 GUI 协同桥已就绪 (127.0.0.1:{server.port} · 模式={self._mcp_mode})\n", "ok")
+        return True
+
+    def _stop_gui_bridge(self) -> None:
+        server, self._mcp_bridge = self._mcp_bridge, None
+        if server is not None:
+            try:
+                server.stop()
+            except Exception:
+                pass
+
+    def _handle_bridge_request(self, op: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Thread-safe GUI bridge request handler (runs off the Tk main thread).
+
+        NEVER accesses Tk widgets or Tk variables directly; all UI updates go via `self.ui_queue`.
+        """
+        import asyncio
+
+        if op == "stop":
+            ks = getattr(self, "_bridge_killswitch", None)
+            if ks is not None:
+                ks.trigger("mcp_stop")
+            if getattr(self, "killswitch", None) is not None:
+                self.killswitch.trigger("mcp_stop")
+            self.controller.cancel_session()
+            self.ui_queue.put(("voice_escape", None))
+            return {"ok": True, "stopped": True}
+
+        if op == "guide_highlight":
+            try:
+                raw_x, raw_y, raw_w, raw_h = args["x"], args["y"], args["w"], args["h"]
+                if any(isinstance(v, bool) for v in (raw_x, raw_y, raw_w, raw_h)):
+                    raise ValueError("bool_coord")
+                x, y, w, h = int(raw_x), int(raw_y), int(raw_w), int(raw_h)
+                duration_s = float(args.get("duration_s", 4.0))
+                label = redact(str(args.get("label", "")))[:120]
+            except (KeyError, TypeError, ValueError):
+                return {"ok": False, "error": "invalid_highlight_args"}
+            if w <= 0 or h <= 0 or not math.isfinite(duration_s) or not (0.0 < duration_s <= 60.0):
+                return {"ok": False, "error": "invalid_highlight_bounds"}
+            ann = GuideAnnotation(bbox=(x, y, x + w, y + h), hint=label, duration_s=duration_s)
+            gen = getattr(self, "_guide_generation", 0)
+            self.ui_queue.put(("guide_show", ann, gen))
+            self.ui_queue.put(("log", (f"[MCP] 引导高亮：{label or '目标'} ({x},{y},{w}x{h})\n", "accent")))
+            return {"ok": True, "acted": False, "shown_via_gui": True}
+
+        if op == "observe_ocr":
+            try:
+                return WindowsMcpBackend._ocr(
+                    hwnd=args.get("hwnd"),
+                    use_prefetch=bool(args.get("use_prefetch", False)),
+                    rapid_fallback=bool(args.get("rapid_fallback", False)),
+                )
+            except Exception as exc:
+                return {"ok": False, "error": redact(str(exc))[:160]}
+
+        if op == "list_desktop_icons":
+            try:
+                return WindowsMcpBackend._icons(
+                    query=args.get("query"),
+                    use_cache=bool(args.get("use_cache", True)),
+                )
+            except Exception as exc:
+                return {"ok": False, "error": redact(str(exc))[:160]}
+
+        if op in ("click_text", "open_target", "window_action", "click_anywhere"):
+            mode = self._mcp_mode
+            self.ui_queue.put(("log", (f"[MCP | {mode}] 收到请求：{op}\n", "meta")))
+            with self._bridge_lock:
+                backend = WindowsMcpBackend(
+                    self.cfg,
+                    mode=mode,
+                    allow_live=(mode == "live"),
+                    controller=self.controller,
+                )
+                self._bridge_killswitch = backend.killswitch
+
+                async def _inline_gui(gui_op: str, gui_args: dict[str, Any]):
+                    if gui_op == "guide_highlight":
+                        return self._handle_bridge_request(gui_op, gui_args)
+                    return None
+
+                backend._gui = _inline_gui
+                try:
+                    return asyncio.run(backend.call(op, **args))
+                except Exception as exc:
+                    return {"ok": False, "acted": False, "blocked": True, "error": redact(str(exc))[:160]}
+                finally:
+                    self._bridge_killswitch = None
+
+        return {"ok": False, "error": "unsupported_bridge_op"}
+
+    def _copy_mcp_snippet(self, client_id: str = "codex") -> None:
+        data = mcp_snippets.render_client_snippet(client_id, mode=self._mcp_mode)
+        set_windows_clipboard(data["content"])
+        self.toast_label.configure(text=f"🔌 {data['label']} MCP 配置已复制", fg=OK)
+        self._append_log(f"[MCP 配置已复制 | {data['label']}]\n{data['content']}\n", "ok")
 
     def _on_close(self) -> None:
         self._closing = True
+        self._stop_gui_bridge()
         self.guide_overlay.destroy()
         self._voice_generation += 1
         self.controller.cancel_session()

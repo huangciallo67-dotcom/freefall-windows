@@ -1,0 +1,639 @@
+"""Windows GUI dialogs for multi-vendor Model Settings and MCP Center.
+
+All Tk widget updates happen strictly on the Tk main thread via `win.after(0, ...)`.
+API keys are never written to TOML; they are encrypted locally with Windows DPAPI.
+"""
+from __future__ import annotations
+
+import asyncio
+import threading
+from dataclasses import replace
+from typing import Any, Callable
+
+from .agents.controller import set_windows_clipboard
+from .config import Config, check_base_url, load_config, save_user_config, split_spec
+from .mcp import snippets
+from .providers import presets, structured
+from .redact import redact
+from .secrets import SecretStoreError, get_default_secret_store
+
+BG = "#0e1622"
+PANEL = "#152233"
+CARD = "#1b2b40"
+BORDER = "#2e4665"
+FG = "#eef4fb"
+MUTED = "#90a7c2"
+ACCENT = "#f2c66d"
+ACCENT_DARK = "#2c1d07"
+OK = "#4cd495"
+WARN = "#f4b95a"
+ERR = "#f16f7a"
+BTN_BG = "#21344d"
+BTN_ACTIVE = "#2f4a6d"
+
+ROLE_META: tuple[tuple[str, str, str], ...] = (
+    ("planner_provider", "控屏规划", "把指令拆成桌面操作"),
+    ("vision_provider", "视觉回退", "找不到目标时，再看截图"),
+    ("chat_provider", "通用对话", "回答问题，不操作桌面"),
+)
+
+MCP_MODE_META: tuple[tuple[str, str, str], ...] = (
+    ("dry-run", "dry-run（推荐默认）", "只读演练，不点击、不输入"),
+    ("guide", "guide（引导指路）", "只画金框，操作由你完成"),
+    ("live", "live（允许实操）", "允许点击和输入，连按两次 Esc 急停"),
+)
+
+
+def format_ping_status(ok: bool, latency_ms: float, detail: str) -> tuple[str, str]:
+    """Map ping_provider outcome to concise Chinese status copy and palette color."""
+    if ok:
+        return f"模型已响应，用时 {max(1, round(latency_ms))} 毫秒", OK
+    low = (detail or "").lower()
+    if "401" in low or "403" in low or "unauthorized" in low or "invalid api key" in low or "invalid_api_key" in low:
+        return "密钥未通过，请检查后重试", ERR
+    if "404" in low or "not found" in low or "model_not_found" in low:
+        return "未找到接口或模型，请核对", ERR
+    if "timeout" in low or "timed out" in low:
+        return "等待超时，请检查服务后重试", WARN
+    safe_detail = redact(detail or "未知错误").replace("\n", " ").strip()[:60]
+    return f"连接失败：{safe_detail}", ERR
+
+
+def key_status_hint(cfg: Config, vendor: str) -> tuple[str, str]:
+    """Return non-sensitive credential source hint and color for a vendor."""
+    preset = presets.resolve_preset(vendor)
+    if preset is None:
+        return "未知服务商", ERR
+    if preset.id == "chatgpt":
+        return "复用本机 Codex CLI 登录态（无需 API 密钥）", MUTED
+    src = cfg.api_key_source(preset.id)
+    if src:
+        if "(DPAPI)" in src:
+            return "已保存：密钥由 Windows 在本机加密保存（DPAPI）", OK
+        return f"已检测到环境变量：{src}（优先级高于本机加密保存）", OK
+    if not preset.requires_key:
+        return "本地服务未设密钥时可留空", MUTED
+    env_name = preset.env_var or f"{preset.id.upper()}_API_KEY"
+    return f"未配置密钥（将通过 DPAPI 本机加密保存，或设置 ${env_name}）", WARN
+
+
+def save_or_delete_vendor_key(
+    vendor: str,
+    raw_key: str = "",
+    *,
+    delete: bool = False,
+    store=None,
+) -> tuple[bool, str]:
+    """Store or delete a vendor API key in the encrypted local secret store."""
+    preset = presets.resolve_preset(vendor)
+    if preset is None:
+        return False, "未知服务商"
+    if not preset.env_var:
+        return False, "该服务商无需保存 API 密钥"
+    secret_store = store or get_default_secret_store()
+    if delete:
+        try:
+            secret_store.delete(preset.env_var)
+            return True, "已清除本机加密密钥"
+        except (SecretStoreError, OSError) as exc:
+            return False, f"清除失败：{redact(str(exc))[:50]}"
+    cleaned = raw_key.strip()
+    if not cleaned:
+        return False, "请先输入 API 密钥"
+    if any(ch in cleaned for ch in ("\r", "\n")):
+        return False, "密钥不能包含换行符"
+    try:
+        secret_store.set(preset.env_var, cleaned)
+        return True, "密钥由 Windows 在本机加密保存"
+    except (SecretStoreError, OSError) as exc:
+        return False, f"保存失败：{redact(str(exc))[:50]}"
+
+
+def build_role_update(
+    role_specs: dict[str, str],
+    base_urls: dict[str, str] | None = None,
+    *,
+    mcp_default_mode: str | None = None,
+) -> dict[str, Any]:
+    """Build a validated, secret-free TOML update dict for save_user_config()."""
+    update: dict[str, Any] = {}
+    for field in ("planner_provider", "vision_provider", "chat_provider"):
+        if field not in role_specs:
+            continue
+        spec = (role_specs[field] or "").strip()
+        if not spec:
+            update[field] = ""
+            continue
+        vendor, model = split_spec(spec)
+        preset = presets.resolve_preset(vendor)
+        if preset is None:
+            raise ValueError(f"未知服务商：{vendor}")
+        if field == "vision_provider" and not preset.supports_images:
+            raise ValueError(f"{preset.label} 暂不支持视觉输入")
+        chosen_model = model.strip() or (
+            (preset.vision_model or preset.default_model)
+            if field == "vision_provider"
+            else preset.default_model
+        )
+        update[field] = f"{preset.id}:{chosen_model}"
+
+    if base_urls:
+        clean_urls: dict[str, str] = {}
+        for vendor, raw_url in base_urls.items():
+            url = (raw_url or "").strip().rstrip("/")
+            if not url:
+                continue
+            preset = presets.resolve_preset(vendor)
+            if preset is None:
+                raise ValueError(f"未知服务商：{vendor}")
+            if preset.protocol == "chatgpt":
+                continue
+            check_base_url(preset.id, url)
+            if url != preset.default_base_url.rstrip("/"):
+                clean_urls[preset.id] = url
+        if clean_urls:
+            update["base_urls"] = clean_urls
+
+    if mcp_default_mode is not None:
+        if mcp_default_mode not in ("dry-run", "guide", "live"):
+            raise ValueError(f"不支持的 MCP 模式：{mcp_default_mode}")
+        update["mcp_default_mode"] = mcp_default_mode
+
+    return update
+
+
+class ModelSettingsDialog:
+    """Multi-vendor model & DPAPI secret configuration dialog with async Ping."""
+
+    def __init__(
+        self,
+        parent,
+        cfg: Config,
+        *,
+        on_saved: Callable[[Config], None] | None = None,
+    ) -> None:
+        import tkinter as tk
+        from tkinter import ttk
+
+        self.tk = tk
+        self.ttk = ttk
+        self.parent = parent
+        self.cfg = cfg
+        self.on_saved = on_saved
+        self._closed = False
+        self._ping_gen = 0
+
+        self.presets_list = presets.list_presets(include_chatgpt=True)
+        self._label_to_id = {f"{p.label} ({p.id})": p.id for p in self.presets_list}
+        self._id_to_label = {p.id: f"{p.label} ({p.id})" for p in self.presets_list}
+        self._vendor_labels = list(self._label_to_id.keys())
+
+        # Per-role working state: role_key -> dict(enabled, vendor, model)
+        # For vision_provider: enabled=False means vision fallback disabled (writes "").
+        # For planner_provider/chat_provider: enabled=False means keep automatic routing (writes "").
+        self._role_state: dict[str, dict[str, Any]] = {}
+        self._base_urls: dict[str, str] = dict(cfg.base_urls)
+        for role_key, _, _ in ROLE_META:
+            raw_spec = getattr(cfg, role_key, "") or ""
+            enabled = bool(raw_spec.strip())
+            if role_key == "vision_provider":
+                spec = raw_spec.strip() or "gemini:gemini-3.1-flash-lite"
+            else:
+                spec = raw_spec.strip() or "deepseek:deepseek-chat"
+            vendor_raw, model_raw = split_spec(spec)
+            preset = presets.resolve_preset(vendor_raw) or presets.resolve_preset("deepseek")
+            assert preset is not None
+            default_m = (preset.vision_model or preset.default_model) if role_key == "vision_provider" else preset.default_model
+            self._role_state[role_key] = {
+                "enabled": enabled,
+                "vendor": preset.id,
+                "model": model_raw.strip() or default_m,
+            }
+
+        self.active_role = "planner_provider"
+
+        win = tk.Toplevel(parent)
+        self.win = win
+        win.title("Freefall · 模型与 API 设置")
+        win.configure(bg=BG)
+        win.geometry("660x510")
+        win.minsize(600, 460)
+        win.transient(parent)
+        win.protocol("WM_DELETE_WINDOW", self._close)
+
+        self._build_ui()
+        self._load_role_into_form(self.active_role)
+
+    def _build_ui(self) -> None:
+        tk = self.tk
+        ttk = self.ttk
+
+        header = tk.Frame(self.win, bg=PANEL, padx=14, pady=10, highlightbackground=BORDER, highlightthickness=1)
+        header.pack(fill="x")
+        tk.Label(header, text="⚙️ 模型与 API 设置", bg=PANEL, fg=ACCENT,
+                 font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
+        tk.Label(header, text="密钥由 Windows 在本机加密保存，绝不写入配置文件",
+                 bg=PANEL, fg=MUTED, font=("Microsoft YaHei UI", 8)).pack(side="right")
+
+        # Role selector tabs
+        tab_bar = tk.Frame(self.win, bg=BG, padx=14, pady=8)
+        tab_bar.pack(fill="x")
+        self._role_buttons: dict[str, Any] = {}
+        for role_key, title, _ in ROLE_META:
+            btn = tk.Button(
+                tab_bar,
+                text=title,
+                command=lambda rk=role_key: self._switch_role(rk),
+                bg=BTN_BG, fg=FG, relief="flat", padx=12, pady=5,
+                font=("Microsoft YaHei UI", 9, "bold"), cursor="hand2",
+            )
+            btn.pack(side="left", padx=(0, 6))
+            self._role_buttons[role_key] = btn
+
+        self.role_desc_label = tk.Label(tab_bar, text="", bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 8))
+        self.role_desc_label.pack(side="right")
+
+        form = tk.Frame(self.win, bg=CARD, padx=16, pady=14, highlightbackground=BORDER, highlightthickness=1)
+        form.pack(fill="both", expand=True, padx=14, pady=(0, 10))
+        form.columnconfigure(1, weight=1)
+
+        # Per-role enable toggle (vision: off by default; planner/chat: unchecked keeps auto routing)
+        self.role_enabled_var = tk.BooleanVar(value=False)
+        self.role_enable_chk = tk.Checkbutton(
+            form,
+            text="",
+            variable=self.role_enabled_var,
+            command=self._on_role_enable_toggle,
+            bg=CARD, fg=ACCENT, selectcolor=PANEL, activebackground=CARD, activeforeground=ACCENT,
+            font=("Microsoft YaHei UI", 8, "bold"),
+        )
+        self.role_enable_chk.grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+        tk.Label(form, text="服务商：", bg=CARD, fg=FG, font=("Microsoft YaHei UI", 9)).grid(row=1, column=0, sticky="w", pady=6)
+        self.vendor_var = tk.StringVar()
+        self.vendor_combo = ttk.Combobox(form, textvariable=self.vendor_var, values=self._vendor_labels, state="readonly")
+        self.vendor_combo.grid(row=1, column=1, sticky="ew", pady=6)
+        self.vendor_combo.bind("<<ComboboxSelected>>", self._on_vendor_change)
+
+        tk.Label(form, text="Base URL：", bg=CARD, fg=FG, font=("Microsoft YaHei UI", 9)).grid(row=2, column=0, sticky="w", pady=6)
+        self.base_url_var = tk.StringVar()
+        self.base_url_entry = tk.Entry(form, textvariable=self.base_url_var, bg=BG, fg=FG, insertbackground=ACCENT,
+                                       relief="flat", font=("Consolas", 9), highlightbackground=BORDER, highlightthickness=1)
+        self.base_url_entry.grid(row=2, column=1, sticky="ew", ipady=4, pady=6)
+
+        tk.Label(form, text="模型 ID：", bg=CARD, fg=FG, font=("Microsoft YaHei UI", 9)).grid(row=3, column=0, sticky="w", pady=6)
+        self.model_var = tk.StringVar()
+        self.model_entry = tk.Entry(form, textvariable=self.model_var, bg=BG, fg=FG, insertbackground=ACCENT,
+                                    relief="flat", font=("Consolas", 9), highlightbackground=BORDER, highlightthickness=1)
+        self.model_entry.grid(row=3, column=1, sticky="ew", ipady=4, pady=6)
+
+        tk.Label(form, text="API 密钥：", bg=CARD, fg=FG, font=("Microsoft YaHei UI", 9)).grid(row=4, column=0, sticky="w", pady=6)
+        key_row = tk.Frame(form, bg=CARD)
+        key_row.grid(row=4, column=1, sticky="ew", pady=6)
+        self.key_var = tk.StringVar()
+        self.key_entry = tk.Entry(key_row, textvariable=self.key_var, show="*", bg=BG, fg=FG, insertbackground=ACCENT,
+                                  relief="flat", font=("Consolas", 9), highlightbackground=BORDER, highlightthickness=1)
+        self.key_entry.pack(side="left", fill="x", expand=True, ipady=4, padx=(0, 6))
+        tk.Button(key_row, text="💾 保存密钥", command=self._save_key, bg=BTN_BG, fg=OK,
+                  relief="flat", padx=8, pady=3, font=("Microsoft YaHei UI", 8, "bold"), cursor="hand2").pack(side="left", padx=(0, 4))
+        tk.Button(key_row, text="🗑️ 清除", command=self._delete_key, bg="#3b1d24", fg=ERR,
+                  relief="flat", padx=8, pady=3, font=("Microsoft YaHei UI", 8), cursor="hand2").pack(side="left")
+
+        self.key_hint_label = tk.Label(form, text="", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8), anchor="w")
+        self.key_hint_label.grid(row=5, column=1, sticky="w", pady=(0, 10))
+
+        # Async Ping test row
+        ping_row = tk.Frame(form, bg=CARD)
+        ping_row.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(8, 4))
+        self.ping_btn = tk.Button(
+            ping_row, text="⚡ 测试连接 (Ping)", command=self._run_ping,
+            bg="#1d4438", fg=OK, activebackground="#265949", activeforeground="#ffffff",
+            relief="flat", padx=12, pady=5, font=("Microsoft YaHei UI", 9, "bold"), cursor="hand2",
+        )
+        self.ping_btn.pack(side="left", padx=(0, 10))
+        self.ping_label = tk.Label(ping_row, text="点击测试当前角色的模型连通性（耗时上限 8 秒）",
+                                   bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8), anchor="w")
+        self.ping_label.pack(side="left", fill="x", expand=True)
+
+        # Bottom action buttons
+        foot = tk.Frame(self.win, bg=BG, padx=14, pady=10)
+        foot.pack(fill="x")
+        self.footer_msg = tk.Label(foot, text="", bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 8))
+        self.footer_msg.pack(side="left", fill="x", expand=True)
+        tk.Button(foot, text="取消", command=self._close, bg=BTN_BG, fg=FG, relief="flat",
+                  padx=12, pady=5, font=("Microsoft YaHei UI", 9), cursor="hand2").pack(side="right", padx=(6, 0))
+        tk.Button(foot, text="✅ 保存并生效", command=self._save_all, bg=ACCENT, fg=ACCENT_DARK, relief="flat",
+                  padx=14, pady=5, font=("Microsoft YaHei UI", 9, "bold"), cursor="hand2").pack(side="right")
+
+    def _current_vendor_id(self) -> str:
+        return self._label_to_id.get(self.vendor_var.get(), "deepseek")
+
+    def _capture_current_form(self) -> None:
+        vendor = self._current_vendor_id()
+        self._role_state[self.active_role] = {
+            "enabled": bool(self.role_enabled_var.get()),
+            "vendor": vendor,
+            "model": self.model_var.get().strip(),
+        }
+        url = self.base_url_var.get().strip()
+        if url:
+            self._base_urls[vendor] = url
+
+    def _switch_role(self, role_key: str) -> None:
+        self._capture_current_form()
+        self.active_role = role_key
+        self._load_role_into_form(role_key)
+
+    def _load_role_into_form(self, role_key: str) -> None:
+        for rk, btn in self._role_buttons.items():
+            if rk == role_key:
+                btn.configure(bg=ACCENT, fg=ACCENT_DARK)
+            else:
+                btn.configure(bg=BTN_BG, fg=FG)
+        desc = next((d for k, _, d in ROLE_META if k == role_key), "")
+        self.role_desc_label.configure(text=desc)
+        st = self._role_state[role_key]
+        if role_key == "vision_provider":
+            chk_text = "启用视觉回退（默认关闭，仅在本地 OCR 未命中时启用）"
+        else:
+            chk_text = "固定指定此角色模型（取消勾选则保持自动按已配密钥选择）"
+        self.role_enable_chk.configure(text=chk_text)
+        self.role_enabled_var.set(bool(st["enabled"]))
+        vendor = st["vendor"]
+        self.vendor_var.set(self._id_to_label.get(vendor, self._vendor_labels[0]))
+        preset = presets.resolve_preset(vendor)
+        url = self._base_urls.get(vendor) or (preset.default_base_url if preset else "")
+        self.base_url_var.set(url)
+        self.model_var.set(st["model"])
+        self.key_var.set("")
+        self._refresh_key_hint()
+        self._on_role_enable_toggle()
+
+    def _on_role_enable_toggle(self) -> None:
+        disabled = not bool(self.role_enabled_var.get())
+        state = "disabled" if disabled else "normal"
+        self.vendor_combo.configure(state="disabled" if disabled else "readonly")
+        self.base_url_entry.configure(state=state)
+        self.model_entry.configure(state=state)
+        self.key_entry.configure(state=state)
+        self.ping_btn.configure(state=state)
+
+    def _on_vendor_change(self, _event=None) -> None:
+        vendor = self._current_vendor_id()
+        preset = presets.resolve_preset(vendor)
+        if preset:
+            self.base_url_var.set(self._base_urls.get(vendor) or preset.default_base_url)
+            model = (preset.vision_model or preset.default_model) if self.active_role == "vision_provider" else preset.default_model
+            self.model_var.set(model)
+        self.key_var.set("")
+        self._refresh_key_hint()
+
+    def _refresh_key_hint(self) -> None:
+        hint, fg = key_status_hint(self.cfg, self._current_vendor_id())
+        self.key_hint_label.configure(text=hint, fg=fg)
+
+    def _save_key(self) -> None:
+        vendor = self._current_vendor_id()
+        ok, msg = save_or_delete_vendor_key(vendor, self.key_var.get(), delete=False)
+        self.key_var.set("")
+        self.key_hint_label.configure(text=msg, fg=OK if ok else ERR)
+
+    def _delete_key(self) -> None:
+        vendor = self._current_vendor_id()
+        ok, msg = save_or_delete_vendor_key(vendor, delete=True)
+        self.key_var.set("")
+        self.key_hint_label.configure(text=msg, fg=WARN if ok else ERR)
+
+    def _run_ping(self) -> None:
+        vendor = self._current_vendor_id()
+        model = self.model_var.get().strip()
+        url = self.base_url_var.get().strip().rstrip("/")
+        preset = presets.resolve_preset(vendor)
+        if preset is None:
+            self.ping_label.configure(text="未知服务商", fg=ERR)
+            return
+        if url and preset.protocol != "chatgpt":
+            try:
+                check_base_url(preset.id, url)
+            except ValueError as exc:
+                self.ping_label.configure(text=str(exc)[:60], fg=ERR)
+                return
+        spec = f"{preset.id}:{model or preset.default_model}"
+        merged_urls = dict(self.cfg.base_urls)
+        if url:
+            merged_urls[preset.id] = url
+        probe_cfg = replace(self.cfg, base_urls=merged_urls)
+        self._ping_gen += 1
+        gen = self._ping_gen
+        self.ping_btn.configure(state="disabled")
+        self.ping_label.configure(text="⏳ 正在测试连接...", fg=ACCENT)
+
+        def _worker() -> None:
+            try:
+                ok, ms, detail = asyncio.run(structured.ping_provider(spec, probe_cfg, timeout_s=8.0))
+            except Exception as exc:
+                ok, ms, detail = False, 0.0, str(exc)
+
+            def _apply() -> None:
+                if self._closed or gen != self._ping_gen or not self.win.winfo_exists():
+                    return
+                self.ping_btn.configure(state="normal")
+                text, color = format_ping_status(ok, ms, detail)
+                self.ping_label.configure(text=text, fg=color)
+
+            try:
+                if not self._closed:
+                    self.win.after(0, _apply)
+            except (self.tk.TclError, RuntimeError):
+                pass
+
+        threading.Thread(target=_worker, name="freefall-model-ping", daemon=True).start()
+
+    def _save_all(self) -> None:
+        self._capture_current_form()
+        role_specs: dict[str, str] = {}
+        for role_key, _, _ in ROLE_META:
+            st = self._role_state[role_key]
+            if not st["enabled"]:
+                role_specs[role_key] = ""
+            else:
+                role_specs[role_key] = f"{st['vendor']}:{st['model']}"
+        try:
+            update = build_role_update(role_specs, self._base_urls)
+            save_user_config(update)
+            new_cfg = load_config()
+        except Exception as exc:
+            self.footer_msg.configure(text=f"保存失败：{redact(str(exc))[:56]}", fg=ERR)
+            return
+        self.cfg = new_cfg
+        if self.on_saved:
+            self.on_saved(new_cfg)
+        self._close()
+
+    def _close(self) -> None:
+        self._closed = True
+        if self.win.winfo_exists():
+            self.win.destroy()
+
+
+class McpCenterDialog:
+    """Universal MCP Center dialog: GUI bridge toggle, 3-tier mode, 8-client snippet copy."""
+
+    def __init__(
+        self,
+        parent,
+        *,
+        bridge_enabled: bool,
+        mcp_mode: str,
+        on_bridge_toggle: Callable[[bool], bool] | None = None,
+        on_mode_change: Callable[[str], None] | None = None,
+        on_copied: Callable[[str, str], None] | None = None,
+    ) -> None:
+        import tkinter as tk
+        from tkinter import scrolledtext, ttk
+
+        self.tk = tk
+        self.ttk = ttk
+        self.scrolledtext = scrolledtext
+        self.on_bridge_toggle = on_bridge_toggle
+        self.on_mode_change = on_mode_change
+        self.on_copied = on_copied
+
+        self.clients = snippets.list_clients()
+        self._label_to_id = {label: cid for cid, label in self.clients}
+
+        win = tk.Toplevel(parent)
+        self.win = win
+        win.title("Freefall · 通用 MCP 控屏中心")
+        win.configure(bg=BG)
+        win.geometry("700x540")
+        win.minsize(640, 480)
+        win.transient(parent)
+
+        self.bridge_var = tk.BooleanVar(value=bridge_enabled)
+        self.mode_var = tk.StringVar(value=mcp_mode if mcp_mode in ("dry-run", "guide", "live") else "dry-run")
+        self.client_var = tk.StringVar(value=self.clients[0][1])
+
+        self._build_ui()
+        self._refresh_snippet()
+
+    def _build_ui(self) -> None:
+        tk = self.tk
+        ttk = self.ttk
+
+        header = tk.Frame(self.win, bg=PANEL, padx=14, pady=10, highlightbackground=BORDER, highlightthickness=1)
+        header.pack(fill="x")
+        tk.Label(header, text="🔌 通用 MCP 控屏中心（支持 8 大 AI 客户端）", bg=PANEL, fg=ACCENT,
+                 font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
+
+        ctrl = tk.Frame(self.win, bg=CARD, padx=14, pady=10, highlightbackground=BORDER, highlightthickness=1)
+        ctrl.pack(fill="x", padx=14, pady=(10, 8))
+
+        tk.Checkbutton(
+            ctrl,
+            text="启用本地 GUI 协同桥（127.0.0.1 随机令牌，外部 MCP 共享金框与日志）",
+            variable=self.bridge_var,
+            command=self._toggle_bridge,
+            bg=CARD, fg=OK, selectcolor=PANEL, activebackground=CARD, activeforeground=OK,
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(anchor="w", pady=(0, 8))
+
+        tk.Label(ctrl, text="外部 MCP 权限档位（默认只读，实操必须由本机显式授权）：",
+                 bg=CARD, fg=FG, font=("Microsoft YaHei UI", 8, "bold")).pack(anchor="w")
+
+        mode_row = tk.Frame(ctrl, bg=CARD)
+        mode_row.pack(fill="x", pady=(4, 0))
+        for value, title, desc in MCP_MODE_META:
+            fg = ERR if value == "live" else (ACCENT if value == "guide" else OK)
+            tk.Radiobutton(
+                mode_row,
+                text=f"{title} — {desc}",
+                variable=self.mode_var,
+                value=value,
+                command=self._change_mode,
+                bg=CARD, fg=fg, selectcolor=PANEL, activebackground=CARD, activeforeground=fg,
+                font=("Microsoft YaHei UI", 8),
+            ).pack(anchor="w", pady=1)
+
+        # Client selector + snippet preview
+        snip = tk.Frame(self.win, bg=CARD, padx=14, pady=10, highlightbackground=BORDER, highlightthickness=1)
+        snip.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+
+        sel_row = tk.Frame(snip, bg=CARD)
+        sel_row.pack(fill="x", pady=(0, 6))
+        tk.Label(sel_row, text="目标客户端：", bg=CARD, fg=FG, font=("Microsoft YaHei UI", 9)).pack(side="left")
+        combo = ttk.Combobox(sel_row, textvariable=self.client_var, values=[lbl for _, lbl in self.clients],
+                             state="readonly", width=30)
+        combo.pack(side="left", padx=8)
+        combo.bind("<<ComboboxSelected>>", lambda _e: self._refresh_snippet())
+
+        tk.Button(sel_row, text="📋 一键复制配置", command=self._copy, bg=ACCENT, fg=ACCENT_DARK,
+                  relief="flat", padx=12, pady=4, font=("Microsoft YaHei UI", 9, "bold"), cursor="hand2").pack(side="right")
+
+        self.path_hint_label = tk.Label(snip, text="", bg=CARD, fg=MUTED, font=("Consolas", 8), anchor="w")
+        self.path_hint_label.pack(fill="x", pady=(0, 6))
+
+        self.preview_box = self.scrolledtext.ScrolledText(
+            snip, bg="#091019", fg=FG, relief="flat", font=("Consolas", 9),
+            wrap="none", padx=8, pady=6, state="disabled",
+            highlightbackground=BORDER, highlightthickness=1,
+        )
+        self.preview_box.pack(fill="both", expand=True)
+
+        foot = tk.Frame(self.win, bg=BG, padx=14, pady=8)
+        foot.pack(fill="x")
+        self.status_label = tk.Label(foot, text="提示：切换档位立即对本次会话生效；重启后按默认配置恢复（推荐保持 dry-run）。",
+                                     bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 8))
+        self.status_label.pack(side="left", fill="x", expand=True)
+        tk.Button(foot, text="关闭", command=self.win.destroy, bg=BTN_BG, fg=FG,
+                  relief="flat", padx=12, pady=4, font=("Microsoft YaHei UI", 9), cursor="hand2").pack(side="right", padx=(6, 0))
+        tk.Button(foot, text="💾 保存为默认档", command=self._save_default_mode, bg=BTN_BG, fg=ACCENT,
+                  relief="flat", padx=10, pady=4, font=("Microsoft YaHei UI", 8, "bold"), cursor="hand2").pack(side="right")
+
+    def _toggle_bridge(self) -> None:
+        want = bool(self.bridge_var.get())
+        if self.on_bridge_toggle:
+            actual = bool(self.on_bridge_toggle(want))
+            self.bridge_var.set(actual)
+            self.status_label.configure(
+                text="✅ 本地 GUI 协同桥已启用 (127.0.0.1)" if actual else "已停用本地 GUI 协同桥",
+                fg=OK if actual else MUTED,
+            )
+
+    def _change_mode(self) -> None:
+        mode = self.mode_var.get()
+        if self.on_mode_change:
+            self.on_mode_change(mode)
+        self._refresh_snippet()
+        color = ERR if mode == "live" else (ACCENT if mode == "guide" else OK)
+        self.status_label.configure(text=f"本次会话权限：{mode}（重启后恢复默认档；点「保存为默认档」可持久化）", fg=color)
+
+    def _save_default_mode(self) -> None:
+        mode = self.mode_var.get()
+        try:
+            update = build_role_update({}, mcp_default_mode=mode)
+            save_user_config(update)
+        except Exception as exc:
+            self.status_label.configure(text=f"保存默认档失败：{redact(str(exc))[:50]}", fg=ERR)
+            return
+        color = WARN if mode == "live" else OK
+        self.status_label.configure(text=f"✅ 已将 {mode} 保存为默认 MCP 权限档位", fg=color)
+
+    def _current_snippet(self) -> dict[str, Any]:
+        cid = self._label_to_id.get(self.client_var.get(), "claude_desktop")
+        return snippets.render_client_snippet(cid, mode=self.mode_var.get())
+
+    def _refresh_snippet(self) -> None:
+        data = self._current_snippet()
+        self.path_hint_label.configure(text=f"配置路径：{data['config_path_hint']}")
+        self.preview_box.configure(state="normal")
+        self.preview_box.delete("1.0", "end")
+        self.preview_box.insert("1.0", data["content"])
+        self.preview_box.configure(state="disabled")
+
+    def _copy(self) -> None:
+        data = self._current_snippet()
+        set_windows_clipboard(data["content"])
+        self.status_label.configure(text=f"📋 已复制 {data['label']} 配置到剪贴板", fg=OK)
+        if self.on_copied:
+            self.on_copied(data["label"], data["content"])

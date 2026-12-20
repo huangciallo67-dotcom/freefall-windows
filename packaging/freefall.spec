@@ -21,6 +21,39 @@ hiddenimports = collect_submodules("freefall") + [
     "winrt.windows.storage.streams",
     "winrt.windows.globalization",
     "winrt.windows.security.cryptography",
+    "mcp",
+    "mcp.server",
+    "mcp.server.fastmcp",
+    "mcp.server.fastmcp.server",
+    "mcp.types",
+    "starlette",
+    "starlette.responses",
+    "sse_starlette",
+    "uvicorn",
+    "uvicorn.logging",
+    "uvicorn.loops.auto",
+    "uvicorn.protocols.http.auto",
+    "uvicorn.protocols.websockets.auto",
+    "uvicorn.lifespan.on",
+    "pydantic",
+    "pydantic_core",
+    "pydantic_settings",
+    "annotated_types",
+    "typing_extensions",
+    "httpx",
+    "httpx_sse",
+    "httpcore",
+    "h11",
+    "idna",
+    "certifi",
+    "sniffio",
+    "anyio",
+    "anyio._backends._asyncio",
+    "jsonschema",
+    "jsonschema_specifications",
+    "referencing",
+    "python_multipart",
+    "tomllib",
 ]
 
 
@@ -45,8 +78,9 @@ for winrt_ns in (
     "winrt.windows.security.cryptography",
 ):
     hiddenimports += optional(collect_submodules, winrt_ns)
+hiddenimports += optional(collect_submodules, "mcp")
 for package in ("winrt", "sherpa_onnx", "onnxruntime", "rapidocr_onnxruntime", "pypinyin",
-                "sounddevice", "_sounddevice_data"):
+                "sounddevice", "_sounddevice_data", "certifi"):
     datas += optional(collect_data_files, package)
     binaries += optional(collect_dynamic_libs, package)
 
