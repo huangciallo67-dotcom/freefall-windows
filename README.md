@@ -28,7 +28,7 @@
 
 ---
 
-> 📖 **[使用说明 / User Guide](docs/使用说明.md)** · ⬇️ **[下载 v3.3.0 安装包 / Download](https://github.com/huangciallo67-dotcom/freefall-windows/releases/tag/v3.3.0)**
+> 📖 **[使用说明 / User Guide](docs/使用说明.md)** · ⬇️ **[下载 v3.4.1 安装包 / Download](https://github.com/huangciallo67-dotcom/freefall-windows/releases/tag/v3.4.1)**
 
 ## 项目简介
 
