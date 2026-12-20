@@ -28,6 +28,8 @@
 
 ---
 
+> 📖 **[使用说明 / User Guide](docs/使用说明.md)** · ⬇️ **[下载 v3.3.0 安装包 / Download](https://github.com/huangciallo67-dotcom/freefall-windows/releases/tag/v3.3.0)**
+
 ## 项目简介
 
 **Freefall Windows Edition** 是基于 [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall) 深度改造的 **Windows 桌面端毫秒级语音控屏与多端 AI 调度工具**。
