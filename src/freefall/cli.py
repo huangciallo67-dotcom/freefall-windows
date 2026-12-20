@@ -416,9 +416,9 @@ def _audio_overview(cfg: Config) -> None:
         pass  # Audio dependencies and devices are optional for doctor.
     vad = "energy_fallback (silero_vad.onnx unavailable)"
     try:
-        from .voice_win import SileroVadAdapter, models_root_dir
+        from .voice_win import SileroVadAdapter, resolve_silero_vad_path
 
-        path = models_root_dir() / "silero_vad.onnx"
+        path = resolve_silero_vad_path()
         if not path.is_file():
             vad = "energy_fallback (silero_vad.onnx missing)"
         elif SileroVadAdapter(path).vad_backend == "silero":

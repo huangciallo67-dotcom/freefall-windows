@@ -3,6 +3,7 @@ import ast
 import hashlib
 import io
 import json
+import re
 import runpy
 import sys
 import tarfile
@@ -220,6 +221,8 @@ def read(name):
 def test_packaging_contracts():
     spec = read("packaging/freefall.spec")
     ast.parse(spec)
+    assert 'root / "packaging" / "vendor" / "silero_vad.onnx"' in spec
+    assert 'datas.append((str(silero_vad), "models"))' in spec
     for key in ("COLLECT(", "app_aliases.json", "sherpa_onnx", "winrt", "model.int8.onnx",
                 "sense-voice", "a.datas", "a.binaries", "console=False"):
         assert key in spec
@@ -251,6 +254,17 @@ def test_entrypoint(monkeypatch):
 
 def test_workflow():
     workflow = read(".github/workflows/release-windows.yml")
+    assert "else { '3.4.1' }" in workflow
+    before_build, after_build = workflow.split("pyinstaller --noconfirm")
+    assert dl.SILERO_VAD_URL in before_build and dl.SILERO_VAD_SHA256 in before_build
+    assert "packaging/vendor/silero_vad.onnx" in before_build
+    assert "Get-FileHash -Algorithm SHA256 -Path $model" in before_build
+    assert "-ne $expected" in before_build and "exit 1" in before_build
+    bundled = "dist/FreefallWindows/_internal/models/silero_vad.onnx"
+    assert bundled in after_build
+    reject = re.search(r"FullName -match '([^']+)'", after_build).group(1)
+    assert not re.search(reject, bundled, re.IGNORECASE)
+    assert re.search(reject, "models/model.int8.onnx", re.IGNORECASE)
     for key in ("workflow_dispatch", "v*", "pytest", "pyinstaller", "iscc", "sha256",
                 "upload-artifact", "gh release", "windows-latest"):
         assert key in workflow.lower()

@@ -18,4 +18,5 @@ dist/
 video_v32/
 video_v33/
 deepseek_*_prompt*.txt
+packaging/vendor/
 

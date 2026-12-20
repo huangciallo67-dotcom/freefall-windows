@@ -199,6 +199,12 @@ def _trim_silero_tail(audio: np.ndarray, silence_ms: float) -> np.ndarray:
     return audio[:max(0, audio.size - trim)]
 
 
+def resolve_silero_vad_path() -> Path:
+    from . import model_downloader
+
+    return model_downloader.resolve_silero_vad_path(models_root_dir())
+
+
 class SileroVadAdapter:
     """Reframe on the consumer thread. None delegates a decision to spectral VAD."""
 
@@ -209,7 +215,7 @@ class SileroVadAdapter:
         self._partial = np.empty(SILERO_FRAME, dtype=np.float32)
         self._used = 0
         try:
-            path = model_path or models_root_dir() / "silero_vad.onnx"
+            path = model_path or resolve_silero_vad_path()
             if not path.is_file():
                 raise FileNotFoundError(path)
             import sherpa_onnx as sherpa

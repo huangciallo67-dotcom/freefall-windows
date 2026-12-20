@@ -1,4 +1,4 @@
-"""Verified, on-demand SenseVoice downloads. Never extract archive paths to disk."""
+"""Verified, on-demand model downloads. Never extract archive paths to disk."""
 from __future__ import annotations
 
 import hashlib
@@ -6,7 +6,9 @@ import ipaddress
 import json
 import os
 import stat
+import sys
 import tarfile
+import tempfile
 import threading
 import urllib.request
 import zipfile
@@ -26,6 +28,26 @@ _CHUNK = 65536
 
 PARAFORMER_INT8_DIRNAME = "paraformer_int8"
 PARAFORMER_INT8_FILES = ("model.int8.onnx", "tokens.txt")
+
+SILERO_VAD_FILENAME = "silero_vad.onnx"
+SILERO_VAD_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
+SILERO_VAD_SIZE = 643854
+SILERO_VAD_SHA256 = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
+
+
+def resolve_silero_vad_path(model_dir: Path | None = None) -> Path:
+    """Prefer a user override, then frozen resources. Never initiate a download."""
+    user_path = (model_dir or models_root_dir()) / SILERO_VAD_FILENAME
+    if user_path.is_file() or not getattr(sys, "frozen", False):
+        return user_path
+    bundle = getattr(sys, "_MEIPASS", None)
+    app = Path(sys.executable).resolve().parent
+    for root in (bundle, app / "_internal", app):
+        if root:
+            candidate = Path(root) / "models" / SILERO_VAD_FILENAME
+            if candidate.is_file():
+                return candidate
+    return user_path
 
 
 def find_paraformer_files(model_dir: Path | None = None) -> tuple[Path, Path] | None:
@@ -117,6 +139,53 @@ def compute_file_sha256(path: Path) -> str:
         while block := stream.read(_CHUNK):
             digest.update(block)
     return digest.hexdigest()
+
+
+_SILERO_ALLOWED_HOSTS = frozenset({
+    "github.com",
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+})
+
+
+def _check_silero_url(url: str) -> None:
+    parts = urlsplit(url)
+    if not _allowed(url) or parts.scheme != "https" or parts.netloc not in _SILERO_ALLOWED_HOSTS:
+        raise ValueError("Unsafe Silero VAD URL")
+
+
+class _SileroRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _check_silero_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def ensure_silero_vad_model(*, target_dir=None, opener=None) -> Path:
+    """Install the verified model on explicit request. Leave existing files intact on failure."""
+    root = Path(target_dir) if target_dir is not None else models_root_dir()
+    path = root / SILERO_VAD_FILENAME
+    if path.is_file() and compute_file_sha256(path) == SILERO_VAD_SHA256:
+        return path
+    if os.getenv("FREEFALL_NO_MODEL_DOWNLOAD") == "1":
+        raise RuntimeError("Model download disabled")
+
+    _check_silero_url(SILERO_VAD_URL)
+    opener = opener or urllib.request.build_opener(_SileroRedirect())
+    root.mkdir(parents=True, exist_ok=True)
+    temp = tempfile.NamedTemporaryFile(dir=root, prefix=path.name + ".part.", delete=False)
+    staged = Path(temp.name)
+    try:
+        with temp, opener.open(SILERO_VAD_URL, timeout=30) as response:
+            while block := response.read(_CHUNK):
+                if temp.tell() + len(block) > SILERO_VAD_SIZE:
+                    raise ValueError("Oversized Silero VAD model")
+                temp.write(block)
+        if compute_file_sha256(staged) != SILERO_VAD_SHA256:
+            raise ValueError(f"SHA256 mismatch: {path.name}")
+        os.replace(staged, path)
+        return path
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def verify_model_dir(model_dir: Path, *, expected_hashes=SENSEVOICE_FILES, check_hashes: bool = False) -> bool:

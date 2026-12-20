@@ -233,6 +233,11 @@ def test_cloud_non_string_text_falls_back(fast, text):
 def test_cloud_stt_connection(status, expected, monkeypatch, caplog):
     secret = "opaque-123456789"
     monkeypatch.setattr(voice, "get_voice_engine", lambda: pytest.fail("real audio accessed"))
+    encoder = Mock(wraps=stt.encode_wav_bytes)
+    monkeypatch.setattr(stt, "encode_wav_bytes", encoder)
+    wav_open = Mock(wraps=wave.open)
+    monkeypatch.setattr(wave, "open", wav_open)
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", lambda *a, **kw: pytest.fail("audio on disk"))
 
     def respond(request):
         if status == "timeout":
@@ -252,7 +257,19 @@ def test_cloud_stt_connection(status, expected, monkeypatch, caplog):
     data = BytesParser(policy=default).parsebytes(
         f"Content-Type: {request.headers['content-type']}\r\n\r\n".encode() + request.content)
     files = [part.get_payload(decode=True) for part in data.iter_parts() if part.get_filename()]
-    assert files == [stt.encode_wav_bytes(np.zeros(4800, dtype=np.float32), 16000)]
+    encoder.assert_called_once()
+    assert encoder.call_args.args[0].dtype == np.float32
+    wav_open.assert_called_once()
+    stream, mode = wav_open.call_args.args
+    assert isinstance(stream, io.BytesIO) and mode == "wb"
+    assert files == [stream.getvalue()]
+    with wave.open(io.BytesIO(files[0]), "rb") as wav:
+        assert (wav.getframerate(), wav.getnframes()) == (16000, 8000)
+        assert (wav.getnchannels(), wav.getsampwidth()) == (1, 2)
+        samples = np.frombuffer(wav.readframes(8000), dtype="<i2") / 32767
+    assert 0 < np.max(np.abs(samples)) <= 0.1
+    np.testing.assert_allclose(samples, 0.05 * np.sin(2 * np.pi * 440 * np.arange(8000) / 16000),
+                               atol=1 / 32767)
 
 
 def test_probe_rejects_unsafe_url_and_recovery_redacts(fast, caplog):

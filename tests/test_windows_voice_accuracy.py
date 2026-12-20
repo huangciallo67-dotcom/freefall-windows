@@ -1,5 +1,7 @@
 """Offline Windows audio and OCR regression tests. No device or model required."""
 import asyncio
+import hashlib
+import io
 import logging
 import sys
 import threading
@@ -13,7 +15,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from freefall import instant, voice_win as voice
+from freefall import instant, model_downloader as dl, voice_win as voice
 from freefall.config import Config, load_config, save_user_config
 
 
@@ -105,6 +107,75 @@ def test_sensevoice_language(model_dir, monkeypatch, options, expected):
     engine = voice.LocalVoiceEngine(model_dir, config=Config(**options))
     assert engine.warm_up()
     assert sherpa.OfflineRecognizer.from_sense_voice.call_args.kwargs["language"] == expected
+
+
+def test_resolve_silero_vad_path(model_dir, monkeypatch):
+    monkeypatch.setenv("FREEFALL_MODEL_DIR", str(model_dir))
+    monkeypatch.setattr(dl.urllib.request, "build_opener", lambda *a: pytest.fail("network"))
+    app = model_dir / "app"
+    bundle = model_dir / "bundle"
+    monkeypatch.setattr(sys, "executable", str(app / "FreefallWindows.exe"))
+    monkeypatch.setattr(sys, "_MEIPASS", str(bundle), raising=False)
+    user = model_dir / dl.SILERO_VAD_FILENAME
+    bundled, internal, flat = [
+        root / "models" / dl.SILERO_VAD_FILENAME for root in (bundle, app / "_internal", app)
+    ]
+    for path in (bundled, internal, flat):
+        path.parent.mkdir(parents=True)
+        path.touch()
+    assert dl.resolve_silero_vad_path() == user
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    user.touch()
+    assert dl.resolve_silero_vad_path() == user
+    user.unlink()
+    assert dl.resolve_silero_vad_path() == bundled
+    sherpa = Mock()
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", sherpa)
+    assert voice.SileroVadAdapter().vad_backend == "silero"
+    assert sherpa.SileroVadModelConfig.call_args.kwargs["model"] == str(bundled)
+    monkeypatch.delattr(sys, "_MEIPASS")
+    assert dl.resolve_silero_vad_path() == internal
+    internal.unlink()
+    assert dl.resolve_silero_vad_path() == flat
+    flat.unlink()
+    assert dl.resolve_silero_vad_path() == user
+
+
+def test_ensure_silero_vad_model(model_dir, monkeypatch):
+    monkeypatch.delenv("FREEFALL_NO_MODEL_DOWNLOAD", raising=False)
+    monkeypatch.setenv("FREEFALL_MODEL_DIR", str(model_dir))
+    data = b"x" * dl.SILERO_VAD_SIZE
+    monkeypatch.setattr(dl, "SILERO_VAD_SHA256", hashlib.sha256(data).hexdigest())
+    opener = Mock()
+    opener.open.return_value = io.BytesIO(data)
+    path = dl.ensure_silero_vad_model(opener=opener)
+    assert path == model_dir / "silero_vad.onnx"
+    assert dl.compute_file_sha256(path) == dl.SILERO_VAD_SHA256
+    assert dl.ensure_silero_vad_model(target_dir=model_dir, opener=opener) == path
+    opener.open.assert_called_once_with(dl.SILERO_VAD_URL, timeout=30)
+    assert list(model_dir.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_silero_vad_hash_failure_preserves_target(model_dir, monkeypatch, existing):
+    monkeypatch.delenv("FREEFALL_NO_MODEL_DOWNLOAD", raising=False)
+    path = model_dir / dl.SILERO_VAD_FILENAME
+    if existing:
+        path.write_bytes(b"custom model")
+    opener = Mock()
+    opener.open.return_value = io.BytesIO(b"x" * dl.SILERO_VAD_SIZE)
+    with pytest.raises(ValueError, match="SHA256"):
+        dl.ensure_silero_vad_model(target_dir=model_dir, opener=opener)
+    assert list(model_dir.iterdir()) == ([path] if existing else [])
+    if existing:
+        assert path.read_bytes() == b"custom model"
+
+
+@pytest.mark.parametrize("url", ["http://github.com/file", "https://github.com.example.org/file"])
+def test_silero_vad_rejects_unsafe_redirect(monkeypatch, url):
+    monkeypatch.setenv("FREEFALL_ALLOW_CLEARTEXT_MODEL_URL", "1")
+    with pytest.raises(ValueError, match="Unsafe"):
+        dl._SileroRedirect().redirect_request(None, None, 302, "", {}, url)
 
 
 @pytest.mark.parametrize("failure", ["missing", "corrupt", "api", "call"])

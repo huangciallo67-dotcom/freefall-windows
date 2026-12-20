@@ -4,6 +4,9 @@ from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, co
 
 root = Path(SPECPATH).parent
 datas = [(str(root / "config" / "app_aliases.json"), "config")]
+silero_vad = root / "packaging" / "vendor" / "silero_vad.onnx"
+if silero_vad.is_file():
+    datas.append((str(silero_vad), "models"))
 binaries = []
 hiddenimports = collect_submodules("freefall") + [
     "sherpa_onnx", "sounddevice", "_sounddevice_data", "onnxruntime", "pypinyin",

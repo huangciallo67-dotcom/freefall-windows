@@ -356,11 +356,13 @@ class CloudOpenAISTTEngine(_WithFallback):
 
 def test_cloud_stt_connection(config: Config, *, api_key: str | None = None,
                               transport: httpx.AsyncBaseTransport | None = None) -> tuple[bool, str]:
-    """Probe only the configured endpoint with 300 ms of synthetic silence."""
+    """Probe only the configured endpoint with a synthetic 500 ms, 440 Hz tone."""
     import numpy as np
 
     engine = CloudOpenAISTTEngine(config, transport=transport)
-    result = engine._recognize(np.zeros(4800, dtype=np.float32), 16000, None, time.perf_counter(), api_key)
+    phase = np.arange(8000, dtype=np.float32) * np.float32(2 * np.pi * 440 / 16000)
+    tone = np.float32(0.05) * np.sin(phase)
+    result = engine._recognize(tone, 16000, None, time.perf_counter(), api_key)
     if isinstance(result, STTResult):
         return True, "测试音频识别成功"
     return False, {
