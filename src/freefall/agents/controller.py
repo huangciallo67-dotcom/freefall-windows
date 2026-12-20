@@ -4,7 +4,7 @@ Controls three execution targets alongside Freefall's own screen-use engine:
 1. Local Codex CLI (reuses WindowsApps OpenAI.Codex or PATH codex, ChatGPT login)
 2. Antigravity (official ConversationService HTTP+JSON API when env is present,
    with native Windows desktop window focus + clipboard handoff fallback)
-3. DeepSeek API (deepseek-chat / deepseek-reasoner, CN direct with proxy fallback)
+3. Configured chat providers and the legacy DeepSeek API
 """
 from __future__ import annotations
 
@@ -23,15 +23,19 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, is_dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 
 from .. import instant
 from ..guide_overlay import GuideAnnotation
 from ..app_index import resolve_app_target
-from ..config import Config, load_config
-from ..providers import chatgpt
+from ..config import Config, load_config, split_spec
+from ..providers import chatgpt, presets, structured
+from ..providers.base import Message, ProviderError
+from ..redact import redact
+from ..safety.windows_kernel import CONSOLE_WINDOW_CLASSES as _CONSOLE_WINDOW_CLASSES
+from ..safety.windows_kernel import WindowsActionKernel
 from .session_memory import SessionMemory, Turn
 
 CLICK_MOVE_SETTLE_MS = 20
@@ -275,7 +279,7 @@ async def _run_popup(kind, guard, live, exclude_rect, result, aborted, annotate=
     return result(True, f"{prefix}点击 ({x}, {y})", instant=True, x=x, y=y, **meta)
 
 
-_CONSOLE_WINDOW_CLASSES = frozenset({"ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS", "mintty"})
+
 _ANYWHERE_MIN_WIDTH = 120
 _ANYWHERE_MIN_HEIGHT = 120
 _ANYWHERE_CANDIDATES: tuple[tuple[float, float], ...] = (
@@ -329,19 +333,13 @@ async def _run_click_anywhere(guard, live, exclude_rect, result, aborted, annota
     if info.uipi_blocked:
         return result(False, "UIPI 拦截了前台窗口操作", uipi_blocked=True, ocr=False)
 
-    behind_hud = (
-        getattr(info, "blocked_reason", None) == "self_process"
-        or getattr(info, "pid", None) == os.getpid()
-    )
+    behind_hud = WindowsActionKernel.is_self_window(info)
     if behind_hud:
         underlying = inspect_ocr_target()
         if not underlying:
             return result(False, "未检测到非 HUD 目标窗口，未点击", blocked=True, reason="no_target_window", ocr=False)
         info, _ = underlying
-        if (
-            getattr(info, "blocked_reason", None) == "self_process"
-            or getattr(info, "pid", None) == os.getpid()
-        ):
+        if WindowsActionKernel.is_self_window(info):
             return result(False, "不能点击 Freefall 自身窗口", blocked=True, reason="self_process", ocr=False)
         if info.uipi_blocked:
             return result(False, "UIPI 拦截了前台窗口操作", uipi_blocked=True, ocr=False)
@@ -852,24 +850,23 @@ _CODEX_PATTERNS = re.compile(
 )
 
 
-def classify_target(task: str, *, has_active_goal: bool = False) -> str:
-    """Choose the best execution engine for a task: screen | antigravity | deepseek | codex."""
+def classify_target(task: str, *, has_active_goal: bool = False, default_chat: str = "deepseek") -> str:
+    """Route explicit requests before falling back to the configured chat provider."""
     text = task.strip()
+    chat = "deepseek" if "deepseek" in text.casefold() else default_chat
     if _ANTIGRAVITY_PATTERNS.search(text):
         return "antigravity"
     if instant.is_continuation(text):
         if _CODEX_PATTERNS.search(text):
             return "codex"
         if _DEEPSEEK_PATTERNS.search(text):
-            return "deepseek"
+            return chat
     if (_SCREEN_PATTERNS.search(text) or instant.match(text) is not None
             or instant.needs_text_plan(text, has_active_goal=has_active_goal) or instant.is_session_cancel(text)):
         return "screen"
     if _CODEX_PATTERNS.search(text):
         return "codex"
-    if _DEEPSEEK_PATTERNS.search(text):
-        return "deepseek"
-    return "deepseek"
+    return chat
 
 
 # ------------------------------------------------------------------ Controller
@@ -894,6 +891,7 @@ class TriAgentController:
     def __init__(self, config: Config | None = None, workspace: str | None = None, *,
                  memory_ttl_s: float = 60.0, max_steps: int = 3):
         self.config = config or load_config()
+        self.kernel = WindowsActionKernel(self.config)
         self.memory = SessionMemory(memory_ttl_s)
         self.max_steps = max(1, int(max_steps))
         clean_ws = (workspace or "").strip().strip('"').strip("'")
@@ -911,7 +909,28 @@ class TriAgentController:
         ls_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
         agy_windows = [t for _, t in list_visible_windows() if "antigravity" in t.lower()]
 
+        from . import text_planner
+
+        planner, legacy = text_planner.resolve_planner_spec(self.config)
+        sources = {p.id: self.config.api_key_source(p.id) for p in presets.list_presets(include_chatgpt=False)}
+
+        def role(spec, *, vision=False, slow=False):
+            vendor = split_spec(spec)[0] if spec else ""
+            preset = presets.resolve_preset(vendor)
+            source = sources.get(preset.id) if preset else None
+            if slow and os.getenv("FREEFALL_SLOW_API_KEY", "").strip():
+                source = "FREEFALL_SLOW_API_KEY"
+            local = bool(preset and not preset.requires_key)
+            ready = bool(preset and (local or source) and (not vision or preset.supports_images))
+            if preset and preset.id == "chatgpt":
+                ready = bool(codex_bin and codex_login == "chatgpt")
+            return {"spec": spec, "ready": ready, "key_source": source, "local": local}
+
         return {
+            "planner": role(planner, slow=legacy),
+            "vision": role(self.config.vision_provider, vision=True),
+            "chat": role(self.config.chat_provider or "deepseek:deepseek-chat"),
+            "configured_vendors": [v for v, source in sources.items() if source],
             "codex": {
                 "ready": bool(codex_bin and codex_login == "chatgpt"),
                 "binary": codex_bin,
@@ -1033,7 +1052,23 @@ class TriAgentController:
             except OSError:
                 pass
 
-    # ---- 2. DeepSeek API ----
+    # ---- 2. Chat providers ----
+    def run_llm(self, prompt: str, *, provider_spec: str | None = None, system: str | None = None,
+                timeout: float = 60.0) -> AgentResult:
+        started = time.monotonic()
+        spec = provider_spec or self.config.chat_provider or self.config.planner_provider or "deepseek:deepseek-chat"
+        messages = [Message("system", system)] if system else []
+        messages.append(Message("user", prompt))
+        try:
+            res = asyncio.run(structured.complete_text(spec, self.config, messages,
+                                                       max_tokens=1024, timeout_s=timeout))
+            return AgentResult(target="llm", ok=True, channel=f"llm-{res.provider_id}", model=res.model,
+                               output=res.text, duration_sec=round(time.monotonic() - started, 3),
+                               meta={"usage": res.usage, "provider": res.provider_id})
+        except Exception as exc:
+            return AgentResult(target="llm", ok=False, error=redact(str(exc)),
+                               duration_sec=round(time.monotonic() - started, 3))
+
     def run_deepseek(
         self,
         prompt: str,
@@ -1286,7 +1321,6 @@ class TriAgentController:
             if drive or directory:
                 return self._guide_only()
         import httpx
-        from ..act.interrupt import UserInputMonitor
         from ..capture.ocr_win import invalidate_cache
         from . import text_planner as planner
 
@@ -1303,6 +1337,7 @@ class TriAgentController:
 
             goal, info, underlying = find_target
         local = resume or local_find
+        model = "windows-ocr" if local else ""
         actions = []
         title = ""
         monitor = None
@@ -1321,7 +1356,7 @@ class TriAgentController:
             elif not resume and actions and live and status in {"pending", "max_steps"}:
                 remember()
             return AgentResult(target="screen", channel="local-resume" if local else "slow-text",
-                               model="windows-ocr" if local else planner.model_name(), ok=ok,
+                               model=model, ok=ok,
                                output=message if ok else "", error=None if ok else message,
                                duration_sec=round(time.monotonic() - started, 3),
                                meta={"status": status, "steps": len(actions), **meta,
@@ -1348,12 +1383,19 @@ class TriAgentController:
                 stopped, 2.95)
 
         try:
-            if not local and not planner.api_key():
-                return finish("unconfigured", "未配置纯文本模型密钥，请设置 FREEFALL_SLOW_API_KEY 或 DEEPSEEK_API_KEY。")
+            request_options = {}
+            if not local:
+                try:
+                    model = planner.model_name(self.config)
+                except TypeError:
+                    model = planner.model_name()
+                if not planner.has_credentials(self.config):
+                    return finish("unconfigured", "未配置纯文本模型密钥，请检查规划服务配置。")
+                if self.config.planner_provider:
+                    request_options["provider_spec"] = self.config.planner_provider
             if live:
-                monitor = UserInputMonitor(switch, on_kill=self.cancel_session)
-                monitor.start()
-                if monitor.error:
+                monitor, error = self.kernel.start_live_monitor(switch, on_kill=self.cancel_session)
+                if error:
                     return finish("blocked", "Esc×2 急停监听不可用，未执行。")
             if stopped():
                 raise InterruptedError
@@ -1463,7 +1505,7 @@ class TriAgentController:
                     raise InterruptedError
                 current = Turn(task[:512], " → ".join(actions), goal, title, started)
                 turns = (*history[-2:], current)
-                raw = await planner.bounded(lambda: planner.request(self.config, turns, view),
+                raw = await planner.bounded(lambda: planner.request(self.config, turns, view, **request_options),
                                             stopped, planner.REQUEST_TIMEOUT)
                 action = planner.parse_action(raw, len(view.boxes))
                 if stopped():
@@ -1510,7 +1552,7 @@ class TriAgentController:
         except planner.UnsafeWindow as exc:
             reason = str(exc) or "window_changed"
             return finish("blocked", f"前台窗口不可用或已变化，已停止 [{reason}]", reason=reason)
-        except httpx.HTTPError:
+        except (httpx.HTTPError, ProviderError):
             return finish("offline", "纯文本服务连接失败，请检查网络和配置。")
         except Exception:
             return finish("unavailable", "窗口观察或纯文本服务不可用，已停止。")
@@ -1760,9 +1802,8 @@ class TriAgentController:
             try:
                 guard = _ClickGuard(killswitch or KillSwitch(), voice_cancelled)
                 if live:
-                    monitor = UserInputMonitor(guard.switch, on_kill=self.cancel_session)
-                    monitor.start()
-                    if monitor.error:
+                    monitor, error = self.kernel.start_live_monitor(guard.switch, on_kill=self.cancel_session)
+                    if error:
                         return local_result(False, "Esc×2 急停监听不可用，已阻止操作", blocked=True)
                 if intent.kind == "click_anywhere":
                     return await _run_click_anywhere(
@@ -1784,7 +1825,7 @@ class TriAgentController:
                 return local_result(True, f"[演练] {task}")
             if sys.platform != "win32":
                 return local_result(False, "盲点点击仅支持 Windows")
-            from .._win32 import get_blind_click_point, inspect_window_at
+            from .._win32 import get_blind_click_point
 
             guard = _ClickGuard(killswitch or KillSwitch(), voice_cancelled)
             executor = Executor(make_input_backend(live=True), SessionClock(), guard.switch, live=True)
@@ -1794,14 +1835,16 @@ class TriAgentController:
                 x, y = get_blind_click_point()
                 if guard.stopped:
                     return aborted()
-                info = inspect_window_at(x, y)
+                check = self.kernel.check_point(x, y, allow_desktop=True)
                 if guard.stopped:
                     return aborted()
-                if info.get("uipi_blocked"):
+                if check.uipi_blocked:
                     return local_result(False, "UIPI 拦截了点击", uipi_blocked=True)
-                if info.get("self_window") or info.get("pid") == os.getpid():
+                if check.reason == "self_process":
                     return local_result(False, "已阻止点击 Freefall 自身窗口", self_window=True)
-                guard.allow_hwnd(info.get("hwnd"))
+                if not check.allowed:
+                    return local_result(False, "已阻止点击受保护窗口", blocked=True, reason=check.reason)
+                guard.allow_hwnd(check.info.get("hwnd"))
                 if not await _post_click(executor, guard, x, y, intent.button, intent.count):
                     return aborted()
                 return local_result(True, f"已执行{task} @ ({x}, {y})", x=x, y=y, clicks=intent.count)
@@ -1871,7 +1914,11 @@ class TriAgentController:
                 meta={"incomplete": True, "ocr": False},
             )
 
-        text_only = sys.platform == "win32" and not provider_spec
+        effective_vision = provider_spec if provider_spec is not None else (self.config.vision_provider or "")
+        effective_vision = effective_vision.strip()
+        if effective_vision.lower() in ("none", "off"):
+            effective_vision = ""
+        text_only = sys.platform == "win32" and not effective_vision
         if text_only and instant.is_continuation(task):
             if self.classify_target(task) != "screen":
                 return local_result(False, "没有可继续的屏幕目标，请明确要执行的屏幕操作。", incomplete=True)
@@ -2123,7 +2170,9 @@ class TriAgentController:
                                     except TimeoutError:
                                         return timeout_result()
                                     except Exception as ocr_exc:
-                                        emit("本地 OCR 暂不可用" if text_only else f"本地 OCR 暂不可用({ocr_exc})，回退 Codex 视觉")
+                                        is_codex_vision = split_spec(effective_vision)[0] in ("chatgpt", "codex")
+                                        fb_label = "回退 Codex 视觉" if is_codex_vision else f"回退视觉大脑 ({effective_vision})"
+                                        emit("本地 OCR 暂不可用" if text_only else f"本地 OCR 暂不可用({ocr_exc})，{fb_label}")
                                         ocr_failed = True
                                         break
                                     pass_s = time.perf_counter() - pass_start
@@ -2223,9 +2272,11 @@ class TriAgentController:
                                 )
                             if find_label:
                                 return local_result(True, f"已找到「{target_label}」。", status="done", **meta)
-                            from .._win32 import focus_window_at, inspect_window_at
+                            from .._win32 import focus_window_at
 
-                            win_info = inspect_window_at(sx, sy)
+                            point = self.kernel.check_point(sx, sy, expected_hwnd=target_hwnd if explorer else 0,
+                                                            allow_desktop=True)
+                            win_info = point.info
                             if guard.stopped:
                                 return ocr_aborted()
                             if win_info.get("uipi_blocked"):
@@ -2244,8 +2295,8 @@ class TriAgentController:
                                     meta={**meta, "uipi_blocked": True, "reason": "uipi_blocked", "target_window": win_title},
                                 )
 
-                            if win_info.get("overlay") or (explorer and win_info.get("hwnd") != target_hwnd):
-                                guard.reason = "occluded"
+                            if not point.allowed:
+                                guard.reason = "console_window" if point.reason == "console_window" else "occluded"
                                 return ocr_aborted()
 
                             # Activate target window (game/launcher) first so the first click isn't eaten by focus activation
@@ -2282,7 +2333,7 @@ class TriAgentController:
                             return local_result(False, "本地 OCR 暂不可用" if ocr_failed else "未找到明确点击目标，未点击。",
                                                 ocr=True, status="miss")
                         if not ocr_failed and not text_only:
-                            emit(f"本地 OCR 未在当前画面找到「{target_label}」，自动交由本地 Codex 视觉处理...")
+                            emit(f"本地 OCR 未在当前画面找到「{target_label}」，回退视觉大脑 ({effective_vision})")
                     finally:
                         cancelled.set()
                         pool.shutdown(wait=False, cancel_futures=True)
@@ -2348,17 +2399,35 @@ class TriAgentController:
                 finally:
                     executor.release_all()
 
-        if step_guide or text_only:
+        if step_guide or not effective_vision:
             return await slow()
 
-        # Legacy vision is opt-in via an explicit provider on Windows.
-        cfg = load_config(
-            overrides={
-                "provider": provider_spec or "chatgpt:",
-                "decider": decider_spec or "local",
-                "max_turns": max_turns,
-            }
-        )
+        try:
+            vendor = split_spec(effective_vision)[0]
+            preset = presets.resolve_preset(vendor)
+            if preset is not None:
+                _, vision_model = presets.resolve_spec(effective_vision, vision=True)
+                if not preset.supports_images:
+                    raise ValueError(f"{preset.id} 不支持视觉输入")
+                resolved_vision = f"{preset.id}:{vision_model}"
+            else:
+                resolved_vision = effective_vision
+            if is_dataclass(self.config):
+                cfg = replace(self.config, provider=resolved_vision,
+                              decider=decider_spec or "local", max_turns=max_turns)
+            else:
+                cfg = load_config(overrides={
+                    "provider": resolved_vision,
+                    "decider": decider_spec or "local",
+                    "max_turns": max_turns,
+                })
+            provider = get_provider(cfg.provider, cfg)
+            if getattr(provider, "supports_images", True) is False:
+                raise ValueError(f"{resolved_vision} 不支持视觉输入")
+        except Exception as exc:
+            return AgentResult(target="screen", ok=False, channel="freefall-screen",
+                               model=effective_vision, error=redact(str(exc)))
+        emit(f"回退视觉大脑 ({effective_vision})")
         clock = SessionClock()
         ks = killswitch or KillSwitch()
         tele = Telemetry(cfg.runs_dir, clock)
@@ -2368,7 +2437,6 @@ class TriAgentController:
         monitor = None
         executor = None
         try:
-            provider = get_provider(cfg.provider, cfg)
             decider = get_decider(cfg.decider, cfg)
             display = pick_display(cfg.display)
             cap_backend = make_backend("auto")
@@ -2472,9 +2540,9 @@ class TriAgentController:
                 target="screen",
                 ok=False,
                 channel="freefall-screen",
-                model=provider_spec or "chatgpt:",
+                model=effective_vision,
                 output="\n".join(logs[-10:]),
-                error=str(exc),
+                error=redact(str(exc)),
                 duration_sec=round(time.perf_counter() - started, 2),
             )
         finally:
@@ -2490,12 +2558,15 @@ class TriAgentController:
                 executor.release_all()
             tasks_store.close()
             tele.close()
-            await chatgpt.close_all()
+            if split_spec(resolved_vision)[0] in ("chatgpt", "codex"):
+                await chatgpt.close_all()
             await aclose_all()
 
     # ---- Unified dispatch ----
     def classify_target(self, task: str) -> str:
-        return classify_target(task, has_active_goal=bool(self.memory.active_goal))
+        chat = self.config.chat_provider
+        default = "llm" if chat and presets.canonical_vendor(split_spec(chat)[0]) != "deepseek" else "deepseek"
+        return classify_target(task, has_active_goal=bool(self.memory.active_goal), default_chat=default)
 
     def dispatch(
         self,
@@ -2504,6 +2575,8 @@ class TriAgentController:
         *,
         cwd: str | None = None,
         sandbox: str = "read-only",
+        provider_spec: str | None = None,
+        vision_provider: str | None = None,
         deepseek_model: str = "deepseek-chat",
         live: bool = False,
         auto_send_agy_ui: bool = False,
@@ -2519,6 +2592,8 @@ class TriAgentController:
         intent = instant.match(prompt)
         if guide or self.config.mode == "guide" or (intent and intent.kind in {"guide_mode", "guide_target"}):
             chosen = "screen"
+        if chosen == "llm":
+            return self.run_llm(prompt, provider_spec=provider_spec)
         if chosen == "codex":
             return self.run_codex(prompt, cwd=cwd, sandbox=sandbox)
         if chosen == "deepseek":
@@ -2526,9 +2601,17 @@ class TriAgentController:
         if chosen == "antigravity":
             return self.run_antigravity(prompt, auto_send_ui=auto_send_agy_ui)
         if chosen == "screen":
+            runner = self
+            if provider_spec:
+                # Keep session memory and cancellation shared without changing concurrent requests.
+                from copy import copy
+
+                runner = copy(self)
+                runner.config = replace(self.config, planner_provider=provider_spec)
+                runner.kernel = WindowsActionKernel(runner.config)
             return asyncio.run(
-                self.run_screen_task(
-                    prompt,
+                runner.run_screen_task(
+                    prompt, provider_spec=vision_provider,
                     live=live, guide=guide, on_guide=on_guide,
                     on_log=on_log,
                     killswitch=killswitch,

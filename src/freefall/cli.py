@@ -425,10 +425,22 @@ def cmd_doctor(args) -> int:
     except Exception as exc:
         print(f"\nDisplays: error {exc}")
     print("\nProvider keys (env var names only, values never printed):")
-    for vendor in ("openai", "anthropic", "gemini", "openrouter", "deepseek", "openai-compatible", "typesafe", "deepgram"):
+    from .providers import presets
+
+    missing = []
+    vendors = [p.id for p in presets.list_presets() if p.requires_key]
+    for vendor in vendors + ["openai-compatible", "typesafe", "deepgram"]:
         src = cfg.api_key_source(vendor)
-        status = f"found in ${src}" if src else "missing (" + " | ".join(cfg.key_envs.get(vendor, [])) + ")"
-        print(f"  {vendor:<18} {status}")
+        if src:
+            print(f"  {vendor:<18} found in ${src}")
+        else:
+            missing.append(vendor)
+    if missing:
+        print("  Optional keys missing: " + ", ".join(missing))
+    print("Windows roles:")
+    for role in ("planner_provider", "vision_provider", "chat_provider", "mcp_default_mode"):
+        default = "off" if role == "vision_provider" else "auto"
+        print(f"  {role}={getattr(cfg, role) or default}")
     print("\nLocal OpenAI-compatible servers:")
     local = asyncio.run(_local_servers(cfg))
     for vendor, status in local:
@@ -893,11 +905,13 @@ def build_parser() -> argparse.ArgumentParser:
     win.add_argument("--cwd", help="default workspace directory for Codex tasks")
     win.set_defaults(func=cmd_win)
 
-    disp = sub.add_parser("dispatch", help="dispatch a task to codex, antigravity, deepseek, screen, or auto")
-    disp.add_argument("target", choices=["auto", "codex", "antigravity", "deepseek", "screen"])
+    disp = sub.add_parser("dispatch", help="dispatch a task to llm, codex, antigravity, deepseek, screen, or auto")
+    disp.add_argument("target", choices=["auto", "llm", "codex", "antigravity", "deepseek", "screen"])
     disp.add_argument("prompt", help="task instruction")
     disp.add_argument("--cwd", help="working directory for Codex")
     disp.add_argument("--sandbox", choices=["read-only", "workspace-write"], default="read-only")
+    disp.add_argument("--provider", help="vendor:model for llm or screen text planning")
+    disp.add_argument("--vision-provider", help="screen vision fallback vendor:model, or off")
     disp.add_argument("--model", default="deepseek-chat", help="DeepSeek model (deepseek-chat | deepseek-reasoner)")
     disp.add_argument("--guide", action="store_true", help="只指路，不点击")
     disp.add_argument("--live", action="store_true", help="live mode for screen target (default dry-run)")
@@ -1015,6 +1029,8 @@ def cmd_dispatch(args) -> int:
         cwd=getattr(args, "cwd", None),
         sandbox=args.sandbox,
         deepseek_model=args.model,
+        provider_spec=args.provider,
+        vision_provider=args.vision_provider,
         live=args.live,
         guide=bool(args.guide),
         auto_send_agy_ui=args.auto_send_ui,
