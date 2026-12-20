@@ -1,1 +1,6 @@
 590e1d150cee53251e43e9d9ecf993a260a4693a:src/freefall/model_downloader.py:generic-api-key:22
+# Public SHA-256 checksum for Paraformer tokens.txt (not a credential)
+44ea071d975aee2291e56a561f7c382b13901c2a:src/freefall/stt_engine.py:generic-api-key:155
+# Synthetic test fixtures for redaction unit tests (not real credentials)
+44ea071d975aee2291e56a561f7c382b13901c2a:tests/test_v340_stt_engine.py:generic-api-key:28
+44ea071d975aee2291e56a561f7c382b13901c2a:tests/test_v340_stt_engine.py:generic-api-key:234

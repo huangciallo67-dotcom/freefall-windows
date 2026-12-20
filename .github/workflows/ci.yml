@@ -33,7 +33,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install Freefall (pinned dependencies)
-        run: python -m pip install --disable-pip-version-check -e ".[dev]" opencv-python-headless
+        run: python -m pip install --disable-pip-version-check -e ".[dev]" opencv-python-headless pypinyin
       - name: Run Windows & core test suite
         shell: pwsh
         run: |
