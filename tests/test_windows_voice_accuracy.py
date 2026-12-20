@@ -134,9 +134,9 @@ def test_resolve_silero_vad_path(model_dir, monkeypatch):
     assert voice.SileroVadAdapter().vad_backend == "silero"
     assert sherpa.SileroVadModelConfig.call_args.kwargs["model"] == str(bundled)
     monkeypatch.delattr(sys, "_MEIPASS")
-    assert dl.resolve_silero_vad_path() == internal
+    assert dl.resolve_silero_vad_path() == internal.resolve()
     internal.unlink()
-    assert dl.resolve_silero_vad_path() == flat
+    assert dl.resolve_silero_vad_path() == flat.resolve()
     flat.unlink()
     assert dl.resolve_silero_vad_path() == user
 
