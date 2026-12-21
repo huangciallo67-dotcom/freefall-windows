@@ -21,6 +21,7 @@ import threading
 import time
 import traceback
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from ._win32 import ensure_dpi_aware, is_process_elevated, relaunch_as_admin
@@ -127,6 +128,10 @@ class _GlobalHotkeyListener:
 
 
 class FreefallWindowsApp:
+    _estop_latched = False
+    _paused = False
+    remote_server = None
+    _remote_panel = None
     CAPSULE_W = 1040
     CAPSULE_H = 166
     EXPANDED_W = 1040
@@ -139,6 +144,11 @@ class FreefallWindowsApp:
         enable_hotkey: bool = True,
         guide: bool = False,
         enable_mcp_bridge: bool = True,
+        remote: str | None = None,
+        remote_bind: str = "",
+        remote_cert: str = "",
+        remote_key: str = "",
+        remote_allow_insecure_lan: bool = False,
     ) -> None:
         ensure_dpi_aware()
         import tkinter as tk
@@ -211,6 +221,9 @@ class FreefallWindowsApp:
         self._bridge_killswitch: KillSwitch | None = None
         self._bridge_lock = threading.Lock()
 
+        self._remote_mode = remote if remote is not None else self.cfg.remote_mode
+        self._remote_bind = remote_bind
+        self._remote_tls = (remote_cert, remote_key)
         self._build_ui()
         self._select_target("screen")
         self._refresh_status_async()
@@ -261,8 +274,8 @@ class FreefallWindowsApp:
             if failure:
                 self.ui_queue.put(("model_failed", failure))
 
-        # Let the download's finally block remove partial files on window close.
-        threading.Thread(target=_warm_voice, name="freefall-voice-warmup", daemon=False).start()
+        # Audio drivers may block indefinitely during device initialization.
+        threading.Thread(target=_warm_voice, name="freefall-voice-warmup", daemon=True).start()
 
         self.hotkey = _GlobalHotkeyListener(lambda: self.ui_queue.put(("hotkey_voice", None)))
         self._voice_monitor = None
@@ -277,6 +290,230 @@ class FreefallWindowsApp:
             self._start_gui_bridge()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._poll_id = self.root.after(16, self._poll_queue)
+
+        if remote in ("lan", "tailscale"):
+            self.root.after_idle(lambda: self._open_remote(auto=True, allow_insecure=remote_allow_insecure_lan))
+
+    def get_snapshot(self):
+        from .remote import RemoteStateSnapshot
+
+        # Never call Tk or take the audio telemetry locks from the WS thread.
+        mic = getattr(self.voice_engine, "warm_stream", None)
+        policy = getattr(self.remote_server, "policy", None)
+        latched = self._estop_latched
+        state = "estop" if latched else "paused" if self._paused else (
+            "running" if self.running else "listening" if self._voice_listening else "idle")
+        return RemoteStateSnapshot(
+            state, self._paused, latched, getattr(mic, "_state", "stopped"),
+            getattr(mic, "_reason", None) or "", getattr(policy, "tls_enabled", False),
+            getattr(policy, "transport_mode", "off"), int(time.time() * 1000),
+        )
+
+    def request_pause(self, source: str) -> tuple[bool, str]:
+        if self._closing:
+            return False, "unauthorized"
+        if self._estop_latched:
+            return False, "estop_latched"
+        if not self._paused:
+            self._paused = True
+            self._voice_generation += 1
+            self.voice_engine._stop_event.set()
+            self.ui_queue.put(("pause_listening", None))
+        return True, "ok"
+
+    def request_resume(self, source: str) -> tuple[bool, str]:
+        if self._closing:
+            return False, "unauthorized"
+        if self._estop_latched:
+            return False, "estop_latched"
+        if self._paused:
+            self._paused = False
+            self.ui_queue.put(("resume_listening", None))
+        return True, "ok"
+
+    def _signal_stop(self, source: str) -> None:
+        self._estop_latched = True
+        self._paused = False
+        self._voice_generation += 1
+        for switch in (self.killswitch, getattr(self, "_bridge_killswitch", None)):
+            if switch is not None:
+                switch.trigger(source)
+        # stop_listening() may synchronously close STT. Only signal here.
+        stop_event = getattr(self.voice_engine, "_stop_event", None)
+        if isinstance(stop_event, threading.Event):
+            stop_event.set()
+        else:
+            # Older voice engines expose only the synchronous stop API.
+            cancel_prefetch()
+            self.voice_engine.stop_listening()
+        self.controller.cancel_session()
+
+    def trigger_estop(self, source: str):
+        self._signal_stop(source)
+        self.ui_queue.put(("voice_escape", None))
+        return self.get_snapshot()
+
+    def _reset_estop(self) -> None:
+        self.reset_btn.pack_forget()
+        self._paused = False
+        self._estop_latched = False
+        self._set_toast("已解除急停锁存，连续听令保持关闭", OK)
+
+    def _stop_remote(self) -> None:
+        server = self.remote_server
+        if server is not None:
+            server.stop(timeout_s=1.5)
+            self.remote_server = None
+
+    def _open_remote(self, *, auto=False, allow_insecure=False) -> None:
+        if self._remote_panel is not None:
+            self._remote_panel.lift()
+            return
+        tk = self.tk
+        panel = self._remote_panel = tk.Toplevel(self.root)
+        panel.title("手机遥控")
+        panel.transient(self.root)
+        mode = tk.StringVar(value=self._remote_mode if self._remote_mode != "off" else "lan")
+        address = tk.StringVar(value=self._remote_bind)
+        selector = tk.OptionMenu(panel, mode, "lan", "tailscale")
+        selector.pack()
+        tk.Label(panel, text="绑定 IP（留空使用本机回环或自动检测 Tailscale）").pack()
+        entry = tk.Entry(panel, textvariable=address, width=32)
+        entry.pack()
+        status = tk.Label(panel, text="已关闭", wraplength=390)
+        status.pack(padx=12, pady=6)
+        qr = tk.Label(panel)
+        qr.pack()
+        pairing = tk.Label(panel, font=("Microsoft YaHei UI", 13, "bold"))
+        pairing.pack()
+        actions = tk.Frame(panel)
+        actions.pack(padx=10, pady=8)
+        timer = None
+
+        def refresh():
+            nonlocal timer
+            if timer is not None:
+                panel.after_cancel(timer)
+                timer = None
+            auth = self.remote_server.auth
+            try:
+                code, expires = auth.issue_pairing_code()
+            except RuntimeError:
+                pairing.configure(text="尝试过多，请稍后刷新")
+                return
+
+            def tick():
+                nonlocal timer
+                timer = None
+                remaining = int(expires - time.monotonic() + .999)
+                with auth._lock:
+                    active = auth._code == code
+                if remaining <= 0 or not active:
+                    pairing.configure(text="配对码已使用或失效")
+                    return
+                pairing.configure(text=f"一次性配对码  {code}  ·  {remaining} 秒")
+                timer = panel.after(500, tick)
+
+            tick()
+
+        def stop():
+            nonlocal timer
+            self._stop_remote()
+            if timer is not None:
+                panel.after_cancel(timer)
+                timer = None
+            qr.configure(image="")
+            qr.image = None
+            pairing.configure(text="")
+            status.configure(text="已关闭", fg="black")
+            selector.configure(state="normal")
+            entry.configure(state="normal")
+            toggle.configure(text="开启", command=start)
+            renew.configure(state="disabled")
+            kick.configure(state="disabled")
+            self.remote_btn.configure(text="手机遥控", fg=FG)
+
+        def start(*, cli=False, authorized=False):
+            if self._closing or self.remote_server is not None:
+                return
+            from .remote import RemoteConfig, RemoteServer
+            from .remote.network import classify_bind_host, probe_tailscale
+            from .remote.qr_pure import render_qr_pil
+            from PIL import ImageTk
+
+            host = address.get().strip()
+            if mode.get() == "tailscale":
+                probe = probe_tailscale()
+                if not probe.available or (host and host != probe.ipv4):
+                    status.configure(fg="red", text="请在两端安装并登录同一 Tailscale 网络，清空 IP 后重试。"
+                                     "https://tailscale.com/download  可能经 DERP 中继，不能替代 TLS。")
+                    return
+                host = probe.ipv4
+            else:
+                host = host or "127.0.0.1"
+                if classify_bind_host(host) not in {"loopback", "rfc1918"}:
+                    status.configure(fg="red", text="LAN 仅支持回环或 RFC1918 私网 IP")
+                    return
+            cert, key = self._remote_tls
+            if bool(cert) != bool(key):
+                status.configure(fg="red", text="TLS 证书和密钥必须成对提供")
+                return
+            warning = "未加密 HTTP/WS，严禁用于公共 Wi-Fi"
+            if not ((cert and key) or authorized) and classify_bind_host(host) != "loopback":
+                if cli:
+                    status.configure(fg="red", text="未启动，请提供 TLS 证书和密钥，或点击开启确认风险")
+                    return
+                if not self.messagebox.askyesno("仅本次允许免证遥控？",
+                        f"{host} · {warning}。配对码和令牌可能被窃听。确认使用可信私网？",
+                        parent=panel, default="no"):
+                    return
+                authorized = True
+            if self._closing:
+                return
+            bridge = SimpleNamespace(
+                get_snapshot=self.get_snapshot, request_pause=self.request_pause,
+                request_resume=self.request_resume, trigger_estop=self.trigger_estop,
+            )
+            config = RemoteConfig(host=host, cert_path=cert, key_path=key,
+                                  allow_insecure_lan=authorized)
+            server = RemoteServer(config, bridge)
+            try:
+                origin = server.start()
+                image = ImageTk.PhotoImage(render_qr_pil(origin, box_size=6), master=panel)
+            except Exception:
+                server.stop(timeout_s=1.5)
+                status.configure(fg="red", text="启动失败，请检查本机 IP、8765 端口、TLS 证书和密钥")
+                return
+            self.remote_server = server
+            qr.image = image
+            qr.configure(image=image)
+            policy = server.policy
+            info = "HTTPS / WSS" if policy.tls_enabled else warning
+            if mode.get() == "tailscale":
+                info += " · 可能经 DERP 中继" if policy.is_derp_relayed else " · DERP 路径未确认"
+            status.configure(text=origin + "\n" + info, fg="green" if policy.tls_enabled else "red")
+            self.remote_btn.configure(text="遥控 TLS" if policy.tls_enabled else "⚠ 未加密",
+                                      fg=OK if policy.tls_enabled else ERR)
+            selector.configure(state="disabled")
+            entry.configure(state="disabled")
+            toggle.configure(text="停止", command=stop)
+            renew.configure(state="normal")
+            kick.configure(state="normal")
+            refresh()
+
+        def close():
+            stop()
+            panel.destroy()
+            self._remote_panel = None
+
+        toggle = tk.Button(actions, text="开启", command=start)
+        renew = tk.Button(actions, text="刷新配对码", command=refresh, state="disabled")
+        kick = tk.Button(actions, text="踢出所有连接并停止", command=stop, state="disabled")
+        for button in (toggle, renew, kick):
+            button.pack(side="left", padx=3)
+        panel.protocol("WM_DELETE_WINDOW", close)
+        if auto:
+            start(cli=True, authorized=allow_insecure)
 
     def _build_ui(self) -> None:
         tk = self.tk
@@ -324,6 +561,9 @@ class FreefallWindowsApp:
             cursor="hand2",
         )
         self.stop_btn.pack(side="right")
+        self.reset_btn = tk.Button(top, text="解除急停锁存", command=self._reset_estop, bg=BTN_BG, fg=WARN)
+        self.remote_btn = tk.Button(top, text="手机遥控", command=self._open_remote, bg=BTN_BG, fg=FG)
+        self.remote_btn.pack(side="right", padx=4)
 
         self.expand_btn = tk.Button(
             top,
@@ -805,6 +1045,9 @@ class FreefallWindowsApp:
             self._set_toast("已退出连续听令 · 按 F8 单次语音", MUTED)
 
     def _voice_input(self) -> None:
+        if self._paused:
+            self.request_resume("desktop")
+            return
         # Toggle: pressing F8 while already listening finishes current utterance immediately and transcribes!
         if self._voice_listening:
             self.voice_engine.stop_listening()
@@ -829,22 +1072,14 @@ class FreefallWindowsApp:
 
     def _on_voice_escape(self) -> None:
         # Hook thread: signal immediately, leave Tk operations to the UI queue.
-        self.ui_queue.put(("guide_clear", None))
-        self.controller.memory.clear()
-        bridge_ks = getattr(self, "_bridge_killswitch", None)
-        if bridge_ks is not None:
-            bridge_ks.trigger("Esc pressed twice")
-        if self._voice_listening or self.killswitch is not None:
-            self._voice_generation += 1
-            switch = self.killswitch
-            if switch is not None:
-                switch.trigger("Esc pressed twice")
-            self.voice_engine.stop_listening()
-            self.ui_queue.put(("voice_escape", None))
-        cancel_prefetch()
+        FreefallWindowsApp._signal_stop(self, "Esc pressed twice")
+        self.ui_queue.put(("voice_escape", None))
 
     def _start_voice_listen(self, *, continuous: bool = False, silent_cue: bool = False) -> None:
         if self._voice_listening:
+            return
+        if self._paused or self._estop_latched:
+            self._set_toast("请先解除急停锁存" if self._estop_latched else "监听已暂停", WARN)
             return
         # Direct in-app microphone capture (WarmMicStream + SenseVoice local ONNX / offline SAPI fallback):
         # works in Administrator mode and never steals focus from games!
@@ -977,24 +1212,20 @@ class FreefallWindowsApp:
                 self._append_log(f"[语音] {err}\n", "warn")
 
     def _emergency_stop(self) -> None:
+        self._signal_stop("急停")
+        threading.Thread(target=self.voice_engine.stop_listening, daemon=True).start()
+        self.controller.memory.clear()
+        cancel_prefetch()
+        self.reset_btn.pack(side="right", before=self.remote_btn)
         self._clear_guide()
-        self._voice_generation += 1
-        self.controller.cancel_session()
         self._cancel_rearm()
         self.continuous_voice_var.set(False)
         dropped = len(self.task_queue)
         self.task_queue.clear()
-        if self._voice_listening:
-            self.voice_engine.stop_listening()
         self._voice_listening = False
         self._clear_interim_preview()
-        self.voice_engine.flush_warm_mic()
         self.mic_btn.configure(text="🎤 F8 开说", bg="#1d4438", fg=OK, activebackground="#265949")
-        bridge_ks = getattr(self, "_bridge_killswitch", None)
-        if bridge_ks is not None:
-            bridge_ks.trigger("点击急停按钮")
         if self.killswitch is not None:
-            self.killswitch.trigger("点击急停按钮")
             extra = f"（已清空 {dropped} 条排队任务）" if dropped else ""
             self._set_toast(f"🛑 已急停，正在释放键鼠...{extra}", ERR)
             self._append_log(f"[急停] 已触发安全急停{extra}。\n", "err")
@@ -1002,6 +1233,9 @@ class FreefallWindowsApp:
             self._set_toast("🛑 已停止语音监听并清空队列", MUTED)
 
     def _submit(self, *, voice_input: bool = False) -> None:
+        if self._estop_latched or (voice_input and self._paused):
+            self._set_toast("请先解除急停锁存" if self._estop_latched else "监听已暂停", WARN)
+            return
         self._clear_guide()
         prompt = self.prompt_entry.get().strip()
         if not prompt:
@@ -1152,6 +1386,17 @@ class FreefallWindowsApp:
                                 f"就绪 · 语音引擎({backend}) · 按 F8 直接开说",
                                 ACCENT,
                             )
+                elif kind == "pause_listening":
+                    self._cancel_rearm()
+                    self._voice_listening = False
+                    self._clear_interim_preview()
+                    self.mic_btn.configure(text="F8 恢复监听")
+                    self._set_toast("监听已暂停", WARN)
+                elif kind == "resume_listening":
+                    if not self._paused and not self._estop_latched:
+                        self.mic_btn.configure(text="🎤 F8 开说")
+                        self._set_toast("已恢复监听", OK)
+                        self._schedule_continuous_rearm()
                 elif kind == "voice_escape":
                     self._emergency_stop()
                 elif kind == "voice_done":
@@ -1285,6 +1530,8 @@ class FreefallWindowsApp:
                 self._restart_as_admin()
             return
         # Drain next queued task immediately without pause!
+        if self._estop_latched:
+            return
         if not was_stopped and self.task_queue:
             self._start_task(*self.task_queue.popleft())
             return
@@ -1351,7 +1598,7 @@ class FreefallWindowsApp:
             else:
                 self.ui_queue.put(("mic_switched", result))
 
-        threading.Thread(target=_worker, name="freefall-mic-switch", daemon=False).start()
+        threading.Thread(target=_worker, name="freefall-mic-switch", daemon=True).start()
 
     def _finish_mic_switch(self, ok, device, active, error):
         from .win_dialogs import microphone_error
@@ -1511,6 +1758,8 @@ class FreefallWindowsApp:
             mode = self._mcp_mode
             self.ui_queue.put(("log", (f"[MCP | {mode}] 收到请求：{op}\n", "meta")))
             with self._bridge_lock:
+                if self._estop_latched:
+                    return {"ok": False, "error": "estop_latched"}
                 backend = WindowsMcpBackend(
                     self.cfg,
                     mode=mode,
@@ -1542,6 +1791,7 @@ class FreefallWindowsApp:
 
     def _on_close(self) -> None:
         self._closing = True
+        self._stop_remote()
         if self._settings:
             self._settings._close()
         if self._poll_id is not None:
@@ -1557,8 +1807,14 @@ class FreefallWindowsApp:
         self._cancel_rearm()
         self.continuous_voice_var.set(False)
         self.task_queue.clear()
-        self.voice_engine.stop_listening()
-        self.voice_engine.stop_warm_mic()
+
+        def stop_audio():
+            self.voice_engine.stop_listening()
+            self.voice_engine.stop_warm_mic()
+
+        audio = threading.Thread(target=stop_audio, daemon=True, name="freefall-stop-audio")
+        audio.start()
+        audio.join(timeout=0.15)
         self.hotkey.stop()
         if self.killswitch is not None:
             self.killswitch.trigger("window closed")
@@ -1569,11 +1825,11 @@ class FreefallWindowsApp:
         return 0
 
 
-def main(workspace: str | None = None, *, guide: bool = False) -> int:
+def main(workspace: str | None = None, *, guide: bool = False, **remote_options) -> int:
     if sys.platform != "win32":
         print("freefall win is designed for Windows.", file=sys.stderr)
         return 2
-    app = FreefallWindowsApp(workspace=workspace, guide=guide)
+    app = FreefallWindowsApp(workspace=workspace, guide=guide, **remote_options)
     return app.run()
 
 

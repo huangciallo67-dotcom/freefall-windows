@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import atexit
 import collections
+import queue
+from contextlib import nullcontext, suppress
 import os
 import logging
 import re
@@ -348,6 +350,71 @@ def list_input_devices() -> list[dict]:
         return []
 
 
+@dataclass(frozen=True)
+class InputPlan:
+    preferred_id: str | None
+    actual_id: str | None
+    device_index: int | None
+    samplerate: int
+    channels: int
+    is_fallback: bool
+    reason: str
+
+
+def _device_key(value: str | None, name: str | None = None) -> str | None:
+    if name is None:
+        if value is None or re.fullmatch(r"mic-[0-9a-f]{16}", value):
+            return value
+        return f"unresolved:{value}"
+    import hashlib
+
+    return "mic-" + hashlib.sha256(f"{value}\0{name}".encode()).hexdigest()[:16]
+
+
+def resolve_input(preferred_id: str | None) -> InputPlan:
+    """Bind a legacy selector once. PortAudio indices only describe this snapshot."""
+    import sounddevice as sd
+
+    pref = str(preferred_id) if preferred_id is not None else None
+    index = int(pref) if pref and pref.isdecimal() else None
+    try:
+        default = sd.default.device[0]
+    except (AttributeError, TypeError, IndexError):
+        # Stream-only backends can still open the system default directly.
+        return InputPlan(pref, None, index, SAMPLE_RATE, 1, False, "direct")
+    if not hasattr(sd, "query_devices"):
+        return InputPlan(pref, None, index, SAMPLE_RATE, 1, False, "direct")
+    hosts = sd.query_hostapis()
+    devices = {}
+    for i, d in enumerate(sd.query_devices()):
+        if d["max_input_channels"] > 0:
+            host = hosts[d["hostapi"]]["name"]
+            key = _device_key(host, d["name"])
+            devices[i] = (key, d)
+    selected = default if pref is None else index
+    if pref and index is None:
+        selected = next((i for i, (key, d) in devices.items()
+                         if pref == key or pref.casefold() == d["name"].casefold()), None)
+        if selected is None and not pref.startswith("mic-"):
+            matches = [i for i, (_, d) in devices.items() if pref.casefold() in d["name"].casefold()]
+            if len(matches) == 1:
+                selected = matches[0]
+    if index is not None and index not in devices:
+        # Some backends can open an explicit selector absent from enumeration.
+        return InputPlan(pref, None, index, SAMPLE_RATE, 1, False, "direct")
+    fallback = pref is not None and selected not in devices
+    if fallback:
+        selected = default
+    if selected not in devices:
+        return InputPlan(pref, None, None, 0, 0, fallback, "no_input")
+    key, d = devices[selected]
+    if pref and not fallback:
+        pref = key
+    return InputPlan(pref, key, selected, int(d["default_samplerate"]),
+                     min(2, int(d["max_input_channels"])), fallback,
+                     "preferred_unavailable" if fallback else "preferred" if pref else "default")
+
+
 class WarmMicStream:
     """One PortAudio producer, one recording consumer. No I/O in the callback."""
 
@@ -360,7 +427,7 @@ class WarmMicStream:
         self.device = device
         self._stream = None
         self._lifecycle = threading.RLock()
-        self._data_event = threading.Event()
+        self._data_event = queue.SimpleQueue()
         self._pre = _PreRoll(max(1, sample_rate * pre_roll_ms // 1000))
         self._block = sample_rate * chunk_ms // 1000
         self.device_name = ""
@@ -381,7 +448,75 @@ class WarmMicStream:
         self._mute_until = 0.0
         self.error: str | None = None
 
-    def _callback(self, indata, frames, time_info, status):
+        self._wake = threading.Event()
+        self._ready = threading.Event()
+        self._worker: threading.Thread | None = None
+        # Allow direct audio injection until an explicit stop.
+        self._stopped = False
+        self._candidate = None
+        self._requests = collections.deque(maxlen=16)
+        self._plan: InputPlan | None = None
+        self._preferred = None if device is None else str(device)
+        self._heartbeat = [0.0]
+        self._state = "stopped"
+        self._attempts = 0
+        self._reason = None
+        self._clock = time.monotonic
+        self._retry_preferred_at = 0.0
+        self._selector = device
+
+    def request_recovery(self, reason: str, observed_epoch: int) -> None:
+        # A bounded mailbox keeps the audio thread off Event/Condition locks.
+        if observed_epoch == self.generation and not self._stopped:
+            request = (observed_epoch, reason)
+            if request not in self._requests:
+                self._requests.append(request)
+
+    def _receive(self, epoch, plan, heartbeat, data, frames, timing, status):
+        if epoch != self.generation or self._stopped:
+            return
+        try:
+            if status:
+                self.request_recovery("callback_status", epoch)
+                return
+            if not frames:
+                return
+            if data.shape != (frames, plan.channels):
+                self.request_recovery("format_changed", epoch)
+                return
+            import numpy as np
+
+            mono = data[:, 0] if plan.channels == 1 else data.mean(axis=1, dtype=np.float32)
+            if plan.samplerate != self.sample_rate:
+                size = round(frames * self.sample_rate / plan.samplerate)
+                if not size:
+                    return
+                if frames % size == 0:
+                    mono = mono.reshape(size, -1).mean(axis=1, dtype=np.float32)
+                else:
+                    mono = np.interp(np.arange(size) * plan.samplerate / self.sample_rate,
+                                     np.arange(frames), mono).astype(np.float32)
+            # Never wait behind a consumer copying history. A dropped block
+            # still counts as a heartbeat, including muted and all-zero audio.
+            if epoch != self.generation:
+                return
+            heartbeat[0] = self._clock()
+            if self._pre.lock.acquire(blocking=False):
+                try:
+                    if epoch != self.generation or self._stopped:
+                        return
+                    self._callback(mono[:, None], len(mono), timing, None, locked=True)
+                finally:
+                    self._pre.lock.release()
+        except Exception:
+            self.request_recovery("callback_error", epoch)
+
+    def _callback(self, indata, frames, time_info, status, *, locked=False):
+        if self._stopped:
+            return
+        if status:
+            self.request_recovery("callback_status", self.generation)
+            return
         now = time.monotonic()
         if not frames or now < self._mute_until:
             return
@@ -397,8 +532,8 @@ class WarmMicStream:
         start = (end - kept) % capacity
         batch = samples[(count - kept) * block:]
         first = min(batch.size, (capacity - start) * block)
-        with self._pre.lock:
-            if now < self._mute_until:
+        with nullcontext() if locked else self._pre.lock:
+            if self._stopped or now < self._mute_until:
                 return
             self._flat[start * block:start * block + first] = batch[:first]
             self._lengths[start:start + kept] = block
@@ -411,57 +546,55 @@ class WarmMicStream:
             self._next_read = max(self._next_read, end - self._backlog)
             self._next_noise = max(self._next_noise, end - self._noise.maxlen)
             self._latest_rms = rms
-        self._data_event.set()
+            if self._data_event.empty():
+                self._data_event.put(None)
 
     def _copy_slot(self, index):
         slot = index % len(self._slots)
         return self._slots[slot, :self._lengths[slot]].copy()
 
     def start(self) -> None:
+        self._select(self.device, switch=False)
+
+    def _select(self, device, *, switch=True):
         with self._lifecycle:
-            if self.is_running():
+            if self._worker is not None:
+                if not switch or self._stopped:
+                    return
+            elif switch:
+                # Only an explicit start may restart a stopped microphone.
                 return
-            self.stop()
-            self.fallback_error = None
-            if not self._open() and self.device is not None:
-                self.fallback_error = self.error or "input stream unavailable"
-                self.device = None
-                self._open()
+            self._stopped = False
+            if switch or (device != self._selector and not self.fallback_error):
+                self._preferred = str(device) if device is not None else None
+                self.device = self._selector = device
+            self._retry_preferred_at = 0.0
+            self._ready.clear()
+            self._invalidate("opening")
+            if self._worker is None:
+                self._worker = threading.Thread(target=self._run, name="mic-recovery", daemon=True)
+                atexit.register(self.stop)
+                self._worker.start()
+            else:
+                self._wake.set()
+        # The worker retains ownership if the driver stalls during open/switch.
+        self._ready.wait(timeout=0.15)
 
-    def _open(self) -> bool:
-        try:
-            import sounddevice as sd
-
-            self._stream = sd.InputStream(
-                samplerate=self.sample_rate, channels=1, dtype="float32",
-                blocksize=self._block, device=self.device, callback=self._callback,
-            )
-            self._stream.start()
-            if not self.is_running():
-                raise RuntimeError("input stream inactive")
-            self.active_device = getattr(self._stream, "device", self.device)
-            try:
-                self.device_name = sd.query_devices(self._stream.device, "input")["name"]
-            except Exception:
-                self.device_name = str(self.device) if self.device is not None else "系统默认"
-            self.error = None
-            atexit.register(self.stop)
-            return True
-        except Exception as exc:
-            self.error = str(exc)
-            _LOG.warning("Cannot start microphone %r: %s", self.device, exc)
-            self.stop()
-            return False
-
-    def stop(self) -> None:
-        with self._lifecycle:
-            stream, self._stream = self._stream, None
-            if stream is None:
-                return
+    def _invalidate(self, state):
+        with self._pre.lock:
             self.generation += 1
-            self.device_name = ""
+            self._requests.clear()
+            self._state = state
+            self._pre.total_samples = self._pre.consumed_until = 0
+            self._plan = None
             self.active_device = None
-            atexit.unregister(self.stop)
+            self.device_name = ""
+            self.flush()
+            self._noise.clear()
+            self._floor, self._hangover = 0.002, 0
+
+    def _close(self, stream):
+        if stream is not None:
             try:
                 try:
                     stream.stop()
@@ -469,16 +602,192 @@ class WarmMicStream:
                     stream.close()
             except Exception as exc:
                 self.error = str(exc)
-                _LOG.warning("Cannot stop microphone: %s", exc)
-            finally:
-                self.flush()
-                self._noise.clear()
-                self._floor, self._hangover = 0.002, 0
-                self._data_event.set()
+
+    def recover_once(self, plan: InputPlan, epoch: int) -> bool:
+        import sounddevice as sd
+
+        if threading.current_thread() is not self._worker or epoch != self.generation or self._stopped:
+            return False
+        stream = None
+        try:
+            if plan.reason == "no_input":
+                raise RuntimeError("no_input")
+            if not 8000 <= plan.samplerate <= 96000 or plan.channels not in (1, 2):
+                raise ValueError("unsupported_format")
+            device = plan.device_index
+            if plan.reason == "direct" and device is None:
+                device = plan.preferred_id
+            if plan.reason == "open_failed":
+                device = None
+            # Each native callback owns a separate timestamp cell. A late
+            # callback can never refresh the watchdog of a replacement stream.
+            heartbeat = [self._clock()]
+            blocksize = round(plan.samplerate * self.chunk_ms / 1000)
+            stream = sd.InputStream(
+                samplerate=plan.samplerate, channels=plan.channels, dtype="float32",
+                blocksize=blocksize, device=device,
+                callback=lambda *args: self._receive(epoch, plan, heartbeat, *args),
+            )
+            stream.start()
+            if not stream.active:
+                raise RuntimeError("input stream inactive")
+            for attr, expected in (("samplerate", plan.samplerate), ("channels", plan.channels),
+                                   ("blocksize", blocksize)):
+                actual = getattr(stream, attr, None)
+                if isinstance(actual, (int, float)) and actual != expected:
+                    raise ValueError("unsupported_format")
+            active = getattr(stream, "device", device)
+            try:
+                name = sd.query_devices(active, "input")["name"]
+            except Exception:
+                name = str(device) if device is not None else "系统默认"
+            with self._lifecycle:
+                if self._stopped or epoch != self.generation:
+                    return False
+                self._stream, stream = stream, None
+                self._plan = plan
+                heartbeat[0] = self._clock()
+                self._heartbeat = heartbeat
+                self.active_device, self.device_name = active, name
+                self._state, self._attempts = "running", 0
+                self.error = None
+                if plan.is_fallback:
+                    self.device = None
+                    self.fallback_error = self.fallback_error or plan.reason
+                else:
+                    self.device = self._selector
+                    self.fallback_error = None
+                return True
+        except Exception as exc:
+            self.error = str(exc)
+            return False
+        finally:
+            self._close(stream)
+
+    def _attempt(self, epoch, pref):
+        plan = resolve_input(pref)
+        with self._lifecycle:
+            if epoch != self.generation:
+                return
+            self._preferred = plan.preferred_id
+            self.fallback_error = None
+        if self.recover_once(plan, epoch) or not pref or plan.is_fallback:
+            return
+        with self._lifecycle:
+            if epoch != self.generation:
+                return
+            self._retry_preferred_at = self._clock() + 2.0
+            self.fallback_error = self.error
+            self._invalidate("opening")
+            epoch = self.generation
+        default = resolve_input(None)
+        if default.actual_id != plan.actual_id or plan.actual_id is None:
+            reason = default.reason
+            if reason != "no_input":
+                reason = "preferred_unavailable" if plan.actual_id else "open_failed"
+            fallback = replace(default, preferred_id=plan.preferred_id, is_fallback=True, reason=reason)
+            self.recover_once(fallback, epoch)
+
+    def _watch(self, epoch):
+        now = self._clock()
+        if not self.is_running():
+            self.request_recovery("inactive", epoch)
+        elif now - self._heartbeat[0] > max(1.0, 5.0 * self.chunk_ms / 1000):
+            self.request_recovery("heartbeat_timeout", epoch)
+        elif now >= self._probe_at:
+            self._probe_at = now + 0.25
+            try:
+                plan = resolve_input(self._preferred)
+            except Exception:
+                self._candidate = None
+                self.request_recovery("enumeration_error", epoch)
+                return
+            if (self._plan and self._plan.is_fallback and not plan.is_fallback
+                    and now < self._retry_preferred_at):
+                return
+            # Keep the first change across one matching probe (B/A/B).
+            if self._candidate is not None and now - self._candidate > 0.75:
+                self._candidate = None
+            if plan != self._plan:
+                if self._candidate is None:
+                    self._candidate = now
+                else:
+                    self.request_recovery("device_changed", epoch)
+
+    def _run(self):
+        try:
+            while True:
+                with self._lifecycle:
+                    if self._stopped:
+                        return
+                    self._wake.clear()
+                    epoch, pref = self.generation, self._preferred
+                    stream, self._stream = self._stream, None
+                self._close(stream)
+                if self._wake.is_set():
+                    continue
+                try:
+                    self._attempt(epoch, pref)
+                except Exception as exc:
+                    self.error = str(exc)
+                with self._lifecycle:
+                    if self._wake.is_set():
+                        continue
+                    epoch = self.generation
+                    if self._stream is None:
+                        self._reason = self.error if self.error in ("unsupported_format", "no_input") else "open_error"
+                        delay = (0.25, 0.5, 1.0, 2.0)[min(self._attempts, 3)]
+                        self._attempts += 1
+                        self._invalidate("backoff")
+                    self._ready.set()
+                if self._stream is None:
+                    self._wake.wait(delay)
+                    continue
+                self._candidate = None
+                self._probe_at = self._clock() + 0.25
+                while not self._wake.wait(0.05):
+                    self._watch(epoch)
+                    try:
+                        observed, reason = self._requests.popleft()
+                    except IndexError:
+                        continue
+                    with self._lifecycle:
+                        if observed != epoch or epoch != self.generation:
+                            continue
+                        self._reason = reason if reason in {
+                            "inactive", "heartbeat_timeout", "device_changed", "callback_error",
+                            "callback_status", "format_changed", "enumeration_error",
+                        } else "requested"
+                        self._invalidate("recovering")
+                    self._wake.wait(0.25)
+                    break
+        finally:
+            stream, self._stream = self._stream, None
+            self._close(stream)
+            with self._lifecycle:
+                self._candidate = None
+                self._state = "stopped"
+                self._ready.set()
+                atexit.unregister(self.stop)
+                self._worker = None
+
+    def stop(self) -> None:
+        """Invalidate callbacks immediately and bound the wait for native cleanup."""
+        with self._lifecycle, self._pre.lock:
+            worker = self._worker
+            self._stopped = True
+            self._candidate = None
+            if worker is None:
+                return
+            self._wake.set()
+            self._invalidate("stopping")
+            self._ready.set()
+        if worker is not threading.current_thread():
+            worker.join(timeout=0.1)
 
     def is_running(self) -> bool:
         try:
-            return self._stream is not None and bool(self._stream.active)
+            return self._plan is not None and bool(self._stream.active)
         except Exception:
             return False
 
@@ -489,7 +798,8 @@ class WarmMicStream:
             self._next_read = self._next_noise = self._written
             self._latest_rms = 0.0
             self._pre.clear()
-            self._data_event.clear()
+            with suppress(queue.Empty):
+                self._data_event.get_nowait()
 
     def latest_rms(self) -> float:
         return self._latest_rms
@@ -503,20 +813,25 @@ class WarmMicStream:
             with self._pre.lock:
                 if self._next_noise >= self._written:
                     break
+                epoch = self.generation
                 frame = self._copy_slot(self._next_noise)
                 self._next_noise += 1
-            if is_speech_frame(frame, self._floor, self.sample_rate):
-                self._hangover = 320 // self.chunk_ms + 1
-            if self._hangover:
-                self._hangover -= 1
-                self._noise.append(None)
-                continue
-            self._noise.append(_rms(frame))
-            levels = sorted(v for v in self._noise if v is not None)
-            if not levels:
-                continue
-            floor = levels[(len(levels) - 1) // 5]
-            self._floor = min(0.035, max(0.002, 0.9 * self._floor + 0.1 * floor))
+            speech = is_speech_frame(frame, self._floor, self.sample_rate)
+            with self._pre.lock:
+                if epoch != self.generation:
+                    break
+                if speech:
+                    self._hangover = 320 // self.chunk_ms + 1
+                if self._hangover:
+                    self._hangover -= 1
+                    self._noise.append(None)
+                    continue
+                self._noise.append(_rms(frame))
+                levels = sorted(v for v in self._noise if v is not None)
+                if not levels:
+                    continue
+                floor = levels[(len(levels) - 1) // 5]
+                self._floor = min(0.035, max(0.002, 0.9 * self._floor + 0.1 * floor))
 
     def get_pre_roll(self) -> list[np.ndarray]:
         data = self._pre.snapshot()
@@ -531,16 +846,21 @@ class WarmMicStream:
             snap = self.get_pre_roll() if replay_pre_roll else []
             self._next_read = self._written
             self._pre.consume()
-            self._data_event.clear()
+            with suppress(queue.Empty):
+                self._data_event.get_nowait()
             return snap
 
     def read_chunk(self, timeout_s: float = 0.05) -> np.ndarray | None:
         with self._pre.lock:
             wait = self._next_read == self._written
             if wait:
-                self._data_event.clear()
+                with suppress(queue.Empty):
+                    self._data_event.get_nowait()
         if wait:
-            self._data_event.wait(timeout_s)
+            try:
+                self._data_event.get(timeout=timeout_s)
+            except queue.Empty:
+                pass
         with self._pre.lock:
             chunk = None
             if self._next_read < self._written:
@@ -644,7 +964,7 @@ class LocalVoiceEngine:
 
     def get_audio_telemetry(self) -> dict:
         mic = self._recording_mic or self.warm_stream
-        if isinstance(mic, WarmMicStream) and mic._stream is None:
+        if isinstance(mic, WarmMicStream) and mic._stream is None and self.warm_stream:
             mic = self.warm_stream
         rms, active = self._level
         backend = self.vad_backend
@@ -655,7 +975,15 @@ class LocalVoiceEngine:
                 active, backend = level[2:]
         stt = (self._stt_router.get_status() if self._stt_router else
                dict(stt_engine=getattr(self._config, "stt_engine", "local_fast"), stt_last_fallback=None))
-        return dict(rms=rms, vad_active=active, vad_backend=backend, **stt,
+        plan = getattr(mic, "_plan", None)
+        return dict(recovery_state=getattr(mic, "_state", "stopped"),
+                    stream_epoch=getattr(mic, "generation", 0),
+                    fallback_active=bool(plan and plan.is_fallback),
+                    preferred_device_id=_device_key(getattr(mic, "_preferred", None)),
+                    actual_device_id=plan.actual_id if plan else None,
+                    recovery_attempts=getattr(mic, "_attempts", 0),
+                    last_recovery_reason=getattr(mic, "_reason", None),
+                    rms=rms, vad_active=active, vad_backend=backend, **stt,
                     noise_floor=mic.get_noise_floor() if mic else 0.002,
                     active_device=getattr(mic, "active_device", None),
                     last_switch_error=self._last_switch_error,
@@ -677,15 +1005,21 @@ class LocalVoiceEngine:
                 recording = self._recording_mic
                 if recording is not mic and isinstance(recording, WarmMicStream):
                     recording.stop()
-                if mic is None:
-                    mic = self.warm_stream = WarmMicStream()
+                created = mic is None or (mic._worker is None and mic._state == "switch_failed")
+                if created:
+                    mic = self.warm_stream = WarmMicStream(device=device)
+                    mic.start()
                 else:
-                    mic.stop()
-                mic.device = device
-                mic.start()
+                    mic._select(device)
                 if not mic.is_running() or mic.device != device:
                     reason = mic.fallback_error or mic.error or "input stream inactive"
                     self._last_switch_error = f"{device!r}: {reason}"
+                    if created and not mic.is_running() and not mic._stopped:
+                        # No prior warm session owns this failed settings probe.
+                        mic.stop()
+                        mic._state = "switch_failed"
+                        mic.device = mic._selector = config.mic_device
+                        mic._preferred = str(mic.device) if mic.device is not None else None
                     if mic.fallback_error and mic.error:
                         self._last_switch_error += f" (default: {mic.error})"
                     return False
@@ -908,7 +1242,12 @@ class LocalVoiceEngine:
         def failure(message: str) -> VoiceResult:
             return VoiceResult(ok=False, engine="sensevoice-local", error=message)
 
+        current = self.warm_stream
+        if warm_stream is None and getattr(current, "_worker", None):
+            warm_stream = current
         owned = warm_stream is None or not warm_stream.is_running()
+        if owned and getattr(warm_stream, "_worker", None):
+            return failure("麦克风正在恢复")
         mic = WarmMicStream(device=self.config.mic_device) if owned else warm_stream
         self._recording_mic = mic
         with self._lock:
@@ -945,6 +1284,8 @@ class LocalVoiceEngine:
             return audio[:offset + trim_trailing_silence(audio[offset:], threshold).size]
 
         def preview_samples(audio):
+            if getattr(mic, "generation", 0) != generation:
+                return None
             # Never upload partial utterances or queue a second slow decode.
             if self.config.stt_engine == "local_fast":
                 return self.transcribe_samples(audio)
@@ -973,6 +1314,8 @@ class LocalVoiceEngine:
             waiting = 0
             speech_start = None
             while not self._stop_event.is_set():
+                if getattr(mic, "generation", 0) != generation:
+                    return failure("麦克风已切换")
                 if utterance_seq != self._utterance_seq:
                     return failure("录音已被替换")
                 if speech_start is None:
@@ -1070,6 +1413,8 @@ class LocalVoiceEngine:
                     candidate = None
                 stats.update(speech_ms=speech_ms, tail_wait_ms=silence)
 
+                if getattr(mic, "generation", 0) != generation:
+                    return failure("麦克风已切换")
                 if future is not None and future.done():
                     try:
                         preview = future.result()
@@ -1121,6 +1466,8 @@ class LocalVoiceEngine:
                 if (candidate and early_stop_text and not pending_verb_active
                         and tail_ms >= early_stop_silence_s * 1000):
                     stats.update(early_stopped=True, tail_wait_ms=tail_ms)
+                    if getattr(mic, "generation", 0) != generation:
+                        return failure("麦克风已切换")
                     if self.config.stt_engine == "local_fast":
                         return candidate
                     break  # Use the selected engine for the final utterance.
@@ -1142,18 +1489,29 @@ class LocalVoiceEngine:
         except Exception as exc:
             return failure(f"麦克风录音失败：{exc}")
         finally:
+            valid = getattr(mic, "generation", 0) == generation
             if utterance_seq == self._utterance_seq:
                 self._vad = vad
-                if isinstance(mic, WarmMicStream) and generation == mic.generation:
-                    mic._pre.consume()
+                if isinstance(mic, WarmMicStream):
+                    with mic._pre.lock:
+                        if generation == mic.generation:
+                            mic._pre.consume()
             if pool:
                 pool.shutdown(wait=False, cancel_futures=True)
             if owned:
                 mic.stop()
 
+        if not valid:
+            return failure("麦克风已切换")
         if not frames:
             return failure("已取消录音" if self._stop_event.is_set() else "未检测到有效人声")
-        return self.transcribe_samples(normalize_utterance(collected_audio()))
+        audio = normalize_utterance(collected_audio())
+        if not owned and getattr(mic, "generation", 0) != generation:
+            return failure("麦克风已切换")
+        result = self.transcribe_samples(audio)
+        if not owned and getattr(mic, "generation", 0) != generation:
+            return failure("麦克风已切换")
+        return result
 
     def _listen_sapi(self, *, initial_silence_s: float, end_silence_s: float) -> VoiceResult:
         """System.Speech uses the installed default recognizer in automatic mode."""

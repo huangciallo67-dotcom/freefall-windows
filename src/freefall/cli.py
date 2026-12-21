@@ -497,10 +497,34 @@ def _mic_test(cfg: Config) -> int:
         return 2
 
 
+def _remote_overview(cfg: Config) -> None:
+    import json
+    import subprocess
+
+    try:
+        from .remote import RemoteServer
+    except ImportError:
+        _doctor_print(f"Remote: {cfg.remote_mode} (module unavailable)")
+        return
+    # probe_tailscale verifies local ownership by binding UDP. Diagnostics must never bind.
+    running = False
+    try:
+        result = subprocess.run(
+            ["tailscale", "status", "--json"], capture_output=True, shell=False,
+            timeout=1.0, check=True,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        running = json.loads(result.stdout).get("BackendState") == "Running"
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError, TypeError, RecursionError):
+        pass
+    _doctor_print(f"Remote: {cfg.remote_mode} | Tailscale: {'running' if running else 'unavailable'}")
+
+
 def cmd_doctor(args) -> int:
     print = _doctor_print
     cfg = _config_from_args(args)
     print(f"freefall {__version__} doctor\n")
+    _remote_overview(cfg)
     _audio_overview(cfg)
     if sys.platform == "win32":
         from .voice_win import default_model_dir, find_sensevoice_files
@@ -1014,6 +1038,12 @@ def build_parser() -> argparse.ArgumentParser:
     win = sub.add_parser("win", help="launch the Freefall Windows desktop companion & tri-agent control center")
     win.add_argument("--guide", action="store_true", help="只指路，不点击")
     win.add_argument("--cwd", help="default workspace directory for Codex tasks")
+    win.add_argument("--remote", choices=("off", "lan", "tailscale"), help="手机遥控，默认关闭")
+    win.add_argument("--remote-bind", metavar="IP", default="", help="本机地址，LAN 默认 127.0.0.1")
+    win.add_argument("--remote-cert", metavar="PATH", default="")
+    win.add_argument("--remote-key", metavar="PATH", default="")
+    win.add_argument("--remote-allow-insecure-lan", action="store_true",
+                     help="仅本次允许私网 HTTP/WS，严禁用于公共 Wi-Fi")
     win.set_defaults(func=cmd_win)
 
     disp = sub.add_parser("dispatch", help="dispatch a task to llm, codex, antigravity, deepseek, screen, or auto")
@@ -1120,7 +1150,9 @@ def cmd_mcp(args):
 def cmd_win(args) -> int:
     from .win_app import main as win_main
 
-    return win_main(workspace=getattr(args, "cwd", None), guide=bool(args.guide))
+    options = ("remote", "remote_bind", "remote_cert", "remote_key", "remote_allow_insecure_lan")
+    overrides = {name: getattr(args, name) for name in options if getattr(args, name, None)}
+    return win_main(workspace=args.cwd, guide=args.guide, **overrides)
 
 
 def cmd_dispatch(args) -> int:

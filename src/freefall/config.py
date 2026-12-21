@@ -89,6 +89,7 @@ CONFIG_PATHS = [
 # The user config and an explicit --config path keep full trust; environment
 # variables still apply.
 CWD_CONFIG_UNTRUSTED = frozenset({
+    "remote_mode",
     "base_urls", "keys", "key_envs", "decider", "risk_check", "risk_threshold", "risk_timeout_s",
     "confirmations", "planner_provider", "vision_provider", "chat_provider", "mcp_default_mode",
     "pointer", "dexter_url", "dexter_allow_cleartext", "codex_bin",
@@ -218,7 +219,10 @@ class Config:
     stt_cloud_model: str = ""
     stt_cloud_timeout_sec: float = 4.0
 
+    remote_mode: str = "off"
+
     def __post_init__(self) -> None:
+        self.remote_mode = _checked("remote_mode", None, self.remote_mode)
         self.asr_language = _checked("asr_language", None, self.asr_language)
         self.mic_device = _checked("mic_device", None, self.mic_device)
         self.stt_engine = _checked("stt_engine", None, self.stt_engine)
@@ -327,6 +331,8 @@ def _checked(key: str, current: Any, value: Any) -> Any:
     risk >= threshold). Ints are allowed for float fields: TOML users write
     fps = 4, not 4.0.
     """
+    if key == "remote_mode":
+        return value if value in ("off", "lan", "tailscale") else "off"
     if key == "asr_language":
         return value if value in ("zh", "auto", "en") else "zh"
     if key == "mic_device":
@@ -487,6 +493,12 @@ def save_user_config(updates: dict[str, Any], path: Path | None = None) -> Path:
         data = {}
     except (OSError, ValueError) as exc:
         raise ConfigError(f"cannot read config {path}: {exc}") from None
+    for raw in data:
+        key = raw.replace("-", "_")
+        if (key.startswith("remote_") and key != "remote_mode") or key in {
+            "allow_insecure_lan", "pairing_code", "session_token", "stop_token", "token", "remote"
+        }:
+            raise ConfigError("unsupported remote config field")
     defaults = Config()
     allowed = {f.name for f in fields(defaults)} - {"key_envs"}
     if any(k.replace("-", "_") in {"stt_cloud_api_key", "stt_api_key", "stt_cloud_key"} for k in data):

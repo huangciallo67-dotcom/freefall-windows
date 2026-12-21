@@ -189,6 +189,21 @@ python -m venv .venv
 
 ---
 
+## 手机遥控（Windows v3.5，默认关闭）
+
+默认不监听遥控端口。在桌面点击「手机遥控」，选择 LAN 并填写电脑的私网 IPv4，或选择 Tailscale 自动检测地址，再点击「开启」。手机扫描只含 Origin（协议、地址和端口）的二维码，输入桌面显示的 6 位一次性配对码（120 秒内有效）。二维码不含口令或 Token。刷新会废弃旧码，停止服务会断开连接并撤销授权。
+
+手机可查看状态、急停、暂停和恢复监听。暂停不会中断正在执行的任务。急停后只能在桌面点击「解除急停锁存」，需要时再手动开启连续听令。文本指令暂返回 `unsupported`。
+
+```powershell
+freefall win --remote lan --remote-bind 192.168.1.20 --remote-cert cert.pem --remote-key key.pem
+freefall win --remote tailscale --remote-cert cert.pem --remote-key key.pem
+```
+
+- 将示例地址换成本机地址，使用手机信任且匹配地址的 TLS 证书。LAN 省略地址时仅绑定 `127.0.0.1`，手机无法访问。用户配置只保存模式偏好 `remote_mode`（`off`、`lan`、`tailscale`），仍需显式开启。
+- **1B 免证例外：未加密 HTTP/WS，严禁用于公共 Wi-Fi。** 配对码和令牌可能被窃听。仅允许可信 RFC1918 私网或核验过的 Tailscale 地址，需在桌面二次确认或本次启动显式传入 `--remote-allow-insecure-lan`，授权不保存。禁止绑定通配地址或公网地址。
+- 异地使用时请在两端[安装 Tailscale](https://tailscale.com/download)，登录同一网络。连接可能经 DERP 中继，桌面提示仅供参考。隧道加密不等于应用层 TLS。扫码打不开时检查网络、Windows 防火墙及证书，可用 `freefall doctor` 只读查看模式和 Tailscale 运行状态。
+
 ## 常用语音口令速查表
 
 | 类别 | 示例口令 | 实际行为 |
