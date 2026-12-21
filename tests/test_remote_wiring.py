@@ -183,6 +183,44 @@ def remote_factory(app, monkeypatch):
     return factory
 
 
+def test_remote_qr_visibility(app, monkeypatch, remote_factory):
+    from freefall.remote import AuthManager
+    from PIL import ImageTk
+
+    monkeypatch.setattr(ImageTk, "PhotoImage", Mock())
+    app._ensure_voice_monitor = Mock()
+    app.guide_overlay = Mock(visible=False)
+    app._voice_monitor = None
+    area, actions = Mock(), Mock()
+    app.tk.Frame.side_effect = [area, actions]
+    toggle = Mock()
+    app.tk.Button.side_effect = [Mock(), Mock(), Mock(), toggle]
+    server = remote_factory.return_value
+    server.auth = AuthManager()
+    server.start.return_value = "http://192.168.1.20:8765"
+    app._open_remote(auto=True, allow_insecure=True)
+    area.pack.assert_called_once_with(before=toggle)
+    assert toggle.configure.call_args.kwargs["text"] == "隐藏"
+    toggle.configure.call_args.kwargs["command"]()
+    area.pack_forget.assert_called_once()
+    assert toggle.configure.call_args.kwargs["text"] == "显示二维码"
+    toggle.configure.call_args.kwargs["command"]()
+    assert area.pack.call_count == 2
+    events = remote_factory.call_args.kwargs["ui_queue"]
+    events.put_nowait(("remote_authenticated", object()))
+    app._poll_queue()
+    area.pack_forget.assert_called_once()
+    events.put_nowait(("remote_authenticated", server))
+    app._poll_queue()
+    assert area.pack_forget.call_count == 2
+    assert toggle.configure.call_args.kwargs["text"] == "显示二维码"
+    actions.pack_forget.assert_not_called()
+    server.stop.assert_not_called()
+    assert app.trigger_estop("remote_ws_stop").estop_latched
+    app._reset_estop()
+    assert not app.get_snapshot().estop_latched
+
+
 def test_private_lan_requires_fresh_confirmation(app, monkeypatch, remote_factory):
     from freefall import remote
     from freefall.remote import qr_pure

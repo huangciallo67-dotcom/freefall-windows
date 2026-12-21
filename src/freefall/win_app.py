@@ -468,9 +468,10 @@ class FreefallWindowsApp:
         entry.pack()
         status = tk.Label(panel, text="已关闭", wraplength=390)
         status.pack(padx=12, pady=6)
-        qr = tk.Label(panel)
+        qr_area = tk.Frame(panel)
+        qr = tk.Label(qr_area)
         qr.pack()
-        pairing = tk.Label(panel, font=("Microsoft YaHei UI", 13, "bold"))
+        pairing = tk.Label(qr_area, font=("Microsoft YaHei UI", 13, "bold"))
         pairing.pack()
         actions = tk.Frame(panel)
         actions.pack(padx=10, pady=8)
@@ -502,9 +503,24 @@ class FreefallWindowsApp:
 
             tick()
 
+        def hide_qr():
+            qr_area.pack_forget()
+            qr_toggle.configure(text="显示二维码", command=show_qr)
+            renew.configure(state="disabled")
+
+        def show_qr():
+            qr_area.pack(before=qr_toggle)
+            qr_toggle.configure(text="隐藏", command=hide_qr)
+            renew.configure(state="normal")
+            refresh()
+
+        panel.hide_qr = hide_qr
+
         def stop():
             nonlocal timer
             self._stop_remote()
+            qr_area.pack_forget()
+            qr_toggle.pack_forget()
             if timer is not None:
                 panel.after_cancel(timer)
                 timer = None
@@ -566,7 +582,7 @@ class FreefallWindowsApp:
             )
             config = RemoteConfig(host=host, cert_path=cert, key_path=key,
                                   allow_insecure_lan=authorized)
-            server = RemoteServer(config, bridge)
+            server = RemoteServer(config, bridge, ui_queue=self.ui_queue)
             try:
                 origin = server.start()
                 image = ImageTk.PhotoImage(render_qr_pil(origin, box_size=6), master=panel)
@@ -588,9 +604,9 @@ class FreefallWindowsApp:
             selector.configure(state="disabled")
             entry.configure(state="disabled")
             toggle.configure(text="停止", command=stop)
-            renew.configure(state="normal")
             kick.configure(state="normal")
-            refresh()
+            qr_toggle.pack(before=actions)
+            show_qr()
 
         def close():
             stop()
@@ -600,6 +616,7 @@ class FreefallWindowsApp:
         toggle = tk.Button(actions, text="开启", command=start)
         renew = tk.Button(actions, text="刷新配对码", command=refresh, state="disabled")
         kick = tk.Button(actions, text="踢出所有连接并停止", command=stop, state="disabled")
+        qr_toggle = tk.Button(panel, text="隐藏", command=hide_qr)
         for button in (toggle, renew, kick):
             button.pack(side="left", padx=3)
         panel.protocol("WM_DELETE_WINDOW", close)
@@ -1503,7 +1520,10 @@ class FreefallWindowsApp:
                     latest_interim = (str(payload[0]), bool(payload[1]), float(payload[2]))
                     continue
                 payload = item[1] if len(item) >= 2 else None
-                if kind == "remote_command":
+                if kind == "remote_authenticated":
+                    if payload is self.remote_server and self._remote_panel is not None:
+                        self._remote_panel.hide_qr()
+                elif kind == "remote_command":
                     self._run_remote_command(*payload)
                 elif kind == "guide_show":
                     if len(item) == 2 or item[2] == self._guide_generation:

@@ -1,5 +1,6 @@
 import json
 import logging
+import queue
 import threading
 import time
 from contextlib import ExitStack
@@ -47,8 +48,13 @@ class Bridge:
 
 
 @pytest.fixture
-def server():
-    instance = RemoteServer(RemoteConfig(port=0), Bridge())
+def ui_queue():
+    return queue.Queue()
+
+
+@pytest.fixture
+def server(ui_queue):
+    instance = RemoteServer(RemoteConfig(port=0), Bridge(), ui_queue=ui_queue)
     assert instance.start() == instance.bound_origin
     assert instance._thread.daemon
     try:
@@ -74,6 +80,25 @@ def pair(server, ws):
     result = send(ws, "pair", code=code, req_id="r1")
     assert result["ok"] and result["req_id"] == "r1"
     return result["data"]
+
+
+def test_notify_only_authenticated_sessions(server, ui_queue):
+    with httpx.Client(trust_env=False) as client:
+        assert client.get(server.bound_origin + "/").status_code == 200
+    with channel(server) as ws:
+        assert not send(ws, "auth", token="invalid")["ok"]
+    with channel(server) as ws:
+        assert ui_queue.empty()
+        data = pair(server, ws)
+        assert ui_queue.get_nowait() == ("remote_authenticated", server)
+        assert send(ws, "ping")["ok"]
+    with channel(server) as ws:
+        assert send(ws, "auth", token=data["token"])["ok"]
+        assert ui_queue.get_nowait() == ("remote_authenticated", server)
+    with channel(server, "/ws/stop") as ws:
+        assert send(ws, "stop", token=data["stop_token"])["ok"]
+        assert server.bridge.snapshot.estop_latched
+    assert ui_queue.empty()
 
 
 def test_http(server):
@@ -354,10 +379,9 @@ def test_shutdown_both_channels(server):
 
 
 def test_stop_cancels_desktop_worker(monkeypatch):
-    import queue
     from unittest.mock import Mock
 
-    from freefall.win_app import FreefallWindowsApp
+    from freefall.win_app import AgentResult, FreefallWindowsApp
 
     app = FreefallWindowsApp.__new__(FreefallWindowsApp)
     app.running = app._closing = app._voice_listening = False
@@ -386,6 +410,7 @@ def test_stop_cancels_desktop_worker(monkeypatch):
             time.sleep(.005)
         if killswitch.stopped:
             cancelled.set()
+        return AgentResult(target="screen", ok=False, channel="test", error="cancelled")
 
     app.controller.dispatch.side_effect = dispatch
     server = RemoteServer(RemoteConfig(port=0), app)

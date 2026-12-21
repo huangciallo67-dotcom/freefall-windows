@@ -142,8 +142,9 @@ _HEADERS = {
 
 class RemoteServer:
     def __init__(self, config: RemoteConfig, bridge: RemoteBridge, auth: AuthManager | None = None,
-                 *, max_stop_connections: int = 8):
+                 *, max_stop_connections: int = 8, ui_queue: queue.Queue | None = None):
         self.config = config
+        self._ui_queue = ui_queue
         self.bridge = bridge
         self.auth = auth if auth is not None else AuthManager()
         self.bound_origin = ""
@@ -361,6 +362,9 @@ class RemoteServer:
                 else:
                     await reply("unauthorized")
                     return
+                if self._ui_queue is not None:
+                    with contextlib.suppress(queue.Full):
+                        self._ui_queue.put_nowait(("remote_authenticated", self))
             elif op in {"auth", "pair"}:
                 await reply("unsupported")
                 continue
