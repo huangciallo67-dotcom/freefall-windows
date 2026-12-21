@@ -33,7 +33,7 @@ from .agents.controller import (
 from .config import Config, load_config, save_user_config
 from .guide_overlay import GuideAnnotation, GuideOverlay
 from .capture.ocr_win import cancel_prefetch, prefetch_active_window_ocr
-from .instant import is_complete_fast_command, is_session_cancel
+from .instant import TooManySteps, is_complete_fast_command, is_session_cancel, match, split_local_steps
 from .mcp import snippets as mcp_snippets
 from .mcp.windows_backend import GuiBridgeServer, WindowsMcpBackend
 from .redact import redact
@@ -48,6 +48,12 @@ from .voice_win import (
     is_stop_voice_command,
     warm_up_voice,
 )
+
+class _TaskResult(AgentResult):
+    def __init__(self, result: AgentResult, owner: tuple[KillSwitch | None, threading.Event | None]):
+        super().__init__(**vars(result))
+        self.owner = owner
+
 
 BG = "#0e1622"
 PANEL = "#152233"
@@ -131,6 +137,7 @@ class FreefallWindowsApp:
     _estop_latched = False
     _paused = False
     _busy = False
+    _step_cancel = None
     _remote_switch = None
     _last_command = ""
     _command_lock = threading.Lock()
@@ -326,6 +333,10 @@ class FreefallWindowsApp:
                 return False, "busy"
             if not valid_command(text):
                 return False, "invalid_command"
+            try:
+                split_local_steps(text)
+            except TooManySteps:
+                return False, "invalid_command"
             self._busy = True
             self._remote_switch = KillSwitch()
             self._last_command = "queued"
@@ -355,7 +366,7 @@ class FreefallWindowsApp:
                 self._ensure_voice_monitor()
                 chosen = self.target_var.get()
                 if chosen == "auto":
-                    chosen = self.controller.classify_target(prompt)
+                    chosen = "screen" if len(split_local_steps(prompt)) > 1 else self.controller.classify_target(prompt)
             with self._command_lock:
                 blocked = blocked or self._remote_blocker(switch)
                 if blocked:
@@ -400,6 +411,9 @@ class FreefallWindowsApp:
     def _signal_stop(self, source: str) -> None:
         with FreefallWindowsApp._command_lock:
             self._estop_latched = True
+            self._busy = False
+            if getattr(self, "_step_cancel", None) is not None:
+                self._step_cancel.set()
             self._paused = False
             self._voice_generation += 1
             remote = getattr(self, "_remote_switch", None)
@@ -1323,7 +1337,14 @@ class FreefallWindowsApp:
             self._emergency_stop()
             return
         raw_target = self.target_var.get()
-        chosen = self.controller.classify_target(prompt) if raw_target == "auto" else raw_target
+        try:
+            steps = split_local_steps(prompt)
+        except TooManySteps:
+            self._set_toast("invalid_command · 连发最多 5 步", WARN)
+            return
+        chosen = raw_target
+        if chosen == "auto":
+            chosen = "screen" if len(steps) > 1 else self.controller.classify_target(prompt)
 
         # Non-blocking FIFO queue: accept follow-up voice/text commands while current task is running!
         if self.running:
@@ -1342,6 +1363,16 @@ class FreefallWindowsApp:
         self._clear_guide()
         self._cancel_rearm()
         guide = self.guide_mode_var.get()
+        steps = split_local_steps(prompt) if chosen == "screen" or guide else [prompt]
+        cancel = threading.Event() if len(steps) > 1 else None
+        if cancel is not None:
+            if remote_switch is None:
+                self._ensure_voice_monitor()
+            # A guide request must keep every step non-acting.
+            guide = guide or any(
+                (intent := match(step)) and intent.kind in {"guide_mode", "guide_target"}
+                for step in steps
+            )
         ks = remote_switch or (KillSwitch() if chosen == "screen" or guide else None)
         with self._command_lock:
             if remote_switch is not None:
@@ -1357,6 +1388,14 @@ class FreefallWindowsApp:
                 self._last_command = "running"
             elif self._estop_latched or (voice_input and self._paused):
                 return
+            elif self._busy:
+                self._set_toast("已有任务排队", WARN)
+                return
+            # A fresh tuple also distinguishes tasks with two None handles.
+            self._active_task = owner = (ks, cancel)
+            self._step_cancel = cancel
+            self._busy = remote_switch is not None or cancel is not None
+            generation = self._voice_generation
             self.running = True
             self.killswitch = ks
         q_suffix = f"(队列+{len(self.task_queue)})" if self.task_queue else ""
@@ -1368,7 +1407,6 @@ class FreefallWindowsApp:
 
         guide_generation = self._guide_generation
         live = self.screen_live_var.get() and not guide
-        generation = self._voice_generation
         try:
             rx = float(self.root.winfo_rootx())
             ry = float(self.root.winfo_rooty())
@@ -1383,22 +1421,47 @@ class FreefallWindowsApp:
         model = self.ds_model_var.get()
         auto_send = self.agy_autosend_var.get()
 
-        def _worker() -> None:
-            try:
+        def _dispatch(step, index):
+            return self.controller.dispatch(
+                chosen,
+                step,
+                ocr_wait_s=12.0 if index else 0.0,
+                cwd=cwd, sandbox=sandbox, deepseek_model=model,
+                live=live, guide=guide, voice_input=voice_input,
+                on_guide=lambda ann: self.ui_queue.put(("guide_show", ann, guide_generation)),
+                auto_send_agy_ui=auto_send,
+                on_log=lambda line: self.ui_queue.put(("log", (f"  | {line}\n", "meta"))),
+                killswitch=ks,
+                voice_cancelled=lambda: generation != self._voice_generation,
+                exclude_rect=exclude_rect,
+            )
+
+        def _run_steps() -> AgentResult:
+            if cancel is None:
                 if remote_switch is not None and remote_switch.stopped:
                     raise InterruptedError("remote command cancelled")
-                res = self.controller.dispatch(
-                    chosen,
-                    prompt,
-                    cwd=cwd, sandbox=sandbox, deepseek_model=model,
-                    live=live, guide=guide, voice_input=voice_input,
-                    on_guide=lambda ann: self.ui_queue.put(("guide_show", ann, guide_generation)),
-                    auto_send_agy_ui=auto_send,
-                    on_log=lambda line: self.ui_queue.put(("log", (f"  | {line}\n", "meta"))),
-                    killswitch=ks,
-                    voice_cancelled=lambda: generation != self._voice_generation,
-                    exclude_rect=exclude_rect,
-                )
+                return _dispatch(prompt, 0)
+
+            def cancelled():
+                return cancel.is_set() or ks.stopped or generation != self._voice_generation
+
+            for index, step in enumerate(steps):
+                # Stop wakes the event immediately. Poll other cancellation sources every 50 ms.
+                for _ in range(0, 350 if index else 0, 50):
+                    if cancelled() or cancel.wait(0.05):
+                        break
+                if cancelled():
+                    ks.trigger("连发已取消")
+                    return AgentResult(target=chosen, ok=False, channel="instant-chain",
+                                       error="连发已取消", meta={"cancelled": True})
+                result = _dispatch(step, index)
+                if not result.ok:
+                    return result
+            return result
+
+        def _worker() -> None:
+            try:
+                res = _run_steps()
             except Exception as exc:
                 res = AgentResult(
                     target=chosen,
@@ -1406,7 +1469,7 @@ class FreefallWindowsApp:
                     channel="worker-error",
                     error=f"{type(exc).__name__}: {exc}\n{traceback.format_exc()[-400:]}",
                 )
-            self.ui_queue.put(("done", res))
+            self.ui_queue.put(("done", _TaskResult(res, owner)))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1577,17 +1640,26 @@ class FreefallWindowsApp:
                 fg=OK if d["ready"] else ERR,
             )
 
-    def _on_done(self, res: AgentResult) -> None:
-        if self.controller.memory.snapshot():
-            self._ensure_voice_monitor()
+    def _on_done(self, res: _TaskResult) -> None:
+        ks, cancel = res.owner
         with self._command_lock:
+            if self._active_task is not res.owner:
+                return
+            if not (self.killswitch is ks or self._step_cancel is cancel):
+                return
+            if self._remote_switch is not None and self._remote_switch is not ks:
+                return
+            self._active_task = None
             was_stopped = bool(self.killswitch is not None and self.killswitch.stopped)
             if self.killswitch is not None and self.killswitch is self._remote_switch:
                 self._last_command = "cancelled" if was_stopped else "completed" if res.ok else "failed"
-                self._remote_switch = None
-                self._busy = False
+            self._remote_switch = None
+            self._busy = False
+            self._step_cancel = None
             self.running = False
             self.killswitch = None
+        if self.controller.memory.snapshot():
+            self._ensure_voice_monitor()
         self.send_btn.configure(state="normal", text="▶ 执行")
         voice_metrics = self._last_voice_metrics
         self._last_voice_metrics = None

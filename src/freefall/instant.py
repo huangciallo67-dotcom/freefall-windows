@@ -109,7 +109,16 @@ _CN_CLICK_TEXT = re.compile(
 )
 _CN_SCROLL = re.compile(r"^(?:向|往)?(上|下)(?:滚|滚动|滑|滑动|翻|翻页)(?:一下|一点|一点点|多一点|很多|(\d{1,2})\s*(?:次|下|格|行))?$")
 _CN_WAIT = re.compile(r"^(?:等待|等一下|等|停顿|暂停|隔)\s*(\d+(?:\.\d+)?|[一二两三四五六七八九十])\s*(?:秒钟|秒|s|sec)?$", re.I)
-_CN_CHAIN_SEP = re.compile(r"(?:[，,；;。]\s*(?:然后|接着|之后|再|并且|并|顺便)?\s*|\s*(?:然后|接着|之后|并且|顺便)\s*|\s+再\s*|(?<=[\u4e00-\u9fff0-9a-zA-Z])再(?=(?:点击|点一下|点开|点|双击|右键|打开|启动|等|向|往|输入|按|返回|确认|确定)))")
+_CN_CHAIN_SEP = re.compile(r"[，,；;]\s*(?:然后|接着|之后|并且|再)?|然后|接着|之后|并且|再")
+_ACTION_START = re.compile(
+    r"打开|启动|开启|运行|切到|切换|呼出|进入|关闭|关掉|最小化|最大化|指给我看|"
+    r"点|单击|双击|右键|右击|选择|选一下|选中|按下|按一下|按键|按(?=[a-zA-Z回空])|"
+    r"输入|打字|键入|写一下|等待|停顿|暂停|等(?=一下|\s*[0-9一二两三四五六七八九十])|"
+    r"(?:向|往)?[上下](?:滚|滑|翻)|滚到|返回|回到|刷新|后退|前进|放大|缩小|"
+    r"复制|粘贴|剪切|撤销|重做|全选|保存|回车|确认|确定|新建标签页|"
+    r"(?:open|scroll|press|click|double[ -]?click|right[ -]?click|type|zoom|(?:next|previous) tab)\b",
+    re.I,
+)
 _CN_NUM = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 _CN_TYPE = re.compile(r"^(?:输入|打字|键入|帮我写|写一下)\s*[:：]?\s*(.+)$")
 _CN_REPEAT = re.compile(r"^(?:再来一次|再滚一次|继续滚|继续|再滑一下|多滚一点|再多一点|再往下一点|再往上一点)$")
@@ -785,34 +794,33 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
 _CHAIN_BLOCK_RE = re.compile(r"[？?]|(什么|怎么|为什么|多少|哪里|帮我查|帮我看|搜索|查一下|解释|总结|翻译|写代码|重构|发送给|发给)")
 
 
-def split_chinese_chain(text: str) -> list[str] | None:
-    """Split a multi-step Chinese voice command into sequential local screen steps.
+class TooManySteps(InstantError):
+    """A recognized local sequence exceeds the Windows command limit."""
 
-    Example:
-        "打开明日方舟，等5秒，点击开始游戏，然后点开始唤醒"
-        -> ["打开明日方舟", "等5秒", "点击开始游戏", "点开始唤醒"]
 
-    Returns None unless 2..6 clauses are found AND every clause maps to a safe
-    local instant command (open / click_text / scroll / press / wait / short button label),
-    so complex open-ended tasks still flow intact to the vision planner.
-    """
-    if not isinstance(text, str) or "\n" in text.strip():
-        return None
-    raw = text.strip()
-    if len(raw) < 4 or len(raw) > 120 or _CHAIN_BLOCK_RE.search(raw):
-        return None
-    parts = [p.strip(" ，,；;。！!、") for p in _CN_CHAIN_SEP.split(raw)]
-    parts = [p for p in parts if p]
-    if not (2 <= len(parts) <= 6):
-        return None
-    for part in parts:
-        if match(part) is not None:
-            continue
-        cleaned = _clean(part).strip("《》「」『』\"'")
-        if 2 <= len(cleaned) <= 8 and not _CHAIN_BLOCK_RE.search(cleaned):
-            continue
-        return None
+def split_local_steps(text: str) -> list[str]:
+    """Keep the original prompt intact unless every clause starts with an action."""
+    if "\n" in text.strip():
+        return [text]
+    parts = [part.strip() for part in _CN_CHAIN_SEP.split(text)]
+    if len(parts) < 2 or not all(_ACTION_START.match(part) for part in parts):
+        return [text]
+    if len(parts) > 5:
+        raise TooManySteps("invalid_command")
+    if _CHAIN_BLOCK_RE.search(text) and not all(match(part) for part in parts):
+        return [text]
     return parts
+
+
+def split_chinese_chain(text: str) -> list[str] | None:
+    """Preview and controller callers expect None for non-executable chains."""
+    if not isinstance(text, str):
+        return None
+    try:
+        parts = split_local_steps(text)
+    except TooManySteps:
+        return None
+    return parts if len(parts) > 1 else None
 
 
 def pointer_in_frame(gx: float, gy: float, frame, displays: dict) -> tuple[int, int] | None:
