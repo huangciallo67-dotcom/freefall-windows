@@ -20,7 +20,7 @@ from .paths import legacy_sensevoice_model_dir, models_root_dir, sensevoice_mode
 
 SENSEVOICE_MODEL_DIRNAME = "sense-voice-int8"
 SENSEVOICE_FILES = {
-    "model.int8.onnx": "12ca1a2ae7ecf3e0019ef2822307ee0b5cadc9196569e379b4c4026f8205276d",
+    "model.int8.onnx": "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
     "tokens.txt": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc",
 }
 _REPO = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
@@ -127,7 +127,6 @@ def resolve_model_sources(filename: str | None = None) -> list[ModelSource]:
         sources.append(ModelSource(f"env-{i+1}", url if archive else url + suffix, archive))
     return sources + [
         ModelSource("hf-mirror", f"https://hf-mirror.com/csukuangfj/{_REPO}/resolve/main{suffix}"),
-        ModelSource("modelscope", f"https://www.modelscope.cn/models/k2-fsa/{_REPO}/resolve/master{suffix}"),
         ModelSource("huggingface", f"https://huggingface.co/csukuangfj/{_REPO}/resolve/main{suffix}"),
         ModelSource("github-release", f"https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{_REPO}.tar.bz2", True),
     ]

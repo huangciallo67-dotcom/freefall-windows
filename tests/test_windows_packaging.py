@@ -84,13 +84,33 @@ def test_frozen_elevation(monkeypatch):
     assert shell.ShellExecuteW.call_args.args[2:4] == (sys.executable, '--cwd "my dir"')
 
 
+def test_sensevoice_hashes():
+    assert dl.SENSEVOICE_FILES == {
+        "model.int8.onnx": "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
+        "tokens.txt": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc",
+    }
+
+
+@pytest.mark.parametrize("filename", [None, "model.int8.onnx", "tokens.txt"])
+def test_default_source_urls(filename):
+    repo = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+    suffix = f"/{filename}" if filename else ""
+    assert dl.resolve_model_sources(filename) == [
+        dl.ModelSource("hf-mirror", f"https://hf-mirror.com/csukuangfj/{repo}/resolve/main{suffix}"),
+        dl.ModelSource("huggingface", f"https://huggingface.co/csukuangfj/{repo}/resolve/main{suffix}"),
+        dl.ModelSource("github-release",
+                       f"https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{repo}.tar.bz2",
+                       is_archive=True),
+    ]
+
+
 def test_sources(monkeypatch):
     monkeypatch.setenv("FREEFALL_MODEL_MIRROR_URL",
                        "http://bad.test,https://custom/,http://127.0.0.1/a.zip,ftp://bad")
     sources = dl.resolve_model_sources("tokens.txt")
     assert sources[0].url == "https://custom/tokens.txt"
     assert sources[1].is_archive and sources[1].url == "http://127.0.0.1/a.zip"
-    assert [s.name for s in sources[2:]] == ["hf-mirror", "modelscope", "huggingface", "github-release"]
+    assert [s.name for s in sources[2:]] == ["hf-mirror", "huggingface", "github-release"]
     assert sources[-1].is_archive and sources[-1].url.endswith(".tar.bz2")
     monkeypatch.setenv("FREEFALL_ALLOW_CLEARTEXT_MODEL_URL", "1")
     assert dl.resolve_model_sources()[0].url == "http://bad.test"
@@ -120,16 +140,18 @@ def test_retry(tmp_path, problem):
                 raise HTTPError(url, 503, "busy", {}, None)
             if problem == "timeout":
                 raise TimeoutError
-            return response(b"bad")
+            return response(b"z" * len(FILES["model.int8.onnx"]))
+        if url.endswith("/model.int8.onnx"):
+            assert not list(tmp_path.iterdir())
         assert not list(tmp_path.glob("*.onnx"))
         return response(FILES[url.split("/")[-1]])
 
     result = ensure(tmp_path, handler, on_progress=events.append)
-    assert result.ok and result.downloaded and result.source == "modelscope"
-    assert result.attempts == ("hf-mirror", "modelscope")
+    assert result.ok and result.downloaded and result.source == "huggingface"
+    assert result.attempts == ("hf-mirror", "huggingface")
     assert dl.verify_model_dir(tmp_path, expected_hashes=HASHES, check_hashes=True)
     assert json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))["sha256"] == HASHES
-    values = [e.percent for e in events if e.source == "modelscope" and
+    values = [e.percent for e in events if e.source == "huggingface" and
               e.stage == "downloading" and e.filename.endswith(".onnx")]
     assert len(values) >= 3 and values == sorted(values)
     assert events[-1].stage == "done" and events[-1].percent == 100
@@ -148,7 +170,7 @@ def test_failed_clean(tmp_path, problem):
     result = ensure(tmp_path, handler, on_progress=events.append,
                     cancelled=lambda: problem == "cancel" and bool(events))
     assert not result.ok and result.error and not list(tmp_path.iterdir())
-    assert len(result.attempts) == (1 if problem == "cancel" else 4)
+    assert len(result.attempts) == (1 if problem == "cancel" else 3)
     if problem == "wrong":
         assert "SHA256" in result.error
 
