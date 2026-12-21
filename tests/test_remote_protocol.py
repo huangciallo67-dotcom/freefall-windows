@@ -1,6 +1,18 @@
 import pytest
 
 from freefall.remote.protocol import make_ack, make_event, parse_client_frame, redact_secret
+from freefall.remote.protocol import valid_command
+
+
+@pytest.mark.parametrize("text", [None, 1, [], "", "   ", "x"*121, "x\n", "\tx", "a\0b",
+                                  "x\x7f", "\x85x", "\ud800"])
+def test_invalid_command(text):
+    assert not valid_command(text)
+
+
+def test_command_boundary():
+    assert valid_command(" a ")
+    assert valid_command(" " + "字"*120 + " ")
 
 
 @pytest.mark.parametrize("bad", [b"\xff", "{", "[]", "{}", '{"op":1}', '{"op":"a","op":"b"}',

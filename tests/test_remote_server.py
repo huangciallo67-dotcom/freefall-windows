@@ -23,6 +23,14 @@ class Bridge:
     def get_snapshot(self):
         return self.snapshot
 
+    def submit_command(self, text, source):
+        if self.snapshot.estop_latched:
+            return False, "estop_latched"
+        if self.snapshot.paused:
+            return False, "paused"
+        self.snapshot = replace(self.snapshot, last_command="queued")
+        return True, "ok"
+
     def request_pause(self, source):
         self.snapshot = replace(self.snapshot, paused=True)
         return True, "ok"
@@ -150,7 +158,8 @@ def test_commands(server):
         assert send(ws, "status")["data"]["snapshot"] == data["snapshot"]
         assert send(ws, "pause")["data"]["snapshot"]["paused"]
         assert not send(ws, "resume")["data"]["snapshot"]["paused"]
-        for op in ("command", "text", "unknown"):
+        assert send(ws, "command", text="hello")["ok"]
+        for op in ("text", "unknown"):
             assert send(ws, op, text="hello")["code"] == "unsupported"
         for token in (None, "wrong", data["token"]):
             with channel(server, "/ws/stop") as stop:
@@ -262,7 +271,7 @@ def test_unauthenticated_and_invalid_frames(server):
     with channel(server) as ws:
         assert send(ws, "stop")["code"] == "unauthorized"
     with channel(server) as ws:
-        assert send(ws, "command")["code"] == "unsupported"
+        assert send(ws, "command")["code"] == "unauthorized"
     with channel(server, "/ws/stop") as ws:
         ws.send(b"not json")
         assert json.loads(ws.recv(timeout=1))["code"] == "bad_frame"
@@ -275,3 +284,122 @@ def test_pair_lockout(server):
         with channel(server) as ws:
             assert send(ws, "pair", code="wrong")["code"] == (
                 "rate_limited" if i == 4 else "invalid_code")
+
+
+def test_command_contract(server):
+    with channel(server) as ws:
+        data = pair(server, ws)
+        with channel(server, "/ws/stop") as stop:
+            assert send(stop, "command", text="go", token=data["stop_token"])["code"] == "unsupported"
+        for text in ("", None, "x"*121, "hello\n", "a\x7f"):
+            result = send(ws, "command", text=text)
+            assert not result["ok"] and result["code"] == "invalid_command"
+        assert send(ws, "pause")["ok"]
+        assert send(ws, "command", text="go")["code"] == "paused"
+        assert send(ws, "resume")["ok"]
+        assert send(ws, "command", text=data["token"])["ok"]
+        assert send(ws, "status")["data"]["snapshot"]["last_command"] == "queued"
+        assert send(ws, "stop")["ok"]
+        assert send(ws, "command", text="go")["code"] == "estop_latched"
+
+
+def test_command_budget(server):
+    with channel(server) as ws:
+        pair(server, ws)
+        for _ in range(5):
+            assert send(ws, "command", text="go")["ok"]
+        assert send(ws, "command", text="go")["code"] == "rate_limited"
+        assert send(ws, "ping")["ok"]
+
+
+def test_command_single_flight(server):
+    entered, release = threading.Event(), threading.Event()
+    returned = threading.Event()
+
+    def submit(text, source):
+        entered.set()
+        release.wait(3)
+        returned.set()
+        return True, "ok"
+
+    server.bridge.submit_command = submit
+    with channel(server) as first, channel(server) as second:
+        data = pair(server, first)
+        assert send(second, "auth", token=data["token"])["ok"]
+        first.send('{"op":"command","text":"go"}')
+        try:
+            assert entered.wait(1)
+            assert send(second, "command", text="go")["code"] == "busy"
+            with channel(server, "/ws/stop") as stop:
+                assert send(stop, "stop", token=data["stop_token"])["ok"]
+            assert server.bridge.snapshot.estop_latched
+            assert not returned.is_set()
+        finally:
+            release.set()
+        assert json.loads(first.recv(timeout=1))["ok"]
+
+
+def test_shutdown_both_channels(server):
+    with channel(server) as ws, channel(server, "/ws/stop") as stop:
+        data = pair(server, ws)
+        start = time.monotonic()
+        server.stop()
+        assert time.monotonic() - start < 2
+        assert not server._thread.is_alive()
+        assert not server.auth.verify_session_token(data["token"])
+        for client in (ws, stop):
+            with pytest.raises(ConnectionClosed):
+                client.recv(timeout=1)
+            assert client.close_code == 1001
+
+
+def test_stop_cancels_desktop_worker(monkeypatch):
+    import queue
+    from unittest.mock import Mock
+
+    from freefall.win_app import FreefallWindowsApp
+
+    app = FreefallWindowsApp.__new__(FreefallWindowsApp)
+    app.running = app._closing = app._voice_listening = False
+    app._voice_generation = app._guide_generation = 0
+    app.killswitch = None
+    app.task_queue = []
+    app.ui_queue = queue.Queue()
+    app.voice_engine = Mock(warm_stream=None, _stop_event=threading.Event())
+    app.controller = Mock()
+    app.target_var = Mock()
+    app.target_var.get.return_value = "screen"
+    app.guide_mode_var = Mock()
+    app.guide_mode_var.get.return_value = False
+    app.guide_overlay = Mock(visible=False)
+    app._voice_monitor = Mock()
+    app.root = app.send_btn = app._set_toast = app._append_log = Mock()
+    app._clear_guide = app._cancel_rearm = Mock()
+    app.codex_cwd_var = app.codex_sandbox_var = app.ds_model_var = Mock()
+    app.agy_autosend_var = app.screen_live_var = Mock()
+    entered, cancelled = threading.Event(), threading.Event()
+
+    def dispatch(*args, killswitch, **kwargs):
+        entered.set()
+        deadline = time.monotonic() + 2
+        while not killswitch.stopped and time.monotonic() < deadline:
+            time.sleep(.005)
+        if killswitch.stopped:
+            cancelled.set()
+
+    app.controller.dispatch.side_effect = dispatch
+    server = RemoteServer(RemoteConfig(port=0), app)
+    server.start()
+    try:
+        with channel(server) as ws:
+            data = pair(server, ws)
+            assert send(ws, "command", text="go")["ok"]
+            app._poll_queue()
+            assert entered.wait(1)
+            assert send(ws, "command", text="again")["code"] == "busy"
+            with channel(server, "/ws/stop") as stop:
+                assert send(stop, "stop", token=data["stop_token"])["ok"]
+            assert cancelled.wait(.5)
+            assert app.get_snapshot().last_command == "cancelled"
+    finally:
+        server.stop()

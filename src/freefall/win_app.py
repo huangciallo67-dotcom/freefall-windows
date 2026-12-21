@@ -130,6 +130,10 @@ class _GlobalHotkeyListener:
 class FreefallWindowsApp:
     _estop_latched = False
     _paused = False
+    _busy = False
+    _remote_switch = None
+    _last_command = ""
+    _command_lock = threading.Lock()
     remote_server = None
     _remote_panel = None
     CAPSULE_W = 1040
@@ -307,34 +311,101 @@ class FreefallWindowsApp:
             state, self._paused, latched, getattr(mic, "_state", "stopped"),
             getattr(mic, "_reason", None) or "", getattr(policy, "tls_enabled", False),
             getattr(policy, "transport_mode", "off"), int(time.time() * 1000),
+            self._last_command,
         )
 
-    def request_pause(self, source: str) -> tuple[bool, str]:
-        if self._closing:
-            return False, "unauthorized"
-        if self._estop_latched:
-            return False, "estop_latched"
-        if not self._paused:
-            self._paused = True
-            self._voice_generation += 1
-            self.voice_engine._stop_event.set()
-            self.ui_queue.put(("pause_listening", None))
+    def submit_command(self, text: str, source: str = "remote_ws") -> tuple[bool, str]:
+        from .remote.protocol import valid_command
+
+        with self._command_lock:
+            if self._closing or self._estop_latched:
+                return False, "estop_latched"
+            if self._paused:
+                return False, "paused"
+            if self._busy or self.running or self.killswitch is not None:
+                return False, "busy"
+            if not valid_command(text):
+                return False, "invalid_command"
+            self._busy = True
+            self._remote_switch = KillSwitch()
+            self._last_command = "queued"
+            self.ui_queue.put(("remote_command", (text.strip(), self._remote_switch)))
         return True, "ok"
+
+    def _remote_blocker(self, switch):
+        # Called under _command_lock, before and after potentially slow preparation.
+        if switch.stopped or self._closing or self._estop_latched:
+            return "cancelled"
+        if self._paused:
+            return "paused"
+        if self.running or self.killswitch is not None:
+            return "busy"
+        return None
+
+    def _run_remote_command(self, prompt, switch):
+        try:
+            with self._command_lock:
+                if switch is not self._remote_switch:
+                    return
+                blocked = self._remote_blocker(switch)
+            if not blocked and is_session_cancel(prompt):
+                self._emergency_stop()
+                blocked = "cancelled"
+            elif not blocked:
+                self._ensure_voice_monitor()
+                chosen = self.target_var.get()
+                if chosen == "auto":
+                    chosen = self.controller.classify_target(prompt)
+            with self._command_lock:
+                blocked = blocked or self._remote_blocker(switch)
+                if blocked:
+                    self._last_command = blocked
+                    self._remote_switch = None
+                    self._busy = False
+                    return
+            self._start_task(chosen, prompt, remote_switch=switch)
+        except Exception:
+            with self._command_lock:
+                self._last_command = "failed"
+                if self.killswitch is switch:
+                    self.running = False
+                    self.killswitch = None
+                self._remote_switch = None
+                self._busy = False
+
+    def request_pause(self, source: str) -> tuple[bool, str]:
+        with self._command_lock:
+            if self._closing:
+                return False, "unauthorized"
+            if self._estop_latched:
+                return False, "estop_latched"
+            if not self._paused:
+                self._paused = True
+                self._voice_generation += 1
+                self.voice_engine._stop_event.set()
+                self.ui_queue.put(("pause_listening", None))
+            return True, "ok"
 
     def request_resume(self, source: str) -> tuple[bool, str]:
-        if self._closing:
-            return False, "unauthorized"
-        if self._estop_latched:
-            return False, "estop_latched"
-        if self._paused:
-            self._paused = False
-            self.ui_queue.put(("resume_listening", None))
-        return True, "ok"
+        with self._command_lock:
+            if self._closing:
+                return False, "unauthorized"
+            if self._estop_latched:
+                return False, "estop_latched"
+            if self._paused:
+                self._paused = False
+                self.ui_queue.put(("resume_listening", None))
+            return True, "ok"
 
     def _signal_stop(self, source: str) -> None:
-        self._estop_latched = True
-        self._paused = False
-        self._voice_generation += 1
+        with FreefallWindowsApp._command_lock:
+            self._estop_latched = True
+            self._paused = False
+            self._voice_generation += 1
+            remote = getattr(self, "_remote_switch", None)
+            if remote is not None:
+                remote.trigger(source)
+                self._last_command = "cancelled"
         for switch in (self.killswitch, getattr(self, "_bridge_killswitch", None)):
             if switch is not None:
                 switch.trigger(source)
@@ -355,8 +426,9 @@ class FreefallWindowsApp:
 
     def _reset_estop(self) -> None:
         self.reset_btn.pack_forget()
-        self._paused = False
-        self._estop_latched = False
+        with self._command_lock:
+            self._paused = False
+            self._estop_latched = False
         self._set_toast("已解除急停锁存，连续听令保持关闭", OK)
 
     def _stop_remote(self) -> None:
@@ -470,7 +542,11 @@ class FreefallWindowsApp:
                 authorized = True
             if self._closing:
                 return
-            bridge = SimpleNamespace(
+            class DesktopBridge(SimpleNamespace):
+                def submit_command(bridge, text: str, source: str = "remote_ws") -> tuple[bool, str]:
+                    return self.submit_command(text, source)
+
+            bridge = DesktopBridge(
                 get_snapshot=self.get_snapshot, request_pause=self.request_pause,
                 request_resume=self.request_resume, trigger_estop=self.trigger_estop,
             )
@@ -485,6 +561,7 @@ class FreefallWindowsApp:
                 status.configure(fg="red", text="启动失败，请检查本机 IP、8765 端口、TLS 证书和密钥")
                 return
             self.remote_server = server
+            self._ensure_voice_monitor()
             qr.image = image
             qr.configure(image=image)
             policy = server.policy
@@ -1260,10 +1337,28 @@ class FreefallWindowsApp:
 
         self._start_task(chosen, prompt, voice_input)
 
-    def _start_task(self, chosen: str, prompt: str, voice_input: bool = False) -> None:
+    def _start_task(self, chosen: str, prompt: str, voice_input: bool = False, *,
+                    remote_switch: KillSwitch | None = None) -> None:
         self._clear_guide()
         self._cancel_rearm()
-        self.running = True
+        guide = self.guide_mode_var.get()
+        ks = remote_switch or (KillSwitch() if chosen == "screen" or guide else None)
+        with self._command_lock:
+            if remote_switch is not None:
+                # Recheck after UI preparation, before claiming the task slot.
+                if remote_switch is not self._remote_switch:
+                    return
+                blocked = self._remote_blocker(remote_switch)
+                if blocked:
+                    self._last_command = blocked
+                    self._busy = False
+                    self._remote_switch = None
+                    return
+                self._last_command = "running"
+            elif self._estop_latched or (voice_input and self._paused):
+                return
+            self.running = True
+            self.killswitch = ks
         q_suffix = f"(队列+{len(self.task_queue)})" if self.task_queue else ""
         self.send_btn.configure(state="disabled", text=f"执行中{q_suffix}")
         self._toast_until = 0.0
@@ -1271,11 +1366,8 @@ class FreefallWindowsApp:
         stamp = time.strftime("%H:%M:%S")
         self._append_log(f"[{stamp}] >>> [{chosen}] {prompt}\n", "accent")
 
-        guide = self.guide_mode_var.get()
         guide_generation = self._guide_generation
         live = self.screen_live_var.get() and not guide
-        ks = KillSwitch() if chosen == "screen" or guide else None
-        self.killswitch = ks
         generation = self._voice_generation
         try:
             rx = float(self.root.winfo_rootx())
@@ -1293,6 +1385,8 @@ class FreefallWindowsApp:
 
         def _worker() -> None:
             try:
+                if remote_switch is not None and remote_switch.stopped:
+                    raise InterruptedError("remote command cancelled")
                 res = self.controller.dispatch(
                     chosen,
                     prompt,
@@ -1346,7 +1440,9 @@ class FreefallWindowsApp:
                     latest_interim = (str(payload[0]), bool(payload[1]), float(payload[2]))
                     continue
                 payload = item[1] if len(item) >= 2 else None
-                if kind == "guide_show":
+                if kind == "remote_command":
+                    self._run_remote_command(*payload)
+                elif kind == "guide_show":
                     if len(item) == 2 or item[2] == self._guide_generation:
                         try:
                             self.guide_overlay.show(payload)
@@ -1429,7 +1525,7 @@ class FreefallWindowsApp:
         # Read key state without consuming Esc or replacing the double-Esc hook.
         if self.guide_overlay.visible and sys.platform == "win32" and ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000:
             self._clear_guide()
-        if (self._voice_monitor is not None and not self._voice_listening
+        if (self._voice_monitor is not None and self.remote_server is None and not self._voice_listening
                 and not self.running and not self.continuous_voice_var.get()
                 and not self.controller.memory.snapshot()):
             monitor, self._voice_monitor = self._voice_monitor, None
@@ -1484,9 +1580,14 @@ class FreefallWindowsApp:
     def _on_done(self, res: AgentResult) -> None:
         if self.controller.memory.snapshot():
             self._ensure_voice_monitor()
-        was_stopped = bool(self.killswitch is not None and self.killswitch.stopped)
-        self.running = False
-        self.killswitch = None
+        with self._command_lock:
+            was_stopped = bool(self.killswitch is not None and self.killswitch.stopped)
+            if self.killswitch is not None and self.killswitch is self._remote_switch:
+                self._last_command = "cancelled" if was_stopped else "completed" if res.ok else "failed"
+                self._remote_switch = None
+                self._busy = False
+            self.running = False
+            self.killswitch = None
         self.send_btn.configure(state="normal", text="▶ 执行")
         voice_metrics = self._last_voice_metrics
         self._last_voice_metrics = None

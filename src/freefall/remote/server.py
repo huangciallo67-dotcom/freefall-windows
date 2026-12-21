@@ -22,7 +22,8 @@ from uvicorn.protocols.websockets.websockets_sansio_impl import WebSocketsSansIO
 from .auth import AuthManager
 from .network import classify_bind_host, validate_bind_policy
 from .protocol import (ALLOWED_OPS, MAX_STOP_FRAME_BYTES, MAX_WS_FRAME_BYTES,
-                       PROTOCOL_VERSION, RemoteStateSnapshot, make_ack, parse_client_frame)
+                       PROTOCOL_VERSION, RemoteStateSnapshot, make_ack, parse_client_frame,
+                       valid_command)
 from .ui_assets import build_remote_ui_html
 
 
@@ -36,6 +37,7 @@ class RemoteConfig:
 
 
 class RemoteBridge(Protocol):
+    def submit_command(self, text: str, source: str = "remote_ws") -> tuple[bool, str]: ...
     def get_snapshot(self) -> RemoteStateSnapshot: ...
     def request_pause(self, source: str) -> tuple[bool, str]: ...
 
@@ -146,7 +148,7 @@ class RemoteServer:
         self.auth = auth if auth is not None else AuthManager()
         self.bound_origin = ""
         self._thread = self._loop = self._server = None
-        self._active = set()
+        self._active = {}
         self.max_stop_connections = max_stop_connections
         self._stop_connections = 0
         self._closing = threading.Event()
@@ -174,7 +176,7 @@ class RemoteServer:
                 http=_LocalHTTP,
                 ws_max_size=MAX_WS_FRAME_BYTES, ws_per_message_deflate=False,
                 ssl_certfile=cfg.cert_path or None, ssl_keyfile=cfg.key_path or None,
-                ssl_keyfile_password="", timeout_graceful_shutdown=0.4,
+                ssl_keyfile_password="", timeout_graceful_shutdown=1.5,
             ))
             self._server.ready = threading.Event()
             self._closing.clear()
@@ -194,6 +196,7 @@ class RemoteServer:
         loop = self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         self._worker = _BridgeWorker(loop)
+        self._commands = deque()
         try:
             loop.run_until_complete(self._server.serve(sockets=[sock]))
         except (Exception, SystemExit):
@@ -212,8 +215,11 @@ class RemoteServer:
 
     async def _shutdown(self):
         try:
-            await asyncio.gather(*(ws.close(1001) for ws in tuple(self._active)),
-                                 return_exceptions=True)
+            active = self._active.copy()
+            await asyncio.gather(*(ws.close(1001) for ws in active), return_exceptions=True)
+            # A handler waiting on the desktop won't read the disconnect.
+            for task in active.values():
+                task.cancel()
         finally:
             self._server.should_exit = True
 
@@ -269,7 +275,7 @@ class RemoteServer:
                 or ws.scope["query_string"]):
             await ws.close(1008)
             return
-        self._active.add(ws)
+        self._active[ws] = asyncio.current_task()
         if emergency:
             self._stop_connections += 1
         try:
@@ -280,7 +286,7 @@ class RemoteServer:
         except Exception:
             logging.getLogger(__name__).warning("Remote connection aborted")
         finally:
-            self._active.discard(ws)
+            self._active.pop(ws, None)
             if emergency:
                 self._stop_connections -= 1
             with contextlib.suppress(RuntimeError, OSError, WebSocketDisconnect):
@@ -309,8 +315,8 @@ class RemoteServer:
             op = frame["op"]
             req_id = frame.get("req_id")
 
-            async def reply(code="ok", data=None, message=""):
-                await ws.send_json(make_ack(op, code == "ok", req_id=req_id, code=code,
+            async def reply(code="ok", data=None, message="", *, op=op):
+                await ws.send_json(make_ack(op=op, ok=code == "ok", req_id=req_id, code=code,
                                             message=message, data=data))
 
             if emergency:
@@ -335,8 +341,8 @@ class RemoteServer:
                     return
                 recent.append(now)
 
-            if op not in ALLOWED_OPS or "text" in frame or "command" in frame:
-                await reply("unsupported", message="Text commands are not supported in v3.5.")
+            if op not in ALLOWED_OPS or (op != "command" and "text" in frame) or "command" in frame:
+                await reply("unsupported")
                 if token is None:
                     return
                 continue
@@ -361,6 +367,23 @@ class RemoteServer:
             elif op == "ping":
                 await reply()
                 continue
+            elif op == "command":
+                text = frame.get("text")
+                if not valid_command(text):
+                    await reply("invalid_command", op="command")
+                    continue
+                # Shared across sessions so reconnects cannot reset the budget.
+                while self._commands and self._commands[0] <= now - 1:
+                    self._commands.popleft()
+                if self._worker.lock.locked():
+                    await reply("busy", op="command")
+                elif len(self._commands) >= 5:
+                    await reply("rate_limited", op="command")
+                else:
+                    self._commands.append(now)
+                    ok, code = await self._worker.call(self._command, token, text.strip())
+                    await reply("ok" if ok else code, op="command")
+                continue
             elif op == "stop":
                 snap = self.bridge.trigger_estop("remote_ws")
                 await reply(data={"estop_latched": snap.estop_latched, "snapshot": asdict(snap)})
@@ -375,6 +398,11 @@ class RemoteServer:
                     continue
             data["snapshot"] = asdict(await self._worker.call(self.bridge.get_snapshot))
             await reply(data=data)
+
+    def _command(self, token, text):
+        if self._closing.is_set() or not self.auth.verify_session_token(token):
+            return False, "unauthorized"
+        return self.bridge.submit_command(text, "remote_ws")
 
     def _control(self, op, token):
         if self._closing.is_set() or not self.auth.verify_session_token(token):

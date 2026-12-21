@@ -189,6 +189,7 @@ def test_private_lan_requires_fresh_confirmation(app, monkeypatch, remote_factor
     from PIL import ImageTk
 
     app.cfg = Config(remote_mode="off")
+    app._ensure_voice_monitor = Mock()
     save = Mock()
     monkeypatch.setattr(win_app, "save_user_config", save)
     app.messagebox.askyesno.side_effect = [False, True, False]
@@ -216,6 +217,9 @@ def test_private_lan_requires_fresh_confirmation(app, monkeypatch, remote_factor
         "get_snapshot", "request_pause", "request_resume", "trigger_estop"
     }
     render.assert_called_once_with(origin, box_size=6)
+    app.killswitch = None
+    assert factory.call_args.args[1].submit_command("hello") == (True, "ok")
+    assert app.ui_queue.get_nowait()[0] == "remote_command"
     app.tk.Button.call_args_list[2].kwargs["command"]()
     server.stop.assert_called_once_with(timeout_s=1.5)
     toggle()
@@ -251,3 +255,43 @@ def test_remote_rejects_incomplete_tls(app, remote_factory, tls):
     app._open_remote(auto=True, allow_insecure=True)
     remote_factory.assert_not_called()
     assert "成对提供" in app.tk.Label.return_value.configure.call_args.kwargs["text"]
+
+
+def test_command_gates(app):
+    assert app.submit_command("go") == (False, "busy")
+    app.killswitch = None
+    for text in (" ", "x"*121, "x\r"):
+        assert app.submit_command(text) == (False, "invalid_command")
+    app._paused = True
+    assert app.submit_command("go") == (False, "paused")
+    app._closing = True
+    assert app.submit_command("go") == (False, "estop_latched")
+
+
+@pytest.mark.parametrize("escape", [True, False])
+@pytest.mark.parametrize("queued", [True, False])
+def test_remote_command_cancel(app, escape, queued):
+    app.killswitch = None
+    app._ensure_voice_monitor = Mock()
+    app.target_var = Mock()
+    app.target_var.get.return_value = "screen"
+    assert app.submit_command(" token=secret ") == (True, "ok")
+    assert app.get_snapshot().last_command == "queued"
+    assert app.submit_command("go") == (False, "busy")
+    app._start_task.assert_not_called()
+    kind, payload = app.ui_queue.get_nowait()
+    assert kind == "remote_command"
+    if not queued:
+        app._run_remote_command(*payload)
+        app._start_task.assert_called_once_with("screen", "token=secret", remote_switch=payload[1])
+    if escape:
+        app._on_voice_escape()
+    else:
+        app.trigger_estop("remote_ws_stop")
+    assert payload[1].stopped
+    assert app.get_snapshot().last_command == "cancelled"
+    assert app.submit_command("go") == (False, "estop_latched")
+    if queued:
+        app._reset_estop()
+        app._run_remote_command(*payload)
+        app._start_task.assert_not_called()

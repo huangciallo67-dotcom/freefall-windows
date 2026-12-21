@@ -1,13 +1,21 @@
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 
 PROTOCOL_VERSION = "1"
 MAX_WS_FRAME_BYTES = 4096
 MAX_STOP_FRAME_BYTES = 1024
-ALLOWED_OPS = frozenset({"pair", "auth", "ping", "status", "pause", "resume", "stop"})
+ALLOWED_OPS = frozenset({"pair", "auth", "ping", "status", "pause", "resume", "stop", "command"})
 ERROR_CODES = frozenset({"ok", "unsupported", "unauthorized", "invalid_code", "rate_limited",
-                         "estop_latched", "bad_frame", "origin_denied", "auth_timeout"})
+                         "estop_latched", "bad_frame", "origin_denied", "auth_timeout",
+                         "invalid_command", "paused", "busy"})
+
+
+def valid_command(text: object) -> bool:
+    return (isinstance(text, str)
+            and not any(unicodedata.category(c) in {"Cc", "Cs"} for c in text)
+            and 1 <= len(text.strip()) <= 120)
 
 
 @dataclass(frozen=True)
@@ -20,6 +28,7 @@ class RemoteStateSnapshot:
     tls_enabled: bool
     transport_mode: str
     ts_ms: int
+    last_command: str = ""
 
 
 def _unique_fields(pairs):
