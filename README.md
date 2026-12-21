@@ -30,6 +30,14 @@
 
 > 📖 **[使用说明 / User Guide](docs/使用说明.md)** · ⬇️ **[下载 v3.4.1 安装包 / Download](https://github.com/huangciallo67-dotcom/freefall-windows/releases/tag/v3.4.1)**
 
+> **Windows SmartScreen 提示**：本项目为个人免费开源软件，安装包暂未购买商业代码签名证书，首次运行 `FreefallWindows-Setup-*.exe` 可能触发 Windows SmartScreen 蓝框拦截。建议先在 PowerShell 中校验哈希，并与随 Release 附带的 `.sha256` 文件核对一致：
+>
+> ```powershell
+> Get-FileHash .\FreefallWindows-Setup-3.4.1.exe -Algorithm SHA256
+> ```
+>
+> 核对一致后，点击「更多信息 → 仍要运行」继续安装。
+
 ## 项目简介
 
 **Freefall Windows Edition** 是基于 [`walidboulanouar/freefall`](https://github.com/walidboulanouar/freefall) 深度改造的 **Windows 桌面端毫秒级语音控屏与多端 AI 调度工具**。
@@ -283,7 +291,8 @@ $core = @(
 
 ## 安全与隐私说明
 
-- **离线本地优先**：语音识别（SenseVoice）、文字定位（WinRT OCR / RapidOCR）与快捷方式索引均 **100% 本地运行**。
+- **默认纯本地运行**：默认使用本地离线语音识别与本地 VAD（`sherpa-onnx` + `Silero VAD`），文字定位（WinRT OCR / RapidOCR）与快捷方式索引也在本机完成，音频全程在本机处理，不上传任何服务器。
+- **云端 STT 默认关闭（按需可选）**：仅在用户主动开启云端识别并填入个人 API Key 后，录音片段才会发送至用户选定的第三方服务商接口；关闭后立即恢复纯本地模式。
 - **凭据隔离**：API Key 仅从环境变量或用户本地配置读取，不写入仓库；运行日志（`runs/`）、`.env` 与缓存均已加入 `.gitignore`。
 - **网络建议**：若同时游玩国内游戏并使用海外 AI 服务，建议在代理软件中使用 **「系统代理 + 规则模式（关闭 TUN）」**，兼顾游戏直连、DeepSeek 直连与 Codex 访问。
 
@@ -294,3 +303,12 @@ $core = @(
 - 基于 [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall) 开发，衷心感谢原作者的开源贡献。
 - 离线语音与 OCR 能力得益于 [k2-fsa/sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)（SenseVoiceSmall）与 [RapidOCR](https://github.com/RapidAI/RapidOCR)（PaddleOCR PP-OCRv4）。
 - 遵循 [MIT License](LICENSE) 开源协议。
+
+| 项目 | 用途 | 协议 | 官方仓库 |
+| :--- | :--- | :--- | :--- |
+| `sherpa-onnx` | 本地离线语音识别推理框架 | Apache-2.0 | https://github.com/k2-fsa/sherpa-onnx |
+| `Silero VAD` | 内置本地语音活动检测模型 | MIT | https://github.com/snakers4/silero-vad |
+| `SenseVoice` | 本地多语种语音识别模型 | 源码 MIT；模型权重遵循 [FunASR Model Open Source License](https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE) | https://github.com/FunAudioLLM/SenseVoice |
+| `Paraformer` | 本地中文语音识别模型 | 工具链源码 MIT；模型权重遵循 [FunASR Model Open Source License](https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE) | https://github.com/modelscope/FunASR |
+
+第三方模型权重的具体使用与分发条款均以各项目官方模型卡及协议文件为准。
