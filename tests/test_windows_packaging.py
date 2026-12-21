@@ -96,6 +96,7 @@ def test_default_source_urls(filename):
     repo = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
     suffix = f"/{filename}" if filename else ""
     assert dl.resolve_model_sources(filename) == [
+        dl.ModelSource("modelscope", f"https://www.modelscope.cn/models/Soyo1314/freefall-sensevoice-int8/resolve/master{suffix}"),
         dl.ModelSource("hf-mirror", f"https://hf-mirror.com/csukuangfj/{repo}/resolve/main{suffix}"),
         dl.ModelSource("huggingface", f"https://huggingface.co/csukuangfj/{repo}/resolve/main{suffix}"),
         dl.ModelSource("github-release",
@@ -110,21 +111,22 @@ def test_sources(monkeypatch):
     sources = dl.resolve_model_sources("tokens.txt")
     assert sources[0].url == "https://custom/tokens.txt"
     assert sources[1].is_archive and sources[1].url == "http://127.0.0.1/a.zip"
-    assert [s.name for s in sources[2:]] == ["hf-mirror", "huggingface", "github-release"]
+    assert [s.name for s in sources[2:]] == ["modelscope", "hf-mirror", "huggingface", "github-release"]
     assert sources[-1].is_archive and sources[-1].url.endswith(".tar.bz2")
     monkeypatch.setenv("FREEFALL_ALLOW_CLEARTEXT_MODEL_URL", "1")
     assert dl.resolve_model_sources()[0].url == "http://bad.test"
 
 
-def response(data):
+def response(data, status=200):
     stream = io.BytesIO(data)
+    stream.status = status
     stream.headers = {"Content-Length": str(len(data))}
     return stream
 
 
 def ensure(root, handler, **kwargs):
     opener = Mock()
-    opener.open.side_effect = handler
+    opener.open.side_effect = lambda request, timeout: handler(request.full_url, timeout)
     result = dl.ensure_sensevoice_model(root, opener=opener, expected_hashes=HASHES, **kwargs)
     assert not list(root.glob("*.part*"))
     return result
@@ -135,6 +137,8 @@ def test_retry(tmp_path, problem):
     events = []
 
     def handler(url, timeout):
+        if "modelscope" in url:
+            raise TimeoutError
         if "hf-mirror" in url:
             if problem == "503":
                 raise HTTPError(url, 503, "busy", {}, None)
@@ -148,7 +152,7 @@ def test_retry(tmp_path, problem):
 
     result = ensure(tmp_path, handler, on_progress=events.append)
     assert result.ok and result.downloaded and result.source == "huggingface"
-    assert result.attempts == ("hf-mirror", "huggingface")
+    assert result.attempts == ("modelscope", "hf-mirror", "huggingface")
     assert dl.verify_model_dir(tmp_path, expected_hashes=HASHES, check_hashes=True)
     assert json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))["sha256"] == HASHES
     values = [e.percent for e in events if e.source == "huggingface" and
@@ -170,9 +174,88 @@ def test_failed_clean(tmp_path, problem):
     result = ensure(tmp_path, handler, on_progress=events.append,
                     cancelled=lambda: problem == "cancel" and bool(events))
     assert not result.ok and result.error and not list(tmp_path.iterdir())
-    assert len(result.attempts) == (1 if problem == "cancel" else 3)
+    assert len(result.attempts) == (1 if problem == "cancel" else 4)
     if problem == "wrong":
         assert "SHA256" in result.error
+
+
+@pytest.mark.parametrize("status", [206, 200, 416])
+def test_resume_and_install(tmp_path, monkeypatch, status):
+    name = "model.int8.onnx"
+    data = FILES[name]
+    part = tmp_path / (name + ".part")
+    part.write_bytes(data[:123] if status == 206 else b"z" * 123)
+    calls = []
+
+    def handler(request, timeout):
+        calls.append(request.get_header("Range"))
+        assert request.get_header("User-agent") and timeout == 5
+        assert not (tmp_path / name).exists()
+        if request.full_url.endswith("tokens.txt"):
+            assert part.read_bytes() == data
+            return response(FILES["tokens.txt"])
+        if len(calls) == 1:
+            if status == 416:
+                raise HTTPError(request.full_url, 416, "range", {}, None)
+            if status == 206:
+                return response(data[123:], 206)
+        else:
+            assert not part.exists()
+        return response(data)
+
+    replace = Mock(wraps=dl.os.replace)
+    monkeypatch.setattr(dl.os, "replace", replace)
+    result = dl.ensure_sensevoice_model(tmp_path, opener=Mock(open=handler),
+                                       expected_hashes=HASHES, timeout_s=5)
+    assert result.ok and result.attempts == ("modelscope",)
+    assert calls == ["bytes=123-"] + [None] * (2 if status == 416 else 1)
+    replace.assert_any_call(part, tmp_path / name)
+    assert result.model_path.read_bytes() == data and not part.exists()
+
+
+def test_repeated_416_falls_back(tmp_path):
+    (tmp_path / "model.int8.onnx.part").write_bytes(b"old")
+    ranges = []
+
+    def handler(request, timeout):
+        if request.host == "www.modelscope.cn":
+            ranges.append(request.get_header("Range"))
+            if len(ranges) > 2:
+                pytest.fail("unbounded 416 retry")
+            raise HTTPError(request.full_url, 416, "range", {}, None)
+        return response(FILES[request.full_url.split("/")[-1]])
+
+    result = dl.ensure_sensevoice_model(tmp_path, opener=Mock(open=handler), expected_hashes=HASHES)
+    assert result.ok and result.source == "hf-mirror"
+    assert ranges == ["bytes=3-", None]
+
+
+def test_resume_redirect_headers():
+    request = dl.urllib.request.Request(dl.resolve_model_sources("model.int8.onnx")[0].url,
+                                       headers={"Range": "bytes=42-", "User-Agent": "Freefall"})
+    redirected = dl._Redirect().redirect_request(request, None, 302, "", {}, "https://cdn.test/model")
+    assert redirected.get_header("Range") == "bytes=42-"
+    assert redirected.get_header("User-agent") == "Freefall"
+
+
+def test_read_timeout_resumes_on_next_source(tmp_path):
+    data = FILES["model.int8.onnx"]
+    calls = []
+
+    def handler(request, timeout):
+        calls.append((request.host, request.get_header("Range")))
+        if len(calls) == 1:
+            stream = response(data)
+            stream.read = Mock(side_effect=[data[:42], TimeoutError()])
+            return stream
+        if request.full_url.endswith("tokens.txt"):
+            return response(FILES["tokens.txt"])
+        return response(data[42:], 206)
+
+    result = dl.ensure_sensevoice_model(tmp_path, opener=Mock(open=handler), expected_hashes=HASHES)
+    assert result.ok and result.source == "hf-mirror"
+    assert calls == [("www.modelscope.cn", None), ("hf-mirror.com", "bytes=42-"),
+                     ("hf-mirror.com", None)]
 
 
 def archive_bytes(issue):

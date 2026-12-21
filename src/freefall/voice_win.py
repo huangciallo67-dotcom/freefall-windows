@@ -1074,18 +1074,22 @@ class LocalVoiceEngine:
         if self._stt_router is not None:
             self._stt_router.close()
 
-    def backend_name(self) -> str:
-        if find_sensevoice_files(self.model_dir) is not None:
-            try:
-                import sherpa_onnx  # noqa: F401
-                import sounddevice  # noqa: F401
+    @property
+    def fallback_reason(self) -> str | None:
+        return self._load_error
 
-                return "sensevoice-local"
-            except Exception:
-                pass
-        if sys.platform == "win32":
-            return "windows-sapi"
-        return "unavailable"
+    def backend_name(self) -> str:
+        # Report the loaded recognizer, never infer readiness from files alone.
+        if self._recognizer is not None and not self._load_error:
+            return "sensevoice-local"
+        return "windows-sapi" if sys.platform == "win32" else "unavailable"
+
+    def model_failed(self, reason: str) -> None:
+        with self._lock:
+            self._load_error = reason or "本地模型下载或校验失败"
+
+    def activate_model(self, directory: Path) -> bool:
+        return self._get_recognizer(reload_from=directory) is not None
 
     def warm_up(self) -> bool:
         """Load the SenseVoice ONNX recognizer into RAM once so recognition takes ~0.12s."""
@@ -1094,8 +1098,15 @@ class LocalVoiceEngine:
         except Exception:
             return False
 
-    def _get_recognizer(self):
+    def _get_recognizer(self, *, reload_from: Path | None = None):
         with self._lock:
+            if reload_from is not None:
+                self.model_dir = reload_from
+                self._recognizer = None
+                self._load_error = None
+            elif self._load_error:
+                # Stay on SAPI until the recovery worker verifies the files.
+                return None
             language = self.config.asr_language
             if self._recognizer is not None and self._recognizer_language in (None, language):
                 return self._recognizer
@@ -1121,7 +1132,7 @@ class LocalVoiceEngine:
                 self._load_error = None
                 return self._recognizer
             except Exception as exc:
-                self._load_error = str(exc)
+                self._load_error = str(exc) or type(exc).__name__
                 return None
 
     def _get_stt_router(self) -> STTEngineRouter:

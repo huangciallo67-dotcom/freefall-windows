@@ -10,6 +10,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import urllib.error
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -126,6 +127,7 @@ def resolve_model_sources(filename: str | None = None) -> list[ModelSource]:
         archive = urlsplit(url).path.lower().endswith((".tar.bz2", ".tar.gz", ".tar.xz", ".zip"))
         sources.append(ModelSource(f"env-{i+1}", url if archive else url + suffix, archive))
     return sources + [
+        ModelSource("modelscope", f"https://www.modelscope.cn/models/Soyo1314/freefall-sensevoice-int8/resolve/master{suffix}"),
         ModelSource("hf-mirror", f"https://hf-mirror.com/csukuangfj/{_REPO}/resolve/main{suffix}"),
         ModelSource("huggingface", f"https://huggingface.co/csukuangfj/{_REPO}/resolve/main{suffix}"),
         ModelSource("github-release", f"https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{_REPO}.tar.bz2", True),
@@ -234,12 +236,12 @@ def _extract(archive, parts, copy, check):
 
 
 def ensure_sensevoice_model(model_dir=None, *, on_progress=None, cancelled=None, opener=None,
-                            auto_download=True, expected_hashes=SENSEVOICE_FILES,
-                            timeout_s=30.0) -> ModelEnsureResult:
+                            auto_download=True, verify_existing=False, expected_hashes=SENSEVOICE_FILES,
+                            timeout_s=10.0) -> ModelEnsureResult:
     root = Path(model_dir) if model_dir is not None else sensevoice_model_dir()
     candidates = [root] if model_dir is not None else [root, legacy_sensevoice_model_dir()]
     for candidate in candidates:
-        if verify_model_dir(candidate, expected_hashes=expected_hashes):
+        if verify_model_dir(candidate, expected_hashes=expected_hashes, check_hashes=verify_existing):
             return ModelEnsureResult(True, candidate, candidate / "model.int8.onnx", candidate / "tokens.txt")
     if not auto_download or os.getenv("FREEFALL_NO_MODEL_DOWNLOAD") == "1":
         return ModelEnsureResult(False, root, error="Model download disabled")
@@ -253,19 +255,20 @@ def ensure_sensevoice_model(model_dir=None, *, on_progress=None, cancelled=None,
             percent = 100.0 if stage == "done" else min(100.0, count * 100 / total) if total else 0.0
             on_progress(DownloadProgress(name, count, total, percent, source.name, stage))
 
-    def copy(stream, name, total, stage):
+    def copy(stream, name, total, stage, offset=0):
         path = archive if name == "archive" else parts[name]
-        digest = hashlib.sha256()
-        count = 0
+        digest = hashlib.sha256() if not offset and name != "archive" else None
+        count = offset
         last = -1
-        with path.open("xb") as out:
+        with path.open("ab" if offset else "xb") as out:
             while True:
                 check()
                 block = stream.read(_CHUNK)
                 if not block:
                     break
                 count += len(block)
-                digest.update(block)
+                if digest is not None:
+                    digest.update(block)
                 out.write(block)
                 tick = count * 100 // total if total else count // (1024 * 1024)
                 if tick != last:
@@ -276,23 +279,58 @@ def ensure_sensevoice_model(model_dir=None, *, on_progress=None, cancelled=None,
             raise ValueError(f"Truncated {name}")
         if name != "archive":
             report("verifying", name, count, total)
-            if digest.hexdigest() != expected_hashes[name]:
+            actual = digest.hexdigest() if digest is not None else compute_file_sha256(path)
+            if actual != expected_hashes[name]:
+                path.unlink(missing_ok=True)
                 raise ValueError(f"SHA256 mismatch: {name}")
 
     def fetch(url, name):
-        check()
-        with opener.open(url, timeout=timeout_s) as response:
-            total = int(response.headers.get("Content-Length") or 0)
-            copy(response, name, total, "downloading")
+        path = archive if name == "archive" else parts[name]
+        offset = 0
+        if path.exists():
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("Unsafe model partial file")
+            offset = info.st_size
+        while True:
+            check()
+            request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 Freefall/3.6"})
+            if offset:
+                request.add_header("Range", f"bytes={offset}-")
+            try:
+                # urllib applies this socket timeout to connection and subsequent reads.
+                response = opener.open(request, timeout=timeout_s)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 416:
+                    raise
+                response = exc
+            with response:
+                status = response.status
+                if status == 416 and offset:
+                    path.unlink(missing_ok=True)
+                    offset = 0
+                    continue
+                if status == 200:
+                    offset = 0
+                    if name != "archive":
+                        path.unlink(missing_ok=True)
+                elif status != 206 or not offset:
+                    raise ValueError(f"Unexpected HTTP status {status}")
+                length = int(response.headers.get("Content-Length") or 0)
+                copy(response, name, offset + length if length else 0, "downloading", offset)
+                return
 
     attempts = []
     errors = []
     suffix = f".part.{os.getpid()}.{threading.get_ident()}"
-    parts = {name: root / (name + suffix) for name in expected_hashes}
+    partials = {name: root / (name + ".part") for name in expected_hashes}
+    extracted = {name: root / (name + suffix) for name in expected_hashes}
+    verified = set()
     archive = root / ("archive" + suffix)
     manifest = root / ("manifest.json" + suffix)
     opener = opener or urllib.request.build_opener(_Redirect())
     for source in resolve_model_sources():
+        parts = extracted if source.is_archive else partials
         attempts.append(source.name)
         try:
             check()
@@ -302,7 +340,9 @@ def ensure_sensevoice_model(model_dir=None, *, on_progress=None, cancelled=None,
                 _extract(archive, parts, copy, check)
             else:
                 for name in parts:
-                    fetch(f"{source.url}/{name}", name)
+                    if name not in verified:
+                        fetch(f"{source.url}/{name}", name)
+                        verified.add(name)
             manifest.write_text(json.dumps({"source": source.name, "sha256": expected_hashes},
                                            indent=2), encoding="utf-8")
             check()
@@ -317,19 +357,27 @@ def ensure_sensevoice_model(model_dir=None, *, on_progress=None, cancelled=None,
                 os.replace(manifest, root / "manifest.json")
             except Exception:
                 for dest in installed:
+                    if not source.is_archive:
+                        verified.discard(dest.name)
                     dest.unlink(missing_ok=True)
                 (root / "manifest.json").unlink(missing_ok=True)
                 raise
+            for path in partials.values():
+                path.unlink(missing_ok=True)
             report("done")
             return ModelEnsureResult(True, root, root / "model.int8.onnx", root / "tokens.txt",
                                      True, source.name, attempts=tuple(attempts))
         except _Cancelled:
+            for path in partials.values():
+                path.unlink(missing_ok=True)
             errors.append("cancelled")
             break
         except Exception as exc:
             errors.append(f"{source.name}: {exc}")
             report("error")
         finally:
-            for path in (*parts.values(), archive, manifest):
+            for path in (*extracted.values(), archive, manifest):
                 path.unlink(missing_ok=True)
+    for name in verified:
+        partials[name].unlink(missing_ok=True)
     return ModelEnsureResult(False, root, error="; ".join(errors), attempts=tuple(attempts))

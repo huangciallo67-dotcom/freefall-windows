@@ -46,7 +46,6 @@ from .voice_win import (
     get_voice_engine,
     is_filler_noise,
     is_stop_voice_command,
-    warm_up_voice,
 )
 
 class _TaskResult(AgentResult):
@@ -131,6 +130,62 @@ class _GlobalHotkeyListener:
             except Exception:
                 pass
             self._tid = None
+
+
+class _VoiceTray:
+    """Tk dispatches native window messages on its own UI thread."""
+
+    def __init__(self, root, popup):
+        import win32con
+        import win32gui as gui
+
+        self.gui = gui
+        self.root = root
+        self.popup = popup
+        self.message = win32con.WM_APP + 1
+        wc = gui.WNDCLASS()
+        wc.hInstance = gui.GetModuleHandle(None)
+        wc.lpszClassName = f"FreefallVoice{id(self)}"
+        wc.lpfnWndProc = {self.message: self._event}
+        self.wc = wc
+        atom = gui.RegisterClass(wc)
+        self.hwnd = gui.CreateWindow(atom, "", 0, 0, 0, 0, 0, 0, 0, wc.hInstance, None)
+        self.icon = gui.LoadIcon(0, win32con.IDI_APPLICATION)
+        try:
+            self.update("正在加载语音模型", add=True)
+        except Exception:
+            self.close()
+            raise
+
+    def _event(self, hwnd, message, wparam, lparam):
+        import win32con
+
+        if lparam == win32con.WM_RBUTTONUP:
+            self.root.after_idle(self.popup, *self.gui.GetCursorPos())
+        return 0
+
+    def update(self, status, hint="", *, add=False):
+        gui = self.gui
+        flags = gui.NIF_ICON | gui.NIF_MESSAGE | gui.NIF_TIP
+        extra = ()
+        if hint:
+            flags |= gui.NIF_INFO
+            extra = (hint, 10000, "Freefall · 备用语音精度较低", gui.NIIF_WARNING)
+        data = (self.hwnd, 1, flags, self.message, self.icon, "Freefall · " + status[:50], *extra)
+        try:
+            gui.Shell_NotifyIcon(gui.NIM_ADD if add else gui.NIM_MODIFY, data)
+        except gui.error:
+            if add:
+                raise  # Explorer may be unavailable. Capsule controls remain usable.
+
+    def close(self):
+        gui = self.gui
+        try:
+            gui.Shell_NotifyIcon(gui.NIM_DELETE, (self.hwnd, 1))
+        except gui.error:
+            pass
+        gui.DestroyWindow(self.hwnd)
+        gui.UnregisterClass(self.wc.lpszClassName, self.wc.hInstance)
 
 
 class FreefallWindowsApp:
@@ -252,41 +307,17 @@ class FreefallWindowsApp:
 
         self._closing = False
 
-        def _warm_voice() -> None:
-            from .model_downloader import ensure_sensevoice_model
-            from .voice_win import find_sensevoice_files
-
-            files = find_sensevoice_files()
-            failure = None
-            if files:
-                self.voice_engine.model_dir = files[0].parent
-            elif os.environ.get("FREEFALL_NO_MODEL_DOWNLOAD") != "1":
-                try:
-                    result = ensure_sensevoice_model(
-                        on_progress=lambda p: self.ui_queue.put(("model_progress", p)),
-                        cancelled=lambda: self._closing,
-                    )
-                    if result.ok:
-                        self.voice_engine.model_dir = result.model_dir
-                    else:
-                        failure = result.error
-                except OSError as exc:
-                    failure = str(exc)
-            if self._closing:
-                return
-            ok = warm_up_voice()
-            backend = self.voice_engine.backend_name()
-            if ok and backend == "sensevoice-local" and not self._closing:
-                try:
-                    self.voice_engine.ensure_warm_mic(cancelled=lambda: self._closing)
-                except Exception:
-                    pass
-            self.ui_queue.put(("voice_ready", (ok, backend)))
-            if failure:
-                self.ui_queue.put(("model_failed", failure))
-
-        # Audio drivers may block indefinitely during device initialization.
-        threading.Thread(target=_warm_voice, name="freefall-voice-warmup", daemon=True).start()
+        self._model_lock = threading.Lock()
+        self._model_warning = None
+        self._fallback_notified = False
+        self._tray = None
+        self.root.bind("<Button-3>", lambda e: self._model_menu(e.x_root, e.y_root), add="+")
+        if sys.platform == "win32":
+            try:
+                self._tray = _VoiceTray(self.root, self._model_menu)
+            except Exception as exc:
+                self._append_log(f"托盘不可用：{exc}\n", "warn")
+        self._prepare_model(startup=True)
 
         self.hotkey = _GlobalHotkeyListener(lambda: self.ui_queue.put(("hotkey_voice", None)))
         self._voice_monitor = None
@@ -304,6 +335,94 @@ class FreefallWindowsApp:
 
         if remote in ("lan", "tailscale"):
             self.root.after_idle(lambda: self._open_remote(auto=True, allow_insecure=remote_allow_insecure_lan))
+
+    def _model_menu(self, x, y):
+        if getattr(self, "_voice_menu", None):
+            self._voice_menu.destroy()
+        menu = self._voice_menu = self.tk.Menu(self.root, tearoff=False)
+        busy = self._model_lock.locked()
+        if self._model_warning:
+            menu.add_command(label=f"备用语音精度较低 · {self._model_warning[:64]}", state="disabled")
+        menu.add_command(label="正在下载本地模型…" if busy else "重试下载本地语音模型",
+                         state="disabled" if busy else "normal", command=self._prepare_model)
+        menu.add_command(label="打开模型目录", command=self._open_model_dir)
+        try:
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
+    def _open_model_dir(self):
+        from .model_downloader import sensevoice_model_dir
+
+        try:
+            directory = sensevoice_model_dir()
+            directory.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(directory))
+        except OSError as exc:
+            self._set_toast(f"打开模型目录失败：{exc}", WARN)
+
+    def _prepare_model(self, *, startup=False):
+        if self._closing or not self._model_lock.acquire(blocking=False):
+            return
+        if not startup:
+            self.ui_queue.put(("model_retry", None))
+        threading.Thread(target=self._load_model, args=(startup,),
+                         name="freefall-voice-warmup", daemon=True).start()
+
+    def _load_model(self, startup):
+        from .model_downloader import ensure_sensevoice_model
+        from .voice_win import find_sensevoice_files
+
+        engine = self.voice_engine
+        try:
+            # Retain support for custom model.onnx installations on startup.
+            files = find_sensevoice_files() if startup else None
+            if files and files[0].name == "model.onnx":
+                directory = files[0].parent
+            else:
+                result = ensure_sensevoice_model(
+                    verify_existing=True,
+                    on_progress=lambda p: self.ui_queue.put(("model_progress", p)),
+                    cancelled=lambda: self._closing,
+                )
+                if not result.ok:
+                    engine.model_failed(result.error)
+                    return
+                directory = result.model_dir
+            if not self._closing:
+                engine.activate_model(directory)
+        except Exception as exc:
+            engine.model_failed(str(exc) or type(exc).__name__)
+        finally:
+            self.ui_queue.put(("voice_ready", startup))
+        # Drivers can block indefinitely. Publish model state before opening audio.
+        if not self._closing and engine.backend_name() == "sensevoice-local":
+            try:
+                engine.ensure_warm_mic(cancelled=lambda: self._closing)
+            except Exception:
+                pass
+
+    def _model_status(self, startup):
+        reason = self.voice_engine.fallback_reason
+        self._model_warning = reason
+        if reason:
+            warning = "本地模型未就绪 · 备用语音精度较低"
+            self.brand.configure(text="⚠ 低精度备用", fg=WARN)
+            hint = "右键重试下载或打开模型目录，手动放入 model.int8.onnx 和 tokens.txt"
+            self._append_log(f"{warning}（windows-sapi）：{reason}。{hint}\n", "warn")
+            self._set_toast(f"{warning} · 右键重试或手动放入模型 · {reason}", WARN)
+            if self._tray:
+                self._tray.update(f"{warning} · {reason}", "" if self._fallback_notified else hint)
+            self._fallback_notified = True
+        else:
+            self.brand.configure(text="✦ Freefall", fg=ACCENT)
+            if self._tray:
+                self._tray.update("SenseVoice")
+            if not startup:
+                self._toast_until = 0
+                self._set_toast("本地语音模型已就绪", OK)
+            elif not self._voice_listening and not self.running:
+                self._set_toast("就绪 · 热麦 + 本地语音(SenseVoice 12线程)已就绪 · 按 F8 秒开说", OK)
 
     def get_snapshot(self):
         from .remote import RemoteStateSnapshot
@@ -634,7 +753,8 @@ class FreefallWindowsApp:
         top = tk.Frame(self.root, bg=PANEL, padx=10, pady=6, highlightbackground=BORDER, highlightthickness=1)
         top.pack(fill="x")
 
-        tk.Label(top, text="✦ Freefall", bg=PANEL, fg=ACCENT, font=("Microsoft YaHei UI", 10, "bold")).pack(
+        self.brand = tk.Label(top, text="✦ Freefall", bg=PANEL, fg=ACCENT, font=("Microsoft YaHei UI", 10, "bold"))
+        self.brand.pack(
             side="left", padx=(0, 8)
         )
 
@@ -1508,6 +1628,11 @@ class FreefallWindowsApp:
         self._poll_id = None
         if getattr(self, "_closing", False):
             return
+        # During model preparation, voice_ready publishes the result once.
+        if (getattr(self, "_model_lock", None) and not self._model_lock.locked()
+                and self.voice_engine.fallback_reason
+                and self.voice_engine.fallback_reason != self._model_warning):
+            self._model_status(startup=True)
         latest_level: tuple[float, bool] | None = None
         latest_interim: tuple[str, bool, float] | None = None
         processed = 0
@@ -1547,29 +1672,22 @@ class FreefallWindowsApp:
                     self._finish_mic_switch(*payload)
                 elif kind == "model_progress":
                     stage = {"downloading": "⬇️ 正在下载本地语音模型", "extracting": "正在解压模型",
-                             "verifying": "正在校验模型", "done": "语音模型已就绪",
+                             "verifying": "正在校验模型", "done": "正在加载语音模型",
                              "error": "模型源失败，尝试备用源"}[payload.stage]
                     status = f"{stage} {payload.percent:.0f}% ({payload.source})"
                     if not self._voice_listening and not self.running:
                         self._set_toast(status, ACCENT)
                     if payload.stage != "downloading" or int(payload.percent) % 10 == 0:
                         self._append_log(status + "\n", "info")
-                elif kind == "model_failed":
-                    self._append_log(f"模型下载失败：{payload}\n", "warn")
-                    self._set_toast("模型下载失败，已切换到系统离线语音 SAPI", WARN)
+                elif kind == "model_retry":
+                    self._toast_until = 0
+                    self._set_toast("正在下载本地模型…", ACCENT)
+                    if self._tray:
+                        prefix = "低精度备用 · " if self._model_warning else ""
+                        self._tray.update(prefix + "正在下载本地模型…")
                 elif kind == "voice_ready":
-                    ok, backend = payload
-                    if not self._voice_listening and not self.running:
-                        if ok and backend == "sensevoice-local":
-                            self._set_toast(
-                                "就绪 · 热麦 + 本地语音(SenseVoice 12线程)已就绪 · 按 F8 秒开说",
-                                OK,
-                            )
-                        else:
-                            self._set_toast(
-                                f"就绪 · 语音引擎({backend}) · 按 F8 直接开说",
-                                ACCENT,
-                            )
+                    self._model_lock.release()
+                    self._model_status(payload)
                 elif kind == "pause_listening":
                     self._cancel_rearm()
                     self._voice_listening = False
@@ -1989,6 +2107,8 @@ class FreefallWindowsApp:
 
     def _on_close(self) -> None:
         self._closing = True
+        if getattr(self, "_tray", None):
+            self._tray.close()
         self._stop_remote()
         if self._settings:
             self._settings._close()
