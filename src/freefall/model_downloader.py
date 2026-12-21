@@ -305,7 +305,7 @@ def ensure_sensevoice_model(model_dir=None, *, on_progress=None, cancelled=None,
                     raise
                 response = exc
             with response:
-                status = response.status
+                status = getattr(response, "status", 200)
                 if status == 416 and offset:
                     path.unlink(missing_ok=True)
                     offset = 0

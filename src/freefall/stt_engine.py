@@ -164,13 +164,17 @@ def ensure_paraformer_model(*, opener=None) -> bool:
     # The installer accepts a target directory, digests and opener, but its
     # source list is SenseVoice-specific. Only map the two supported HF hosts.
     class ParaformerSource:
-        def open(self, url, *, timeout):
-            parts = urlsplit(url)
+        def open(self, request, *, timeout):
+            parts = urlsplit(request.full_url)
             filename = parts.path.rsplit("/", 1)[-1]
             if parts.netloc not in ("hf-mirror.com", "huggingface.co") or filename not in _PARAFORMER_FILES:
                 raise OSError("No Paraformer source on this mirror")
             base = f"https://{parts.netloc}/csukuangfj/sherpa-onnx-paraformer-zh-2023-09-14"
-            return opener.open(f"{base}/resolve/{_PARAFORMER_REV}/{filename}", timeout=timeout)
+            url = f"{base}/resolve/{_PARAFORMER_REV}/{filename}"
+            # Keep the URL-only opener contract for full downloads.
+            if request.has_header("Range"):
+                url = urllib.request.Request(url, headers=request.headers)
+            return opener.open(url, timeout=timeout)
 
     with _download_lock:
         root = models.models_root_dir() / models.PARAFORMER_INT8_DIRNAME
