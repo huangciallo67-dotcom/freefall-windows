@@ -28,12 +28,12 @@
 
 ---
 
-> 📖 **[使用说明 / User Guide](docs/使用说明.md)** · ⬇️ **[下载 v3.4.1 安装包 / Download](https://github.com/huangciallo67-dotcom/freefall-windows/releases/tag/v3.4.1)**
+> 📖 **[使用说明 / User Guide](docs/使用说明.md)** · ⬇️ **[下载 v3.4.1 安装包 / Download](https://github.com/huangciallo67-dotcom/freefall-windows/releases/tag/v3.5.0)**
 
 > **Windows SmartScreen 提示**：本项目为个人免费开源软件，安装包暂未购买商业代码签名证书，首次运行 `FreefallWindows-Setup-*.exe` 可能触发 Windows SmartScreen 蓝框拦截。建议先在 PowerShell 中校验哈希，并与随 Release 附带的 `.sha256` 文件核对一致：
 >
 > ```powershell
-> Get-FileHash .\FreefallWindows-Setup-3.4.1.exe -Algorithm SHA256
+> Get-FileHash .\FreefallWindows-Setup-3.5.0.exe -Algorithm SHA256
 > ```
 >
 > 核对一致后，点击「更多信息 → 仍要运行」继续安装。
