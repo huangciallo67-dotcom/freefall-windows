@@ -1,4 +1,6 @@
 590e1d150cee53251e43e9d9ecf993a260a4693a:src/freefall/model_downloader.py:generic-api-key:22
+# Same public SenseVoice tokens.txt SHA-256 checksum in the packaging test
+4f31ced1c5de42321f9d4471109ad7c86b3a4771:tests/test_windows_packaging.py:generic-api-key:90
 # Public SHA-256 checksum for Paraformer tokens.txt (not a credential)
 44ea071d975aee2291e56a561f7c382b13901c2a:src/freefall/stt_engine.py:generic-api-key:155
 # Synthetic test fixtures for redaction unit tests (not real credentials)
