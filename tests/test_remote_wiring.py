@@ -1,4 +1,5 @@
-"""Windows remote wiring, without opening a listener or an audio device."""
+"""Windows remote wiring with mocked Tk and audio, and loopback-only networking."""
+import json
 import queue
 import socket
 import subprocess
@@ -209,9 +210,11 @@ def test_remote_qr_visibility(app, monkeypatch, remote_factory):
     events = remote_factory.call_args.kwargs["ui_queue"]
     events.put_nowait(("remote_authenticated", object()))
     app._poll_queue()
+    app._remote_panel.withdraw.assert_not_called()
     area.pack_forget.assert_called_once()
     events.put_nowait(("remote_authenticated", server))
     app._poll_queue()
+    app._remote_panel.withdraw.assert_called_once_with()
     assert area.pack_forget.call_count == 2
     assert toggle.configure.call_args.kwargs["text"] == "显示二维码"
     actions.pack_forget.assert_not_called()
@@ -219,6 +222,56 @@ def test_remote_qr_visibility(app, monkeypatch, remote_factory):
     assert app.trigger_estop("remote_ws_stop").estop_latched
     app._reset_estop()
     assert not app.get_snapshot().estop_latched
+
+
+def test_remote_panel_close_and_reopen(app, remote_factory):
+    app._open_remote()
+    panel = app._remote_panel
+    protocol, close = panel.protocol.call_args.args
+    assert protocol == "WM_DELETE_WINDOW"
+    server = app.remote_server = remote_factory.return_value
+    close()
+    panel.withdraw.assert_called_once_with()
+    panel.destroy.assert_not_called()
+    server.stop.assert_not_called()
+    assert app.remote_server is server
+    app._open_remote()
+    assert app._remote_panel is panel
+    panel.deiconify.assert_called_once_with()
+    panel.lift.assert_called_once_with()
+    app._stop_remote()
+    close()
+    panel.destroy.assert_called_once_with()
+    assert app._remote_panel is None
+
+
+def test_remote_panel_waits_for_ws_pairing(app):
+    import httpx
+    from websockets.sync.client import connect
+    from freefall.remote import RemoteConfig
+
+    app.guide_overlay = Mock(visible=False)
+    app._voice_monitor = None
+    panel = app._remote_panel = Mock()
+    server = app.remote_server = RemoteServer(RemoteConfig(port=0), app, ui_queue=app.ui_queue)
+    origin = server.start()
+    try:
+        assert httpx.get(origin + "/", trust_env=False).status_code == 200
+        app._poll_queue()
+        panel.withdraw.assert_not_called()
+        with connect(origin.replace("http:", "ws:") + "/ws", origin=origin, proxy=None,
+                     open_timeout=2, close_timeout=1) as ws:
+            app._poll_queue()
+            panel.withdraw.assert_not_called()
+            code, _ = server.auth.issue_pairing_code()
+            ws.send(json.dumps({"op": "pair", "code": code}))
+            assert json.loads(ws.recv(timeout=2))["ok"]
+            app._poll_queue()
+            panel.withdraw.assert_called_once_with()
+            ws.send(json.dumps({"op": "ping"}))
+            assert json.loads(ws.recv(timeout=2))["ok"]
+    finally:
+        app._stop_remote()
 
 
 def test_private_lan_requires_fresh_confirmation(app, monkeypatch, remote_factory):

@@ -453,6 +453,7 @@ class FreefallWindowsApp:
 
     def _open_remote(self, *, auto=False, allow_insecure=False) -> None:
         if self._remote_panel is not None:
+            self._remote_panel.deiconify()
             self._remote_panel.lift()
             return
         tk = self.tk
@@ -609,6 +610,9 @@ class FreefallWindowsApp:
             show_qr()
 
         def close():
+            if self.remote_server is not None:
+                panel.withdraw()
+                return
             stop()
             panel.destroy()
             self._remote_panel = None
@@ -1523,6 +1527,7 @@ class FreefallWindowsApp:
                 if kind == "remote_authenticated":
                     if payload is self.remote_server and self._remote_panel is not None:
                         self._remote_panel.hide_qr()
+                        self._remote_panel.withdraw()
                 elif kind == "remote_command":
                     self._run_remote_command(*payload)
                 elif kind == "guide_show":
