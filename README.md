@@ -26,6 +26,8 @@
   <sub>实机演示：开启「连续听令」与管理员模式，全程免按热键、纯语音连续操控桌面与启动游戏</sub>
 </p>
 
+![Freefall Windows：开口说话，电脑自己动](docs/assets/readme_banner.png)
+
 ---
 
 > 📖 **[使用说明 / User Guide](docs/使用说明.md)** · ⬇️ **[下载 v3.6.2 安装包 / Download](https://github.com/huangciallo67-dotcom/freefall-windows/releases/tag/v3.6.2)**
@@ -183,7 +185,6 @@ python -m venv .venv
 ```powershell
 # 启动悬浮胶囊（也可使用 python -m freefall.win_app 或 freefall win）
 
-![Freefall Windows：开口说话，电脑自己动](docs/assets/readme_banner.png)
 
 .\.venv\Scripts\python.exe -m freefall.cli win
 
