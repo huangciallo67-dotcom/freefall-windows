@@ -182,6 +182,9 @@ python -m venv .venv
 
 ```powershell
 # 启动悬浮胶囊（也可使用 python -m freefall.win_app 或 freefall win）
+
+![Freefall Windows：开口说话，电脑自己动](docs/assets/readme_banner.png)
+
 .\.venv\Scripts\python.exe -m freefall.cli win
 
 # 环境与依赖自检（屏幕、麦克风、Codex、DeepSeek、Antigravity）
