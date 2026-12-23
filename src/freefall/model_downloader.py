@@ -5,6 +5,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import stat
 import sys
 import tarfile
@@ -292,6 +293,12 @@ def ensure_sensevoice_model(model_dir=None, *, on_progress=None, cancelled=None,
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise ValueError("Unsafe model partial file")
             offset = info.st_size
+        # A .part left by a crash after the final byte is already the whole
+        # verified file; asking for bytes=<size>- only earns a 416 (CDN) or an
+        # empty 200 (ModelScope tokens.txt), both of which used to discard it.
+        if offset and name != "archive" and compute_file_sha256(path) == expected_hashes[name]:
+            report("verifying", name, offset, offset)
+            return
         while True:
             check()
             request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 Freefall/3.6"})
@@ -310,13 +317,31 @@ def ensure_sensevoice_model(model_dir=None, *, on_progress=None, cancelled=None,
                     path.unlink(missing_ok=True)
                     offset = 0
                     continue
-                if status == 200:
-                    offset = 0
-                    if name != "archive":
-                        path.unlink(missing_ok=True)
-                elif status != 206 or not offset:
-                    raise ValueError(f"Unexpected HTTP status {status}")
                 length = int(response.headers.get("Content-Length") or 0)
+                # Some mirrors (ModelScope direct files) answer a Range request
+                # with 200 yet still send only the requested tail, labelled by
+                # Content-Range. Trust the label, not the status: appending is
+                # correct only when the range starts exactly at our offset.
+                match = re.fullmatch(
+                    r"bytes (\d+)-(\d+)/(\d+|\*)",
+                    (response.headers.get("Content-Range") or "").strip(),
+                )
+                range_start = int(match.group(1)) if match else None
+                if status == 200 and offset and range_start == offset:
+                    pass  # Truncated-body resume; keep offset and append.
+                elif status == 200 and offset and not length and range_start is None:
+                    # Empty 200 for bytes=<offset>- means offset is at/past EOF
+                    # (oversized stale .part). Restart from scratch, like 416.
+                    path.unlink(missing_ok=True)
+                    offset = 0
+                    continue
+                elif status == 200 and range_start in (None, 0):
+                    offset = 0
+                    path.unlink(missing_ok=True)
+                elif status == 206 and offset and range_start in (None, offset):
+                    pass
+                else:
+                    raise ValueError(f"Unexpected HTTP status {status}")
                 copy(response, name, offset + length if length else 0, "downloading", offset)
                 return
 

@@ -652,6 +652,10 @@ class _WindowsOCRWorker:
         with _STATE:
             if self is not _WORKER or _JOB.token is not _ACTIVE:
                 proc.kill()
+                try:
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    pass
                 raise TimeoutError
             self._proc = proc
         assert proc.stdout is not None
@@ -688,6 +692,13 @@ class _WindowsOCRWorker:
                     proc.kill()
                 except Exception:
                     pass
+                # Reap after kill too: without wait() the process handle
+                # lingers until GC, which is exactly the accumulation
+                # P0-3 is about.
+                try:
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    pass
         if script is not None:
             try:
                 script.unlink(missing_ok=True)
@@ -700,6 +711,70 @@ _RAPID_FAST = _RAPID_HI = None
 _RAPID_UNAVAILABLE = False
 _ACTIVE = None
 _JOB = threading.local()
+
+# Circuit breaker for zombie OCR threads (P0-3). A native call that outlives
+# its deadline cannot be interrupted, so every retry used to spawn another
+# daemon thread (and PowerShell child) that might never exit. After
+# _TIMEOUT_LIMIT consecutive such overruns _bounded stops starting new work
+# for a cooldown, then lets a single probe through: success closes the
+# breaker, another overrun re-opens it. reset_ocr_timeout_streak() is the
+# manual/doctor recovery entry point, so OCR is never bricked permanently.
+# A second, harder cap bounds *live* zombies: if the native engine is fully
+# deadlocked, every cooldown probe would otherwise leak one more immortal
+# daemon thread per minute. _live_zombies counts threads still running past
+# their deadline; a slot is reclaimed only when that thread truly exits, so
+# at _LIVE_ZOMBIE_LIMIT _bounded fails fast (no new thread, no probe) until
+# a zombie actually returns. 5 = the 3-strike breaker allowance plus two
+# cooldown probes: generous for a transient stall, bounded for a deadlock.
+_TIMEOUT_LIMIT = 3
+_TIMEOUT_COOLDOWN_S = 60.0
+_LIVE_ZOMBIE_LIMIT = 5
+_timeout_streak = 0
+_circuit_open_until = 0.0
+_live_zombies = 0
+
+
+def ocr_timeout_status() -> dict[str, Any]:
+    """Snapshot for doctor/status reporting; safe to call from any thread."""
+    with _STATE:
+        return dict(timeout_streak=_timeout_streak,
+                    timeout_limit=_TIMEOUT_LIMIT,
+                    live_zombies=_live_zombies,
+                    live_zombie_limit=_LIVE_ZOMBIE_LIMIT,
+                    ocr_disabled=(_timeout_streak >= _TIMEOUT_LIMIT
+                                  and time.monotonic() < _circuit_open_until)
+                    or _live_zombies >= _LIVE_ZOMBIE_LIMIT)
+
+
+def reset_ocr_timeout_streak() -> None:
+    """Clear the timeout circuit breaker (doctor / user-initiated retry).
+
+    Deliberately does NOT touch _live_zombies: resetting must not pretend
+    still-running zombie threads have exited. Their slots are reclaimed
+    only when each thread's run() actually finishes.
+    """
+    global _timeout_streak, _circuit_open_until
+    with _STATE:
+        _timeout_streak = 0
+        _circuit_open_until = 0.0
+
+
+def _note_ocr_overrun_locked() -> None:
+    """Record a still-running native call past its deadline. _STATE held."""
+    global _timeout_streak, _circuit_open_until
+    _timeout_streak += 1
+    if _timeout_streak >= _TIMEOUT_LIMIT:
+        _circuit_open_until = time.monotonic() + _TIMEOUT_COOLDOWN_S
+        _LOG.warning(
+            "OCR timed out %d times in a row; circuit open for %.0fs "
+            "(zombie-thread guard)", _timeout_streak, _TIMEOUT_COOLDOWN_S)
+
+
+def _note_ocr_finished_locked() -> None:
+    """A job's thread actually ended, so the engine is responsive. _STATE held."""
+    global _timeout_streak, _circuit_open_until
+    _timeout_streak = 0
+    _circuit_open_until = 0.0
 
 
 def _worker():
@@ -724,10 +799,31 @@ def _shutdown():
 def _bounded(fn, timeout_s, *, prefetch_epoch=None):
     """One owner per engine. Never hold the state lock over native calls or pipe I/O."""
     global _ACTIVE, _WORKER, _RAPID_FAST, _RAPID_HI, _RAPID_UNAVAILABLE
-    global _prefetch_token
+    global _prefetch_token, _live_zombies
     deadline = time.monotonic() + timeout_s
     token = threading.Event()
+    # token doubles as the prefetch-cancel wakeup (cancel_prefetch sets it
+    # while the native call may still be running), so completion needs its
+    # own event: done is set only by run() actually exiting.
+    done = threading.Event()
+    # Per-job zombie accounting flag, only touched under _STATE: set when
+    # this job's thread is counted in _live_zombies, cleared (with the
+    # decrement) by run()'s finally when the thread truly exits.
+    counted_as_zombie = [False]
+
+    def _guard_closed_locked() -> bool:
+        # Circuit open or live-zombie cap reached: fail fast instead of
+        # piling up another uninterruptible native thread. After the
+        # cooldown the next call is the probe that can close the breaker
+        # again -- unless the zombie cap is hit, in which case even the
+        # probe waits until a zombie thread actually exits.
+        return (_live_zombies >= _LIVE_ZOMBIE_LIMIT
+                or (_timeout_streak >= _TIMEOUT_LIMIT
+                    and time.monotonic() < _circuit_open_until))
+
     with _IDLE:
+        if _guard_closed_locked():
+            return OCRResult("timeout")
         if prefetch_epoch is not None:
             if _ACTIVE is not None or prefetch_epoch != _prefetch_epoch:
                 return OCRResult("timeout")
@@ -735,6 +831,11 @@ def _bounded(fn, timeout_s, *, prefetch_epoch=None):
             # Live OCR has priority over speculative work.
             cancel_prefetch()
         if not _IDLE.wait_for(lambda: _ACTIVE is None, timeout=max(0, timeout_s)):
+            return OCRResult("timeout")
+        # Recheck after waiting: the job we queued behind may have tripped
+        # the breaker or filled the zombie cap while we waited, and queued
+        # waiters must not each start a thread past the cap in turn.
+        if _guard_closed_locked():
             return OCRResult("timeout")
         if time.monotonic() >= deadline:
             return OCRResult("timeout")
@@ -747,6 +848,7 @@ def _bounded(fn, timeout_s, *, prefetch_epoch=None):
 
     def run():
         nonlocal result
+        global _live_zombies
         _JOB.token = token
         try:
             result = fn()
@@ -757,7 +859,17 @@ def _bounded(fn, timeout_s, *, prefetch_epoch=None):
         except BaseException as exc:
             result = exc
         finally:
-            token.set()
+            # Reclaim the zombie slot (if counted) and publish completion
+            # atomically under _STATE: the caller decides "still running"
+            # by checking done under the same lock, so a thread finishing
+            # right at the deadline is either counted-then-reclaimed here
+            # or seen as finished there -- never counted and leaked.
+            with _STATE:
+                if counted_as_zombie[0]:
+                    counted_as_zombie[0] = False
+                    _live_zombies = max(0, _live_zombies - 1)
+                done.set()
+                token.set()
 
     try:
         threading.Thread(target=run, daemon=True, name="ocr-pass").start()
@@ -772,6 +884,27 @@ def _bounded(fn, timeout_s, *, prefetch_epoch=None):
         _prefetch_token = None
         _ACTIVE = None
         _IDLE.notify_all()
+        # Only a thread still running past its deadline is a zombie risk;
+        # a job that finished (even with a timeout/exception result) proves
+        # the engine responds, so it clears the streak instead. done is
+        # set under _STATE by run(), so rechecking it here (lock held)
+        # distinguishes "still running" from "finished just past deadline":
+        # the latter counts toward the streak but takes no zombie slot.
+        # finished can also mean prefetch-cancel woke us while the native
+        # call still runs: that thread is abandoned-but-live, so it takes
+        # a zombie slot without counting as a deadline overrun.
+        still_running = not done.is_set()
+        if finished and not still_running:
+            _note_ocr_finished_locked()
+        elif not finished:
+            _note_ocr_overrun_locked()
+        if still_running and not counted_as_zombie[0]:
+            counted_as_zombie[0] = True
+            _live_zombies += 1
+            if _live_zombies >= _LIVE_ZOMBIE_LIMIT:
+                _LOG.warning(
+                    "OCR live zombie threads at cap %d; failing fast "
+                    "until one exits", _LIVE_ZOMBIE_LIMIT)
         if not finished or (isinstance(result, OCRResult) and result.status == "timeout"):
             winrt_ocr_native.reset_native_ocr()
         if prefetch_epoch is not None and (not finished or prefetch_epoch != _prefetch_epoch
@@ -850,7 +983,8 @@ def ocr_engine_status() -> dict[str, Any]:
         rapid = False
     return dict(native=status["available"], mode=status["mode"], fallback="PowerShell WinRT",
                 rapidocr=not _RAPID_UNAVAILABLE and rapid,
-                diff_cache=_OCR_CACHE._diff.stats())
+                diff_cache=_OCR_CACHE._diff.stats(),
+                **ocr_timeout_status())
 
 
 def _run_winrt_pass(img: Image.Image | Any) -> list[OCRBox]:

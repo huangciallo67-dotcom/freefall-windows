@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import collections
 import ctypes
+import logging
 import math
 import os
 import queue
@@ -47,6 +48,9 @@ from .voice_win import (
     is_filler_noise,
     is_stop_voice_command,
 )
+
+_LOG = logging.getLogger(__name__)
+
 
 class _TaskResult(AgentResult):
     def __init__(self, result: AgentResult, owner: tuple[KillSwitch | None, threading.Event | None]):
@@ -306,6 +310,7 @@ class FreefallWindowsApp:
             pass
 
         self._closing = False
+        self._poll_error_streak = 0
 
         self._model_lock = threading.Lock()
         self._model_warning = None
@@ -422,7 +427,7 @@ class FreefallWindowsApp:
                 self._toast_until = 0
                 self._set_toast("本地语音模型已就绪", OK)
             elif not self._voice_listening and not self.running:
-                self._set_toast("就绪 · 热麦 + 本地语音(SenseVoice 12线程)已就绪 · 按 F8 秒开说", OK)
+                self._set_toast("就绪 · 本地语音已就绪 · 按 F8 说话", OK)
 
     def get_snapshot(self):
         from .remote import RemoteStateSnapshot
@@ -1625,9 +1630,38 @@ class FreefallWindowsApp:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _poll_queue(self) -> None:
+        """Poll once, but never let one bad event kill the polling chain.
+
+        A handler exception used to escape before ``after`` was rescheduled,
+        leaving the window alive but permanently deaf (P0-2). The offending
+        event is already dequeued, so dropping it and rescheduling in
+        ``finally`` keeps hotkeys/voice/remote events flowing; remaining
+        queued events are picked up on the next 16ms tick.
+        """
         self._poll_id = None
         if getattr(self, "_closing", False):
             return
+        try:
+            self._poll_queue_once()
+            self._poll_error_streak = 0
+        except Exception:
+            streak = getattr(self, "_poll_error_streak", 0) + 1
+            self._poll_error_streak = streak
+            # Log the first failure (and every 50th) so a producer flooding
+            # bad events cannot flood the log either.
+            if streak == 1 or streak % 50 == 0:
+                _LOG.exception("UI queue handler failed (streak=%d); event dropped", streak)
+        finally:
+            if not getattr(self, "_closing", False):
+                try:
+                    self._poll_id = self.root.after(16, self._poll_queue)
+                except Exception:
+                    # Root already destroyed (shutdown race): nothing left
+                    # to poll for, and raising here would only crash Tk's
+                    # callback machinery.
+                    _LOG.debug("UI poll reschedule skipped; root gone", exc_info=True)
+
+    def _poll_queue_once(self) -> None:
         # During model preparation, voice_ready publishes the result once.
         if (getattr(self, "_model_lock", None) and not self._model_lock.locked()
                 and self.voice_engine.fallback_reason
@@ -1673,7 +1707,8 @@ class FreefallWindowsApp:
                 elif kind == "model_progress":
                     stage = {"downloading": "⬇️ 正在下载本地语音模型", "extracting": "正在解压模型",
                              "verifying": "正在校验模型", "done": "正在加载语音模型",
-                             "error": "模型源失败，尝试备用源"}[payload.stage]
+                             "error": "模型源失败，尝试备用源"}.get(
+                                 payload.stage, "正在准备本地语音模型")
                     status = f"{stage} {payload.percent:.0f}% ({payload.source})"
                     if not self._voice_listening and not self.running:
                         self._set_toast(status, ACCENT)
@@ -1686,7 +1721,10 @@ class FreefallWindowsApp:
                         prefix = "低精度备用 · " if self._model_warning else ""
                         self._tray.update(prefix + "正在下载本地模型…")
                 elif kind == "voice_ready":
-                    self._model_lock.release()
+                    # Duplicate delivery must not raise "release unlocked
+                    # lock" and take the polling chain down with it.
+                    if self._model_lock.locked():
+                        self._model_lock.release()
                     self._model_status(payload)
                 elif kind == "pause_listening":
                     self._cancel_rearm()
@@ -1745,8 +1783,6 @@ class FreefallWindowsApp:
             meter = "█" * bars + "░" * (6 - bars)
             prefix = "🎤 已听到声音(说完自动执行)" if speaking else "🎤 等待说话(热麦秒响应)"
             self._set_toast(f"{prefix}  {meter}", OK if speaking else ACCENT)
-
-        self._poll_id = self.root.after(16, self._poll_queue)
 
     def _apply_status(self, st: dict[str, Any]) -> None:
         p = st.get("planner") or {}
