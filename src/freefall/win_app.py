@@ -238,6 +238,7 @@ class FreefallWindowsApp:
         self.ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.running = False
         self._voice_generation = 0
+        self._voice_final_generation = None
         self.killswitch: KillSwitch | None = None
         self.expanded = False
         self.topmost = True
@@ -588,7 +589,7 @@ class FreefallWindowsApp:
         address = tk.StringVar(value=self._remote_bind)
         selector = tk.OptionMenu(panel, mode, "lan", "tailscale")
         selector.pack()
-        tk.Label(panel, text="绑定 IP（留空使用本机回环或自动检测 Tailscale）").pack()
+        tk.Label(panel, text="绑定 IP（留空自动探测 LAN 或 Tailscale，仅本机请填 127.0.0.1）").pack()
         entry = tk.Entry(panel, textvariable=address, width=32)
         entry.pack()
         status = tk.Label(panel, text="已关闭", wraplength=390)
@@ -664,11 +665,12 @@ class FreefallWindowsApp:
             if self._closing or self.remote_server is not None:
                 return
             from .remote import RemoteConfig, RemoteServer
-            from .remote.network import classify_bind_host, probe_tailscale
+            from .remote.network import classify_bind_host, probe_tailscale, resolve_lan_host
             from .remote.qr_pure import render_qr_pil
             from PIL import ImageTk
 
             host = address.get().strip()
+            detect_note = ""
             if mode.get() == "tailscale":
                 probe = probe_tailscale()
                 if not probe.available or (host and host != probe.ipv4):
@@ -677,7 +679,21 @@ class FreefallWindowsApp:
                     return
                 host = probe.ipv4
             else:
-                host = host or "127.0.0.1"
+                def confirm_interface(note):
+                    return self.messagebox.askyesno(
+                        "选择局域网地址", f"{note}。\n使用首选地址？选否后可手动填写其他 IP。",
+                        parent=panel, default="no")
+
+                # Keep the entry reserved for explicit user input. Cancelling
+                # or stopping must cause a fresh inventory on the next start.
+                try:
+                    host, detect_note = resolve_lan_host(
+                        host, confirm=None if cli else confirm_interface)
+                except ValueError as exc:
+                    status.configure(fg="red", text=str(exc))
+                    return
+                if detect_note:
+                    status.configure(fg="black", text=detect_note)
                 if classify_bind_host(host) not in {"loopback", "rfc1918"}:
                     status.configure(fg="red", text="LAN 仅支持回环或 RFC1918 私网 IP")
                     return
@@ -721,6 +737,8 @@ class FreefallWindowsApp:
             qr.configure(image=image)
             policy = server.policy
             info = "HTTPS / WSS" if policy.tls_enabled else warning
+            if detect_note:
+                info += "\n" + detect_note
             if mode.get() == "tailscale":
                 info += " · 可能经 DERP 中继" if policy.is_derp_relayed else " · DERP 路径未确认"
             status.configure(text=origin + "\n" + info, fg="green" if policy.tls_enabled else "red")
@@ -1345,7 +1363,8 @@ class FreefallWindowsApp:
                 self.ui_queue.put(("voice_level", (level, speaking)))
 
         def _on_interim(text: str, is_final: bool, elapsed_ms: float) -> None:
-            self.ui_queue.put(("interim", (text, is_final, elapsed_ms)))
+            if generation == self._voice_generation:
+                self.ui_queue.put(("interim", (text, is_final, elapsed_ms), generation))
 
         self._ensure_voice_monitor()
 
@@ -1668,7 +1687,7 @@ class FreefallWindowsApp:
                 and self.voice_engine.fallback_reason != self._model_warning):
             self._model_status(startup=True)
         latest_level: tuple[float, bool] | None = None
-        latest_interim: tuple[str, bool, float] | None = None
+        latest_interim: tuple[str, bool, int] | None = None
         processed = 0
         try:
             while processed < 20:
@@ -1679,8 +1698,15 @@ class FreefallWindowsApp:
                     latest_level = item[1]
                     continue
                 if kind == "interim":
-                    payload = item[1] if len(item) == 2 and isinstance(item[1], tuple) else item[1:]
-                    latest_interim = (str(payload[0]), bool(payload[1]), float(payload[2]))
+                    # A previous recording can finish while the next one is
+                    # starting. Validate queued callbacks again at display time.
+                    if (len(item) == 3 and item[2] == self._voice_generation
+                            and self._voice_listening
+                            and item[2] != getattr(self, "_voice_final_generation", None)):
+                        text, final, _ = item[1]
+                        if final:
+                            self._voice_final_generation = item[2]
+                        latest_interim = (text, final, item[2])
                     continue
                 payload = item[1] if len(item) >= 2 else None
                 if kind == "remote_authenticated":
@@ -1742,6 +1768,7 @@ class FreefallWindowsApp:
                 elif kind == "voice_done":
                     if item[2] != self._voice_generation:
                         continue
+                    self._voice_final_generation = item[2]
                     latest_level = None
                     latest_interim = None
                     self._on_voice_done(payload)
@@ -1775,7 +1802,8 @@ class FreefallWindowsApp:
             monitor, self._voice_monitor = self._voice_monitor, None
             threading.Thread(target=monitor.stop, daemon=True).start()
 
-        if latest_interim is not None:
+        if (latest_interim is not None and latest_interim[2] == self._voice_generation
+                and self._voice_listening):
             self._set_interim_preview(latest_interim[0], latest_interim[1])
         elif latest_level is not None and self._voice_listening and not self._interim_active:
             level, speaking = latest_level
