@@ -1039,7 +1039,7 @@ def build_parser() -> argparse.ArgumentParser:
     win.add_argument("--guide", action="store_true", help="只指路，不点击")
     win.add_argument("--cwd", help="default workspace directory for Codex tasks")
     win.add_argument("--remote", choices=("off", "lan", "tailscale"), help="手机遥控，默认关闭")
-    win.add_argument("--remote-bind", metavar="IP", default="", help="本机地址，LAN 默认 127.0.0.1")
+    win.add_argument("--remote-bind", metavar="IP", default="", help="LAN 留空自动探测，多网卡请指定 IP，仅本机请填 127.0.0.1")
     win.add_argument("--remote-cert", metavar="PATH", default="")
     win.add_argument("--remote-key", metavar="PATH", default="")
     win.add_argument("--remote-allow-insecure-lan", action="store_true",

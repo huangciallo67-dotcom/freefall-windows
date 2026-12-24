@@ -49,6 +49,48 @@ VAD_SUSTAIN_BAND_RATIO: float = 0.40
 VAD_SUSTAIN_RMS_FACTOR: float = 0.80
 VAD_SUSTAIN_FLOOR_MULT: float = 1.60
 VAD_WEAK_HANGOVER_MS: int = 200
+# Keep VAD accounting independent from the extra protection of a detected
+# acoustic tail. A weak sound must not turn a clean pause into a 400 ms wait.
+FALLBACK_WEAK_HANGOVER_MS: int = 400
+FALLBACK_EARLY_STOP_MIN_S: float = 0.40
+FALLBACK_WEAK_QUIET_MS: int = 240
+FALLBACK_TRIM_KEEP_TAIL_MS: int = 160
+# A quiet vowel can fall below the VAD sustain level. A loud consonant can
+# have much less energy in 300-3400 Hz than a vowel. Neither starts speech.
+TAIL_RMS_FACTOR: float = 0.40
+CONSONANT_BAND_RATIO: float = 0.10
+TAIL_PREVIEW_QUIET_MS: int = 40
+
+
+def classify_energy_frame(rms: float, band_ratio: float, *, onset_rms: float,
+                          sustain_rms: float, weak_budget_ms: float,
+                          frame_ms: float, hangover_ms: int = VAD_WEAK_HANGOVER_MS,
+                          ) -> tuple[bool, bool, bool, float]:
+    """Return (strong, weak_raw, voiced, new_weak_budget_ms) for one frame.
+
+    ``weak_raw`` reports weak-band speech regardless of the hangover
+    budget so callers can protect a quiet tail even after the budget
+    that keeps ``voiced`` alive has been spent.
+    """
+    strong = rms >= onset_rms and band_ratio >= VAD_ONSET_BAND_RATIO
+    weak_raw = rms >= sustain_rms and band_ratio >= VAD_SUSTAIN_BAND_RATIO
+    if strong:
+        return True, weak_raw, True, float(hangover_ms)
+    if weak_raw and weak_budget_ms > 0:
+        return False, True, True, max(0.0, weak_budget_ms - frame_ms)
+    return False, weak_raw, False, weak_budget_ms
+
+
+def early_stop_ready(backend: str, *, tail_ms: float, weak_quiet_ms: float,
+                     early_stop_silence_s: float, has_weak_tail: bool = True) -> bool:
+    """Gate for returning a preview candidate before end-of-speech.
+
+    Apply the extra quiet window only to a detected energy-fallback tail.
+    """
+    if backend == "silero" or not has_weak_tail:
+        return tail_ms >= early_stop_silence_s * 1000
+    return (tail_ms >= max(early_stop_silence_s, FALLBACK_EARLY_STOP_MIN_S) * 1000
+            and weak_quiet_ms >= FALLBACK_WEAK_QUIET_MS)
 
 CHUNK_MS = 20
 CHUNK_SAMPLES = SAMPLE_RATE * CHUNK_MS // 1000
@@ -128,6 +170,16 @@ class VoiceMetrics:
     total_ms: float = 0.0
     early_stopped: bool = False
     threads: int = 0
+    strong_tail_ms: float = 0.0  # Always measured from the last strong frame.
+
+
+@dataclass(frozen=True)
+class _PreviewStamp:
+    utterance: int
+    generation: int
+    sequence: int
+    speech_end: int  # Absolute sample offset, including the pre-roll.
+    audio_end: int   # Actual coverage after trimming.
 
 
 def get_default_asr_threads() -> int:
@@ -1269,13 +1321,15 @@ class LocalVoiceEngine:
             vad.reset()
         self._vad_backend = vad.vad_backend
         pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="voice-preview") if speculate else None
-        future = candidate = None
+        future = submitted = candidate = None
         tail_ms = silence = voiced_ms = speech_ms = elapsed_ms = 0
-        speech_version = last_preview_voice_ms = 0
-        last_pause_preview_voice_ms = submitted_rev = -1
-        preview_seq = last_applied_seq = submitted_seq = 0
+        weak_quiet_ms = float(FALLBACK_WEAK_QUIET_MS)
+        has_weak_tail = quiet_syllable = False
+        tail_deadline_ms = 0.0
+        collected_samples = speech_end = preview_seq = last_preview_voice_ms = 0
+        pause_preview_end = None
         pending_verb_active = False
-        early_stop_text = base_crossing_t = None
+        base_crossing_t = None
         preview_start = 0.0
         frames = []
         # Consumer history stops at the onset, even when the producer is ahead.
@@ -1285,17 +1339,29 @@ class LocalVoiceEngine:
         generation = None
         threshold = _threshold(0.002)
 
+        def current_preview(stamp: _PreviewStamp) -> bool:
+            return (stamp.utterance == self._utterance_seq
+                    and stamp.generation == getattr(mic, "generation", 0)
+                    and stamp.sequence == preview_seq
+                    and stamp.speech_end == speech_end
+                    and stamp.audio_end >= speech_end)
+
         def collected_audio():
             audio = np.concatenate(frames)
             if silero_speech:
                 # Energy trimming could remove quiet speech identified by Silero.
-                return _trim_silero_tail(audio, silence)
-            # The sample-accurate prefix may not be a multiple of a 20 ms block.
-            offset = frames[0].size
-            return audio[:offset + trim_trailing_silence(audio[offset:], threshold).size]
+                end = _trim_silero_tail(audio, silence).size
+            else:
+                # The sample-accurate prefix may not be a multiple of 20 ms.
+                offset = frames[0].size
+                end = offset + trim_trailing_silence(audio[offset:], threshold).size
+            if quiet_syllable:
+                end = max(end, speech_end + FALLBACK_TRIM_KEEP_TAIL_MS * SAMPLE_RATE // 1000)
+            return audio[:max(speech_end, end)]
 
         def preview_samples(audio):
-            if getattr(mic, "generation", 0) != generation:
+            if (getattr(mic, "generation", 0) != generation
+                    or utterance_seq != self._utterance_seq):
                 return None
             # Never upload partial utterances or queue a second slow decode.
             if self.config.stt_engine == "local_fast":
@@ -1354,6 +1420,7 @@ class LocalVoiceEngine:
                     threshold = _threshold(noise_floor)
                 decision = vad.classify(frame, noise_floor)
                 self._vad_backend = vad.vad_backend
+                tail_signal = False
                 if decision is not None and self._vad_backend == "silero":
                     strong_voiced = voiced = decision
                     silero_speech |= decision
@@ -1362,17 +1429,18 @@ class LocalVoiceEngine:
                                      rms >= threshold and speech_band_ratio(frame) >= VAD_ONSET_BAND_RATIO)
                     voiced = strong_voiced
                 else:
-                    band_ratio = speech_band_ratio(frame) if rms >= min(sustain_rms, locked_onset_rms) else 0.0
-                    strong_voiced = rms >= locked_onset_rms and band_ratio >= VAD_ONSET_BAND_RATIO
-                    weak_voiced = rms >= sustain_rms and band_ratio >= VAD_SUSTAIN_BAND_RATIO
-                    if strong_voiced:
-                        voiced = True
-                        weak_budget_ms = VAD_WEAK_HANGOVER_MS
-                    elif weak_voiced and weak_budget_ms > 0:
-                        voiced = True
-                        weak_budget_ms = max(0, weak_budget_ms - frame_ms)
-                    else:
-                        voiced = False
+                    band_ratio = speech_band_ratio(frame) if rms >= min(tail_rms, locked_onset_rms) else 0.0
+                    strong_voiced, _, voiced, weak_budget_ms = classify_energy_frame(
+                        rms, band_ratio, onset_rms=locked_onset_rms,
+                        sustain_rms=sustain_rms, weak_budget_ms=weak_budget_ms,
+                        frame_ms=frame_ms)
+                    if not strong_voiced and self._vad_backend != "silero":
+                        # Require an AC signal above the locked noise floor. DC
+                        # offsets and sustained background levels alone are not
+                        # evidence that the decoder missed a syllable.
+                        tail_signal = ((band_ratio >= VAD_SUSTAIN_BAND_RATIO
+                                        or (rms >= locked_onset_rms and band_ratio >= CONSONANT_BAND_RATIO))
+                                       and float(np.std(frame)) >= tail_rms)
                 self._level = (rms, voiced)
                 if on_level:
                     try:
@@ -1404,7 +1472,10 @@ class LocalVoiceEngine:
                     locked_onset_rms = threshold
                     sustain_rms = max(locked_noise_floor * VAD_SUSTAIN_FLOOR_MULT,
                                       locked_onset_rms * VAD_SUSTAIN_RMS_FACTOR)
+                    tail_rms = max(locked_noise_floor * VAD_SUSTAIN_FLOOR_MULT,
+                                   locked_onset_rms * TAIL_RMS_FACTOR)
                     weak_budget_ms = VAD_WEAK_HANGOVER_MS
+                    collected_samples = sum(f.size for f in frames[:-1])
                     # The common voiced branch counts the final attack frame.
                     elapsed_ms = voiced_ms = sum(f.size for f in attack[:-1]) * 1000 / SAMPLE_RATE
                 else:
@@ -1415,14 +1486,30 @@ class LocalVoiceEngine:
                     silence = 0
                 else:
                     silence += frame_ms
-                # Keep weak frames for decoding without moving the fast/pending endpoint.
+                # speech_end is a monotonic revision. Advance it even when a
+                # decode is in flight and no candidate has been received yet.
+                collected_samples += frame.size
                 tail_ms = 0 if strong_voiced else tail_ms + frame_ms
+                if strong_voiced or tail_signal:
+                    speech_end = collected_samples
+                    candidate = base_crossing_t = None
                 if strong_voiced:
-                    speech_version += 1
                     voiced_ms += frame_ms
-                    early_stop_text = base_crossing_t = None
-                    candidate = None
-                stats.update(speech_ms=speech_ms, tail_wait_ms=silence)
+                    has_weak_tail = quiet_syllable = False
+                    pause_preview_end = None
+                    tail_deadline_ms = 0.0
+                elif tail_signal:
+                    # A single fading frame is covered by the original 80 ms
+                    # trim. It still advances the revision. Protect longer or
+                    # resumed sounds, including energetic unvoiced consonants.
+                    has_weak_tail = tail_ms > frame_ms or rms >= locked_onset_rms
+                    quiet_syllable = has_weak_tail and rms < locked_onset_rms
+                    if has_weak_tail and not tail_deadline_ms:
+                        budget_s = (max(pending_verb_end_silence_s, end_silence_s)
+                                    if pending_verb_active else end_silence_s)
+                        tail_deadline_ms = budget_s * 1000 + FALLBACK_WEAK_HANGOVER_MS
+                weak_quiet_ms = 0 if tail_signal else weak_quiet_ms + frame_ms
+                stats.update(speech_ms=speech_ms, tail_wait_ms=silence, strong_tail_ms=tail_ms)
 
                 if getattr(mic, "generation", 0) != generation:
                     return failure("麦克风已切换")
@@ -1432,66 +1519,77 @@ class LocalVoiceEngine:
                     except Exception:
                         preview = None
                     future = None
-                    if (utterance_seq == self._utterance_seq and submitted_rev == speech_version
-                            and submitted_seq > last_applied_seq):
-                        last_applied_seq = submitted_seq
-                        if preview and preview.ok:
-                            # A blind click may end recording early but must stay final-only.
-                            deferred = defer_preview(preview.text)
-                            complete = is_complete_fast_command(preview.text)
-                            tail = (split_chinese_chain(preview.text) or [preview.text])[-1]
-                            short_target = bool(re.fullmatch(
-                                r"(?:单击|点击|打开|关闭|双击|右击|右键|进入|启动|选中|点一下)\s*[\u3400-\u9fff]",
-                                _clean(tail))) or is_short_pending_guide_target(tail)
-                            if short_target or (deferred and not complete):
-                                pending_verb_active = True
-                                candidate = early_stop_text = None
-                            else:
-                                if not deferred:
-                                    notify(preview.text, False, (time.perf_counter() - preview_start) * 1000)
-                                pending_verb_active = False
-                                candidate = None
-                                try:
-                                    if complete and (not matcher or matcher(preview.text)):
-                                        candidate = preview
-                                        early_stop_text = preview.text
-                                except Exception:
-                                    pass  # A failed matcher still permits a final decode.
+                    if preview and preview.ok and current_preview(submitted):
+                        # A blind click may end recording early but must stay final-only.
+                        deferred = defer_preview(preview.text)
+                        complete = is_complete_fast_command(preview.text)
+                        tail = (split_chinese_chain(preview.text) or [preview.text])[-1]
+                        short_target = bool(re.fullmatch(
+                            r"(?:单击|点击|打开|关闭|双击|右击|右键|进入|启动|选中|点一下)\s*[\u3400-\u9fff]",
+                            _clean(tail))) or is_short_pending_guide_target(tail)
+                        if short_target or (deferred and not complete):
+                            pending_verb_active = True
+                            candidate = None
+                        else:
+                            if not deferred:
+                                notify(preview.text, False, (time.perf_counter() - preview_start) * 1000)
+                            pending_verb_active = False
+                            candidate = None
+                            try:
+                                if complete and (not matcher or matcher(preview.text)):
+                                    candidate = (submitted, preview)
+                            except Exception:
+                                pass  # A failed matcher still permits a final decode.
 
                 if pool and future is None:
                     new_voice = voiced_ms - last_preview_voice_ms >= PREVIEW_NEW_VOICE_MS
+                    # One pause decode, then coalesce weak updates until the
+                    # sound subsides. Never enqueue a job for each weak frame.
                     pause_flush = (tail_ms >= PREVIEW_SILENCE_MS and voiced_ms > 0
-                                   and last_pause_preview_voice_ms != speech_version)
-                    if new_voice or (pause_flush and not (pending_verb_active and submitted_rev == speech_version)):
+                                   and (pause_preview_end is None or
+                                        (pause_preview_end != speech_end
+                                         and weak_quiet_ms >= TAIL_PREVIEW_QUIET_MS)))
+                    already_pending = pending_verb_active and submitted and current_preview(submitted)
+                    if new_voice or (pause_flush and not already_pending):
+                        audio = collected_audio()
                         preview_start = time.perf_counter()
-                        future = pool.submit(preview_samples, collected_audio())
                         preview_seq += 1
-                        submitted_seq = preview_seq
-                        submitted_rev = speech_version
+                        submitted = _PreviewStamp(utterance_seq, generation, preview_seq, speech_end, audio.size)
+                        candidate = None
+                        future = pool.submit(preview_samples, audio)
                         last_preview_voice_ms = voiced_ms
                         if pause_flush:
-                            last_pause_preview_voice_ms = speech_version
+                            pause_preview_end = speech_end
 
                 effective_end_s = (max(end_silence_s, pending_verb_end_silence_s)
                                    if pending_verb_active else end_silence_s)
-                if (candidate and early_stop_text and not pending_verb_active
-                        and tail_ms >= early_stop_silence_s * 1000):
+                if (candidate and current_preview(candidate[0]) and not pending_verb_active
+                        and early_stop_ready(self._vad_backend, tail_ms=tail_ms,
+                                             has_weak_tail=has_weak_tail,
+                                             weak_quiet_ms=weak_quiet_ms,
+                                             early_stop_silence_s=early_stop_silence_s)):
                     stats.update(early_stopped=True, tail_wait_ms=tail_ms)
                     if getattr(mic, "generation", 0) != generation:
                         return failure("麦克风已切换")
                     if self.config.stt_engine == "local_fast":
-                        return candidate
+                        return candidate[1]
                     break  # Use the selected engine for the final utterance.
+                if elapsed_ms >= max_record_s * 1000:
+                    break
+                # An actual weak continuation near the deadline must also
+                # survive the ordinary and pending endpoints. Bound the extra
+                # time so steady weak noise cannot keep the microphone open.
+                if (has_weak_tail and weak_quiet_ms < FALLBACK_WEAK_QUIET_MS
+                        and tail_ms < tail_deadline_ms):
+                    continue
                 # Bare 点击 gets the full 0.75 s continuation window even for short speech.
                 if pending_verb_active and tail_ms >= effective_end_s * 1000:
                     stats["tail_wait_ms"] = tail_ms
                     break
-                if speech_ms + silence >= max_record_s * 1000:
-                    break
                 if silence >= effective_end_s * 1000 and speech_ms >= 300:
                     if base_crossing_t is None:
                         base_crossing_t = time.monotonic()
-                    if (not pending_verb_active and future is not None and submitted_rev == speech_version
+                    if (not pending_verb_active and future is not None and current_preview(submitted)
                             and time.monotonic() - base_crossing_t < PREVIEW_INFLIGHT_GRACE_S):
                         continue
                     break
@@ -1512,6 +1610,8 @@ class LocalVoiceEngine:
             if owned:
                 mic.stop()
 
+        if utterance_seq != self._utterance_seq:
+            return failure("录音已被替换")
         if not valid:
             return failure("麦克风已切换")
         if not frames:
