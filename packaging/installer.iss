@@ -1,11 +1,13 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "3.4.1"
+  #define MyAppVersion "3.7.0"
 #endif
 
 [Setup]
 AppId=FreefallWindows
 AppName=Freefall Windows
 AppVersion={#MyAppVersion}
+VersionInfoVersion={#MyAppVersion}
+VersionInfoProductVersion={#MyAppVersion}
 PrivilegesRequired=lowest
 DefaultDirName={localappdata}\FreefallWindows
 DisableProgramGroupPage=yes

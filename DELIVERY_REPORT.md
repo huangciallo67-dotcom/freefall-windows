@@ -1,7 +1,7 @@
 # Freefall Windows Edition「极速响应与语音识别增强」最终交付报告
 
 > 终审裁决：**`STATUS: PASS`**（网页端 Gemini Neon 高 终审签发）  
-> 目标仓库：`D:\学习\bio-paper-daily\freefall`  
+> 目标仓库：`freefall`\
 > 交付日期：2026-12-17
 
 ---
@@ -67,7 +67,7 @@
 
 ### 启动与体验命令
 ```powershell
-cd D:\学习\bio-paper-daily\freefall
+cd (git rev-parse --show-toplevel)
 
 # 普通模式启动悬浮胶囊
 .\Freefall-Windows.bat

@@ -359,7 +359,7 @@ def test_entrypoint(monkeypatch):
 
 def test_workflow():
     workflow = read(".github/workflows/release-windows.yml")
-    assert "else { '3.4.1' }" in workflow
+    assert "else { '3.7.0' }" in workflow
     before_build, after_build = workflow.split("pyinstaller --noconfirm")
     assert dl.SILERO_VAD_URL in before_build and dl.SILERO_VAD_SHA256 in before_build
     assert "packaging/vendor/silero_vad.onnx" in before_build

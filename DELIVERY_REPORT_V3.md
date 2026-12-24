@@ -1,7 +1,7 @@
 # Freefall Windows 第三次体验重构（V3）最终交付报告
 
 > 终审裁决：**`STATUS: PASS`**（网页端 Gemini Neon 高 终审签发 · 对话：`https://gemini.google.com/app/996578e037a40ea2`）  
-> 目标仓库：`D:\学习\bio-paper-daily\freefall`  
+> 目标仓库：`freefall`\
 > 交付日期：2026-12-17  
 > 运行模式：**省油模式（Eco Mode）**｜外脑状态：已静默（默认未启用）
 
@@ -69,10 +69,10 @@
 - **健康自检**：`python -m freefall.cli doctor` → **`All good.`**（退出码 `0`）。
 - **本机真实索引延迟与纠偏实测**（**148 个快捷方式**，100 次 `resolve()`）：
   - 平均单次耗时：**`1.111ms`**（目标 `< 5ms`）
-  - `Lemon Bus Company` → `C:\Users\asus\Desktop\Limbus Company.url`（`0.99`, `exact_alias`）
-  - `边语巴士` → `C:\Users\asus\Desktop\Limbus Company.url`（`0.962`, `fuzzy_pinyin`）
-  - `监狱巴士` → `C:\Users\asus\Desktop\Limbus Company.url`（`0.892`, `fuzzy_pinyin`）
-  - `每日放舟` → `C:\Users\Public\Desktop\明日方舟.lnk`（`0.99`, `exact_alias`）
+  - `Lemon Bus Company` → `%USERPROFILE%\Desktop\Limbus Company.url`（`0.99`, `exact_alias`）
+  - `边语巴士` → `%USERPROFILE%\Desktop\Limbus Company.url`（`0.962`, `fuzzy_pinyin`）
+  - `监狱巴士` → `%USERPROFILE%\Desktop\Limbus Company.url`（`0.892`, `fuzzy_pinyin`）
+  - `每日放舟` → `%PUBLIC%\Desktop\明日方舟.lnk`（`0.99`, `exact_alias`）
   - `不存在的程序` → `None`（防误开通过）
 
 ---

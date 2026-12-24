@@ -1,7 +1,7 @@
 # Freefall Windows 第二次重构最终交付报告（V2）
 
 > 终审裁决：**`STATUS: PASS`**（网页端 Gemini Neon 高 终审签发 · 对话：`https://gemini.google.com/app/8022b4ed09e8d7e8`）  
-> 目标仓库：`D:\学习\bio-paper-daily\freefall`  
+> 目标仓库：`freefall`\
 > 交付日期：2026-12-17  
 > 运行模式：**省油模式（Eco Mode）**｜主力调度：`Gemini 4 Hydrogen`
 
@@ -48,7 +48,7 @@
 
 ### 1. 已完成的自动化验证（宿主机本地实跑）
 
-在 `D:\学习\bio-paper-daily\freefall` 目录下执行：
+在 `freefall` 根目录下执行：
 
 ```powershell
 # 1. 运行全部 Windows 专项回归测试（9 个测试文件）
