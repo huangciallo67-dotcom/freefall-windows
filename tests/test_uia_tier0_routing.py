@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import os
 import threading
 import time
+import weakref
 from concurrent.futures import Future
 from dataclasses import replace
 from types import SimpleNamespace
@@ -167,7 +169,13 @@ def test_unavailable_falls_through_once(screen, status, stage):
         screen.provider.snapshot.return_value = snapshot(status=status)
     else:
         screen.provider.revalidate.return_value = uia.RevalidateResult(status)
-    assert_ocr_click(screen, screen.run())
+    result = screen.run()
+    if (status, stage) == ("timeout", "revalidate"):
+        assert not result.ok and result.meta["blocked"] and result.meta["status"] == "timeout"
+        assert_no_ocr(screen)
+        screen.mouse.post.assert_not_called()
+    else:
+        assert_ocr_click(screen, result)
     assert screen.provider.snapshot.call_count == 1
     assert screen.provider.revalidate.call_count == (stage == "revalidate")
 
@@ -738,6 +746,45 @@ def test_expired_deadline_after_focus_never_dispatches_point(screen, monkeypatch
     assert_no_ocr(screen)
 
 
+def test_external_cancellation_releases_screen_lookup_notifications(monkeypatch):
+    raw = Future()
+    assert raw.set_running_or_notify_cancel()
+    raw.cancel = Mock(wraps=raw.cancel)
+    pool = Mock()
+    pool.submit.return_value = raw
+    notify = Mock()
+    refs = []
+
+    class ObservedEvent(asyncio.Event):
+        def __init__(self):
+            super().__init__()
+            refs.append(weakref.ref(self))
+
+    monkeypatch.setattr(controller, "asyncio", SimpleNamespace(
+        get_running_loop=asyncio.get_running_loop, Event=ObservedEvent, wait_for=asyncio.wait_for,
+        TimeoutError=asyncio.TimeoutError, CancelledError=asyncio.CancelledError,
+    ))
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        refs.append(weakref.ref(loop))
+        loop.call_soon_threadsafe = notify
+        task = asyncio.create_task(controller._screen_lookup(pool, SimpleNamespace(stopped=False), Mock()))
+        await asyncio.sleep(0)
+        pool.submit.assert_called_once()
+        task.cancel("external stop")
+        with pytest.raises(asyncio.CancelledError, match="external stop"):
+            await task
+        raw.cancel.assert_called_once_with()
+        assert raw.running()
+
+    asyncio.run(run())
+    gc.collect()
+    assert len(refs) == 2 and all(ref() is None for ref in refs)
+    raw.set_result(snapshot(TARGET))
+    notify.assert_not_called()
+
+
 def test_deadline_includes_executor_scheduling_and_cancels_queued_work():
     from concurrent.futures import ThreadPoolExecutor
 
@@ -812,13 +859,68 @@ def test_overdue_snapshot_veto_survives_executor_and_router(screen, monkeypatch,
     screen.mouse.post.assert_not_called()
 
 
-def test_running_future_at_deadline_fails_closed_without_waiting_for_worker(screen, monkeypatch):
+@pytest.mark.parametrize("stage", ["snapshot", "revalidate", "verify_point"])
+@pytest.mark.parametrize("status", sorted(uia.SAFETY_VETO_STATUSES))
+def test_completed_safety_veto_past_deadline_survives_all_stages(screen, monkeypatch, stage, status):
+    now = [100.0]
+    monkeypatch.setattr(controller, "time", SimpleNamespace(monotonic=lambda: now[0], perf_counter=time.perf_counter))
+
+    def overdue(*args, **kwargs):
+        now[0] = kwargs["deadline"] + 1
+        return snapshot(status=status) if stage == "snapshot" else uia.RevalidateResult(status)
+
+    def schedule(operation):
+        future = Future()
+        future.set_result(operation())
+        return future
+
+    pool = Mock()
+    pool.submit.side_effect = schedule
+    monkeypatch.setattr(controller, "ThreadPoolExecutor", Mock(return_value=pool))
+    getattr(screen.provider, stage).side_effect = overdue
+    result = screen.run()
+    expected = "identity_mismatch" if status == "renamed" and stage != "snapshot" else status
+    assert not result.ok and result.meta["blocked"] and result.meta["status"] == expected
+    assert_no_ocr(screen)
+    assert not screen.presses()
+
+
+@pytest.mark.parametrize("stage", ["revalidate", "verify_point"])
+def test_queued_pre_click_timeout_cancels_work_and_blocks_ocr(screen, monkeypatch, stage):
+    now = [100.0]
+    monkeypatch.setattr(controller, "time", SimpleNamespace(monotonic=lambda: now[0], perf_counter=time.perf_counter))
+    queued = Future()
+
+    def schedule(operation):
+        if operation.func is getattr(screen.provider, stage):
+            now[0] += 1
+            return queued
+        completed = Future()
+        completed.set_result(operation())
+        return completed
+
+    pool = Mock()
+    pool.submit.side_effect = schedule
+    monkeypatch.setattr(controller, "ThreadPoolExecutor", Mock(return_value=pool))
+    result = screen.run()
+    assert queued.cancelled()
+    getattr(screen.provider, stage).assert_not_called()
+    assert not result.ok and result.meta["blocked"] and result.meta["status"] == "timeout"
+    assert_no_ocr(screen)
+    assert not screen.presses()
+
+
+@pytest.mark.parametrize("stage", ["revalidate", "verify_point"])
+def test_running_future_at_deadline_fails_closed_without_waiting_for_worker(screen, monkeypatch, stage):
     now = [100.0]
     monkeypatch.setattr(controller, "time", SimpleNamespace(monotonic=lambda: now[0], perf_counter=time.perf_counter))
     running = []
 
     def schedule(operation):
         future = Future()
+        if len(running) == 2 and operation.func is not getattr(screen.provider, stage):
+            future.set_result(operation())
+            return future
         assert future.set_running_or_notify_cancel()
         future.cancel = Mock(wraps=future.cancel)
         running.append(future)
@@ -842,7 +944,48 @@ def test_running_future_at_deadline_fails_closed_without_waiting_for_worker(scre
         assert future.running() and not future.done()
         future.set_result(snapshot(status="blocked_integrity"))  # Loop already closed.
     assert_no_ocr(screen)
-    screen.mouse.post.assert_not_called()
+    if stage == "revalidate":
+        screen.mouse.post.assert_not_called()
+    else:
+        assert [event.kind for (event,), _ in screen.mouse.post.call_args_list] == ["mouse_move"]
+
+
+@pytest.mark.parametrize("in_flight", [False, True])
+def test_snapshot_timeout_invalidates_stale_cache_and_runs_fresh_gated_ocr(screen, monkeypatch, in_flight):
+    invalidations = seed_stale_ocr(monkeypatch)
+    search = Mock(wraps=ocr.search_text)
+    monkeypatch.setattr(ocr, "search_text", search)
+    gate = Mock(wraps=controller._ocr_integrity_veto)
+    monkeypatch.setattr(controller, "_ocr_integrity_veto", gate)
+    integrity = Mock(return_value="allowed")
+    monkeypatch.setattr(uia, "_integrity_status", integrity)
+    release, finished = threading.Event(), threading.Event()
+    order = Mock()
+    order.attach_mock(gate, "gate")
+    order.attach_mock(screen.capture.grab, "grab")
+    order.attach_mock(search, "search")
+
+    def slow_snapshot(*args, **kwargs):
+        if in_flight:
+            release.wait(3)
+        finished.set()
+        return snapshot(status="timeout")
+
+    screen.provider.snapshot.side_effect = slow_snapshot
+    try:
+        assert_ocr_click(screen, screen.run())
+        assert finished.is_set() is not in_flight
+    finally:
+        release.set()
+    screen.provider.snapshot.assert_called_once()
+    screen.provider.revalidate.assert_not_called()
+    invalidations.assert_any_call(reason="uia_target_changed")
+    assert ocr._prefetched is None and ocr._OCR_CACHE.get("old", "winrt_full", "stale") is None
+    ocr.take_prefetched_match.assert_not_called()
+    assert [c[0] for c in order.method_calls] == ["gate", "grab", "gate", "search"]
+    assert gate.call_args_list == [call(WINDOW, WINDOW, expected_hwnd=HWND, expected_pid=WINDOW.pid)] * 2
+    assert integrity.call_args_list == [call(WINDOW.pid)] * 2
+    assert search.call_args.kwargs["bypass_cache"] is True
 
 
 def test_veto_completing_during_failed_cancel_is_preserved(screen, monkeypatch):
@@ -938,7 +1081,70 @@ def test_no_prefetch_or_capture_without_positive_integrity(screen, monkeypatch, 
     callback.assert_not_called()
 
 
-@pytest.mark.parametrize("stage", ["prefetch", "first", "retry"])
+@pytest.mark.parametrize("field,value", [
+    ("root_hwnd", True), ("root_hwnd", -1), ("root_hwnd", 0),
+    ("pid", None), ("pid", 0), ("pid", True), ("pid", os.getpid()),
+])
+def test_ocr_gate_requires_valid_initial_identity(monkeypatch, field, value):
+    monkeypatch.setattr(uia, "_integrity_status", lambda pid: "allowed")
+    initial = replace(WINDOW, hwnd=0, **{field: value})
+    assert controller._ocr_integrity_veto(initial, WINDOW) == "unknown_integrity"
+    assert controller._ocr_integrity_veto(WINDOW, replace(WINDOW, pid=WINDOW.pid + 1)) == "window_changed"
+    assert controller._ocr_integrity_veto(initial, replace(WINDOW, uipi_blocked=True)) == "blocked_integrity"
+
+
+@pytest.mark.parametrize("change", ["foreground", "reuse", "same_pid", "hud"])
+@pytest.mark.parametrize("stage", ["prefetch", "cached", "capture", "post_capture"])
+@pytest.mark.parametrize("wgc", [False, True])
+def test_allowed_window_switch_aborts_ocr_at_each_gate(screen, monkeypatch, change, stage, wgc):
+    screen.app.config.uia_tier0_enabled = False
+    screen.capture.supports_wgc_frame = wgc
+    search = Mock()
+    monkeypatch.setattr(ocr, "search_text", search)
+    live = [WINDOW]
+    other = replace(WINDOW, pid=WINDOW.pid if change == "same_pid" else WINDOW.pid + 1,
+                    root_hwnd=HWND if change == "reuse" else HWND + 1)
+    if change == "hud":
+        _win32.inspect_foreground_window.return_value = replace(WINDOW, pid=os.getpid())
+        monkeypatch.setattr(_win32, "inspect_ocr_target", lambda: (live[0], (0, 0, 100, 100)))
+    else:
+        _win32.inspect_foreground_window.side_effect = lambda: live[0]
+    integrity = Mock(return_value="allowed")
+    monkeypatch.setattr(uia, "_integrity_status", integrity)
+    lease = Mock(image=screen.capture.grab.return_value)
+
+    def backend(prefer):
+        if stage == "prefetch":
+            live[0] = other
+        return screen.capture
+
+    def take(*args):
+        if stage in {"cached", "capture"}:
+            live[0] = other
+        if stage == "cached":
+            return ocr.OCRBox("Save", (10, 10, 20, 20)), (600, 400)
+        return None
+
+    def grab(*args):
+        live[0] = other
+        return lease if wgc else screen.capture.grab.return_value
+
+    monkeypatch.setattr("freefall.capture.backends.make_backend", backend)
+    ocr.take_prefetched_match.side_effect = take
+    screen.capture.grab.side_effect = screen.capture.grab_frame.side_effect = grab
+    result = screen.run()
+    assert not result.ok and result.meta["cancelled"] and result.meta["reason"] == "window_changed"
+    assert integrity.call_args == call(other.pid)
+    assert ocr.take_prefetched_match.call_count == int(stage != "prefetch")
+    assert screen.capture.grab_frame.call_count == int(wgc and stage == "post_capture")
+    assert screen.capture.grab.call_count == int(not wgc and stage == "post_capture")
+    assert lease.close.call_count == int(wgc and stage == "post_capture")
+    lease.attach_to_image.assert_not_called()
+    search.assert_not_called()
+    screen.mouse.post.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["prefetch", "first", "post_first", "retry"])
 @pytest.mark.parametrize("wgc", [False, True])
 @pytest.mark.parametrize("gone", [False, True])
 def test_hud_rechecks_underlying_before_prefetch_and_each_capture(screen, monkeypatch, stage, wgc, gone):
@@ -946,7 +1152,7 @@ def test_hud_rechecks_underlying_before_prefetch_and_each_capture(screen, monkey
     rect = (0, 0, 100, 100)
     stale = (WINDOW, rect)
     changed = None if gone else (replace(WINDOW, uipi_blocked=True), rect)
-    checks = {"prefetch": 1, "first": 2, "retry": 3}[stage]
+    checks = {"prefetch": 1, "first": 2, "post_first": 3, "retry": 4}[stage]
     probe = Mock(side_effect=[stale] * checks + [changed])
     monkeypatch.setattr(_win32, "inspect_ocr_target", probe)
     screen.capture.supports_wgc_frame = wgc
@@ -959,10 +1165,12 @@ def test_hud_rechecks_underlying_before_prefetch_and_each_capture(screen, monkey
     assert result.meta["status"] == ("unknown_integrity" if gone else "blocked_integrity")
     assert probe.call_count == checks + 1
     assert ocr.take_prefetched_match.call_count == int(stage != "prefetch")
-    # Only the verified first frame may have been taken before the retry veto.
+    # Only a frame that also passed the post-capture gate may reach OCR.
     assert search.call_count == int(stage == "retry")
-    assert screen.capture.grab.call_count == int(stage == "retry" and not wgc)
-    assert screen.capture.grab_frame.call_count == int(stage == "retry" and wgc)
+    captured = stage in {"post_first", "retry"}
+    assert screen.capture.grab.call_count == int(captured and not wgc)
+    assert screen.capture.grab_frame.call_count == int(captured and wgc)
+    assert lease.close.call_count == int(captured and wgc)
     screen.mouse.post.assert_not_called()
 
 

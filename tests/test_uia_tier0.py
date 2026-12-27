@@ -798,6 +798,62 @@ def test_dispatch_keeps_late_completed_veto(monkeypatch, status):
         assert provider.verify_point(bound(), *SAVE.rect.center).status == status
 
 
+@pytest.mark.parametrize("status", ["blocked_integrity", "unknown_integrity", "disabled"])
+@pytest.mark.parametrize("race", ["deadline", "wait_timeout", "released_slot"])
+def test_dispatch_recovers_completed_snapshot_veto_after_deadline(monkeypatch, status, race):
+    clock = Clock()
+    original = uia.Future.result
+    verdict = SnapshotResult(status, HWND, (), 0, False, 1)
+
+    def wait(future, timeout=None):
+        completed = original(future, timeout=timeout)
+        if timeout is not None:
+            clock.now = 0.4 if race == "deadline" else 0.401
+            if race == "released_slot":
+                with provider._slot:
+                    assert provider._active.future is future
+                    provider._active = None
+                    provider._slot.notify_all()
+            if race != "deadline":
+                raise TimeoutError
+        return completed
+
+    with Tier0Provider(backend=FakeBackend(), clock=clock) as provider:
+        monkeypatch.setattr(provider, "_execute", lambda backend, req: verdict)
+        monkeypatch.setattr(uia.Future, "result", wait)
+        assert provider._dispatch(HWND, 400, None, None, provider._limits) is verdict
+        assert provider._active is None
+        assert provider._worker_breaker.failures == 0
+
+
+@pytest.mark.parametrize("hung", [False, True])
+def test_snapshot_timeout_advances_resolved_window_breaker(hung):
+    clock = Clock()
+    backend = FakeBackend(Node())
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_root(hwnd):
+        entered.set()
+        if hung:
+            assert release.wait(2)
+        else:
+            clock.now = 1.0
+        return backend.tree
+
+    backend.on_root = slow_root
+    with Tier0Provider(backend=backend, clock=clock, failure_threshold=1) as provider:
+        try:
+            result = provider.snapshot(HWND, budget_ms=100)
+            assert entered.is_set() and isinstance(result, SnapshotResult)
+            assert result.status == "timeout" and result.truncated and result.drop_stats.budget_hit
+            window = provider._windows[HWND, PID]
+            assert window.failures == 1 and window.open_until == clock.now + 15
+            assert provider._worker_breaker.failures == int(hung)
+            assert provider.snapshot(HWND).status == "circuit_open"
+        finally:
+            release.set()
+
+
 def test_deadline_includes_wait_and_rejects_late_completed_future(monkeypatch):
     clock = Clock()
     backend = FakeBackend(Node())
@@ -965,6 +1021,7 @@ def test_benchmark_measures_real_fallback_path_and_reports_each_run(monkeypatch)
     monkeypatch.setattr(bench, "time", SimpleNamespace(perf_counter=clock))
     monkeypatch.setattr(bench, "ensure_dpi_aware", Mock())
     monkeypatch.setattr(bench, "_foreground_hwnd_and_rect", lambda: (HWND, (0, 0, 100, 100)))
+    monkeypatch.setattr(bench, "_window_pid", lambda hwnd: PID)
     monkeypatch.setattr(bench, "_check_capture_gate", lambda *args: (True, "allowed"))
     monkeypatch.setattr(bench, "list_displays", lambda: [SimpleNamespace(x=0, y=0, width_pt=100, height_pt=100)])
     monkeypatch.setattr(bench, "warm_up_ocr", Mock())
@@ -1577,7 +1634,10 @@ def test_benchmark_never_compares_after_integrity_stop_even_if_next_scan_succeed
         SnapshotResult(status, HWND, (), 0, False, 1),
         SnapshotResult("ok", HWND, (SAVE,), 1, False, 1),
     ]
-    bench.run_benchmark("tier0", "test", 2)
+    result = bench.run_benchmark("tier0", "test", 2)
+    assert result["aborted"] and result["completed_runs"] == 1
+    assert [r["status"] for r in result["records"]] == [status]
+    provider.snapshot.assert_called_once()
     cap.grab.assert_not_called()
     bench._run_winrt_pass.assert_not_called()
 
@@ -1619,13 +1679,17 @@ def test_benchmark_rechecks_foreground_before_each_grab(benchmark, monkeypatch, 
     rect = (0, 0, 100, 100)
     initial = (HWND, rect)
     changed = {"gone": (0, None), "elevated": initial}.get(change, (HWND + 1, rect))
-    foreground = Mock(side_effect=[initial, initial, changed])
+    # Startup, one full iteration, then change immediately before the next grab.
+    checks_per_run = 4 if mode == "tier0" else 3
+    foreground = Mock(side_effect=[initial] * (2 * checks_per_run - 1) + [changed])
     monkeypatch.setattr(bench, "_foreground_hwnd_and_rect", foreground)
     if change == "elevated_switch":
         monkeypatch.setattr(bench, "_window_pid", lambda hwnd: PID if hwnd == HWND else PID + 1)
         monkeypatch.setattr(bench, "_integrity_status", lambda pid: "allowed" if pid == PID else "blocked_integrity")
     if change == "elevated":
-        monkeypatch.setattr(bench, "_integrity_status", Mock(side_effect=["allowed", "blocked_integrity"]))
+        monkeypatch.setattr(bench, "_integrity_status", Mock(
+            side_effect=["allowed"] * (2 * checks_per_run - 2) + ["blocked_integrity"],
+        ))
     provider.snapshot.return_value = SnapshotResult("timeout", HWND, (), 0, True, 1)
     bench._run_winrt_pass.return_value = [object()]
     result = bench.run_benchmark(mode, "test", 2)
@@ -1634,21 +1698,90 @@ def test_benchmark_rechecks_foreground_before_each_grab(benchmark, monkeypatch, 
     assert second["status"] == expected and second["hit"] is False
     assert second["fallback_used"] is False and second["ocr_boxes"] == 0
     assert cap.grab.call_count == bench._run_winrt_pass.call_count == 1
-    assert foreground.call_count == 3 and result["coord_deltas"] == []
+    assert foreground.call_count == 2 * checks_per_run and result["coord_deltas"] == []
 
 
 def test_benchmark_changed_foreground_blocks_even_later_comparison(benchmark, monkeypatch):
     bench, cap, provider = benchmark
     rect = (0, 0, 100, 100)
-    foreground = Mock(side_effect=[(HWND, rect), (HWND + 1, rect)])
+    foreground = Mock(side_effect=[(HWND, rect), (HWND, rect), (HWND + 1, rect)])
     monkeypatch.setattr(bench, "_foreground_hwnd_and_rect", foreground)
     provider.snapshot.side_effect = [
-        SnapshotResult("timeout", HWND, (), 0, True, 1), SnapshotResult("ok", HWND, (SAVE,), 1, False, 1),
+        SnapshotResult("ok", HWND, (SAVE,), 1, False, 1), SnapshotResult("timeout", HWND, (), 0, True, 1),
     ]
-    result = bench.run_benchmark("tier0", "test", 2)
-    assert result["records"][0]["status"] == "window_changed"
-    assert result["records"][1]["hit"] and not result["coord_deltas"]
+    result = bench.run_benchmark("tier0", "test", 3)
+    first, last = result["records"]
+    assert first["hit"] and last["status"] == "window_changed"
+    assert result["aborted"] and not result["coord_deltas"]
+    provider.snapshot.assert_called_once()
+    assert foreground.call_count == 3
     cap.grab.assert_not_called()
+    bench._run_winrt_pass.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["baseline", "tier0"])
+def test_benchmark_aborts_on_first_switch_even_if_window_returns(benchmark, monkeypatch, mode):
+    bench, cap, provider = benchmark
+    initial = (HWND, (0, 0, 100, 100))
+    probes = 5 if mode == "tier0" else 4
+    foreground = Mock(side_effect=[initial] * probes + [(HWND + 1, initial[1])] + [initial] * 12)
+    monkeypatch.setattr(bench, "_foreground_hwnd_and_rect", foreground)
+    provider.snapshot.return_value = SnapshotResult("timeout", HWND, (), 0, True, 1)
+    bench._run_winrt_pass.return_value = [object()]
+    result = bench.run_benchmark(mode, "test", 4)
+    assert len(result["records"]) == result["completed_runs"] == 2
+    assert result["aborted"] and result["runs"] == 4
+    assert result["records"][0]["ocr_boxes"] == 1 and result["averages"]["ocr_boxes"] == 0.5
+    assert result["records"][-1]["status"] == "window_changed"
+    assert foreground.call_count == probes + 1 and provider.snapshot.call_count == int(mode == "tier0")
+    assert cap.grab.call_count == bench._run_winrt_pass.call_count == 1
+    assert result["coord_deltas"] == []
+
+
+@pytest.mark.parametrize("mode", ["baseline", "tier0"])
+def test_benchmark_aborts_on_same_hwnd_pid_reuse(benchmark, monkeypatch, mode):
+    bench, cap, provider = benchmark
+    probes = 5 if mode == "tier0" else 4
+    pid = Mock(side_effect=[PID] * probes + [PID + 1] + [PID] * 12)
+    monkeypatch.setattr(bench, "_window_pid", pid)
+    provider.snapshot.return_value = SnapshotResult("timeout", HWND, (), 0, True, 1)
+    bench._run_winrt_pass.return_value = [object()]
+    result = bench.run_benchmark(mode, "test", 4)
+    assert len(result["records"]) == result["completed_runs"] == 2
+    assert result["aborted"] and result["records"][-1]["status"] == "window_changed"
+    assert pid.call_args_list == [call(HWND)] * (probes + 1)
+    assert provider.snapshot.call_count == int(mode == "tier0")
+    assert cap.grab.call_count == bench._run_winrt_pass.call_count == 1
+    assert result["coord_deltas"] == []
+
+
+@pytest.mark.parametrize("mode", ["baseline", "tier0"])
+@pytest.mark.parametrize("change,expected", [
+    ("hwnd", "window_changed"), ("pid", "window_changed"), ("denied", "blocked_integrity"),
+    ("unknown", "unknown_integrity"), ("elevated", "blocked_integrity"),
+])
+def test_benchmark_discards_frame_if_target_changes_during_grab(benchmark, monkeypatch, mode, change, expected):
+    bench, cap, provider = benchmark
+    provider.snapshot.return_value = SnapshotResult("timeout", HWND, (), 0, True, 1)
+
+    def switch(*args):
+        if change == "hwnd":
+            monkeypatch.setattr(bench, "_foreground_hwnd_and_rect", lambda: (HWND + 1, (0, 0, 100, 100)))
+        elif change == "denied":
+            monkeypatch.setattr(bench, "_window_pid", Mock(side_effect=PermissionError))
+        elif change == "elevated":
+            monkeypatch.setattr(bench, "_integrity_status", lambda pid: "blocked_integrity")
+        else:
+            monkeypatch.setattr(bench, "_window_pid", lambda hwnd: PID + 1 if change == "pid" else 0)
+        return cap.grab.return_value
+
+    cap.grab.side_effect = switch
+    result = bench.run_benchmark(mode, "test", 4)
+    aborted, = result["records"]
+    assert result["aborted"] and aborted["status"] == expected
+    assert not aborted["fallback_used"] and not result["coord_deltas"]
+    cap.grab.assert_called_once()
+    bench._run_winrt_pass.assert_not_called()
 
 
 @pytest.mark.parametrize("switch", [False, True])
@@ -1659,7 +1792,7 @@ def test_benchmark_comparison_uses_live_display_and_rect(benchmark, monkeypatch,
     displays = [*bench.list_displays(), other]
     monkeypatch.setattr(bench, "list_displays", lambda: displays)
     monkeypatch.setattr(bench, "_foreground_hwnd_and_rect", Mock(side_effect=[
-        (HWND, initial), (HWND + int(switch), moved),
+        (HWND, initial), (HWND, initial), *[(HWND + int(switch), moved)] * 3,
     ]))
     focus = Mock(return_value=(1, 2, 30, 40))
     monkeypatch.setattr(bench, "image_rect", focus)

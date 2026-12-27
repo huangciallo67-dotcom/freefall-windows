@@ -69,13 +69,16 @@ def _valid_rect(rect: tuple[float, float, float, float] | None) -> bool:
     return rect is not None and rect[2] > rect[0] and rect[3] > rect[1]
 
 
-def _check_capture_gate(hwnd: int, win_rect: tuple[int, int, int, int] | None) -> tuple[bool, str]:
+def _check_capture_gate(
+    hwnd: int, win_rect: tuple[int, int, int, int] | None, pid: int | None = None,
+) -> tuple[bool, str]:
     if hwnd <= 0 or not _valid_rect(win_rect):
         return False, "unknown_integrity"
-    try:
-        pid = _window_pid(hwnd)
-    except PermissionError:
-        return False, "blocked_integrity"
+    if pid is None:
+        try:
+            pid = _window_pid(hwnd)
+        except PermissionError:
+            return False, "blocked_integrity"
     if pid <= 0:
         return False, "unknown_integrity"
     integrity = _integrity_status(pid)
@@ -141,6 +144,14 @@ def _pick_display(displays, rect):
 def run_benchmark(mode: str, window_tag: str, runs: int) -> dict[str, Any]:
     ensure_dpi_aware()
     target_hwnd, initial_rect = _foreground_hwnd_and_rect()
+    init_status = "allowed"
+    try:
+        initial_pid = _window_pid(target_hwnd) if target_hwnd > 0 else 0
+    except PermissionError:
+        initial_pid = 0
+        init_status = "blocked_integrity"
+    if init_status == "allowed" and (initial_pid <= 0 or not _valid_rect(initial_rect)):
+        init_status = "unknown_integrity"
     displays = list_displays()
     records: list[dict[str, Any]] = []
     coord_deltas: list[dict[str, Any]] = []
@@ -149,21 +160,42 @@ def run_benchmark(mode: str, window_tag: str, runs: int) -> dict[str, Any]:
     warm_up_ocr()
     cap = make_backend("auto")
 
-    def recognize():
+    def live_target():
+        if init_status != "allowed":
+            return init_status, None
         live_hwnd, live_rect = _foreground_hwnd_and_rect()
-        if target_hwnd <= 0 or live_hwnd <= 0:
+        if live_hwnd <= 0:
             return "unknown_integrity", None
         if live_hwnd != target_hwnd:
             return "window_changed", None
-        allowed, status = _check_capture_gate(live_hwnd, live_rect)
-        if not allowed:
+        try:
+            live_pid = _window_pid(live_hwnd)
+        except PermissionError:
+            return "blocked_integrity", None
+        if live_pid <= 0:
+            return "unknown_integrity", None
+        if live_pid != initial_pid:
+            return "window_changed", None
+        # Check integrity for the very PID that passed the identity comparison.
+        allowed, status = _check_capture_gate(live_hwnd, live_rect, live_pid)
+        return status, live_rect if allowed else None
+
+    def recognize():
+        status, live_rect = live_target()
+        if live_rect is None:
             return status, None
         live_disp = _pick_display(displays, live_rect)
         live_edge = max(int(live_disp.width_pt), int(live_disp.height_pt), 1920)
         # Reject an off-display rectangle before capture, then map to the actual frame size.
         if not _valid_rect(image_rect(live_rect, live_disp, (live_disp.width_pt, live_disp.height_pt))):
             return "unknown_integrity", None
+        status, rect = live_target()
+        if rect is None:
+            return status, None
         img = cap.grab(live_disp, live_edge)
+        status, rect = live_target()
+        if rect is None:
+            return status, None
         focus = image_rect(live_rect, live_disp, img.size)
         if not _valid_rect(focus):
             return "unknown_integrity", None
@@ -171,15 +203,21 @@ def run_benchmark(mode: str, window_tag: str, runs: int) -> dict[str, Any]:
 
     tracemalloc.start()
     mem_before, _ = tracemalloc.get_traced_memory()
+    capture_blocked = False
     try:
         with Tier0Provider() if mode == "tier0" else nullcontext() as provider:
             for _ in range(runs):
                 start = time.perf_counter()
-                snap = provider.snapshot(target_hwnd, budget_ms=400) if provider is not None else None
+                status = "miss"
+                snap = None
+                if provider is not None:
+                    status, rect = live_target()
+                    if rect is not None:
+                        snap = provider.snapshot(target_hwnd, budget_ms=400)
+                        status = snap.status
                 localized = bool(snap and snap.status == "ok" and snap.candidates and not snap.truncated)
                 fallback = False
                 ocr_count = 0
-                status = snap.status if snap else "miss"
                 if localized:
                     last_candidates = snap.candidates
                 else:
@@ -188,7 +226,7 @@ def run_benchmark(mode: str, window_tag: str, runs: int) -> dict[str, Any]:
                         fallback = is_ocr_fallback_allowed(fallback_status)
                         if not fallback:
                             last_candidates = ()
-                    if snap is None or fallback:
+                    if provider is None or fallback:
                         gate_status, recognized = recognize()
                         if recognized is None:
                             status = gate_status
@@ -213,12 +251,14 @@ def run_benchmark(mode: str, window_tag: str, runs: int) -> dict[str, Any]:
                     "hit": localized if snap else bool(ocr_count),
                     **asdict(snap.drop_stats if snap else DropStats()),
                 })
+                if status in {"window_changed", "blocked_integrity", "unknown_integrity"}:
+                    capture_blocked = True
+                    break
         _, mem_peak = tracemalloc.get_traced_memory()
         # Comparison pass is outside all timed runs.
-        capture_blocked = any(r["status"] in {"blocked_integrity", "unknown_integrity", "window_changed"}
-                              for r in records)
         if not capture_blocked and last_candidates and initial_rect is not None:
             _, comparison = recognize()
+            capture_blocked = comparison is None
             if comparison is not None:
                 boxes, focus, size, disp = comparison
                 sx, sy = disp.width_pt / max(1, size[0]), disp.height_pt / max(1, size[1])
@@ -233,7 +273,7 @@ def run_benchmark(mode: str, window_tag: str, runs: int) -> dict[str, Any]:
     metrics = ("truncated", "fallback_used", "e2e_ms", "uia_ms", "negative_cache_hit", "circuit_open_hit",
                "visited_nodes", "candidates", "ocr_boxes", "hit", *asdict(DropStats()))
     totals = {key: sum(record[key] for record in records) for key in metrics}
-    averages = {key: round(total / max(1, runs), 4) for key, total in totals.items()}
+    averages = {key: round(total / max(1, len(records)), 4) for key, total in totals.items()}
     totals["negative_cache_hits"] = totals["negative_cache_hit"]
     totals["circuit_open_hits"] = totals["circuit_open_hit"]
     inside_count = sum(1 for delta in coord_deltas if delta["ocr_inside_uia_rect"])
@@ -244,6 +284,8 @@ def run_benchmark(mode: str, window_tag: str, runs: int) -> dict[str, Any]:
         "hwnd": target_hwnd,
         "window_rect": list(initial_rect) if initial_rect else None,
         "runs": runs,
+        "completed_runs": len(records),
+        "aborted": capture_blocked,
         "p50_ms": _percentile(latencies_ms, 50),
         "p95_ms": _percentile(latencies_ms, 95),
         "mean_ms": round(statistics.mean(latencies_ms), 2) if latencies_ms else 0.0,

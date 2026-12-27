@@ -1037,8 +1037,8 @@ class Tier0Provider:
         worker_fault = hung or req.startup_failed
         self._worker_breaker.record(worker_fault, not worker_fault, now, self._threshold, self._cooldown)
         window = self._windows.get(req.window[:2]) if req.window else None
-        if window is not None and (not worker_fault or window.open_until is not None):
-            # Even a hung half-open probe must renew this window's cooldown.
+        if window is not None and not req.startup_failed:
+            # After resolving the window, a hung call consumes both budgets.
             window.record(result.status == "timeout", success, now, self._threshold, self._cooldown)
         if self._ttl and req.window and isinstance(result, SnapshotResult):
             if (result.status == "empty_tree" and not result.truncated and result.visited_nodes > 0
@@ -1105,15 +1105,16 @@ class Tier0Provider:
             hung = not req.future.done()
             if hung:
                 req.future.cancel()
-            elif self._active is req and not req.future.cancelled():
+            elif not req.future.cancelled():
                 if result.status == "timeout":
                     # Completion may have won the slot between the wait timeout and this lock.
                     result = req.future.result()
-                self._active = None
-                self._slot.notify_all()
+                if self._active is req:
+                    self._active = None
+                    self._slot.notify_all()
             if req.generation != self._generation:
                 return req.failure("cancelled")
-            if req.remaining() <= 0 and (hung or result.status not in SAFETY_VETO_STATUSES):
+            if req.remaining() <= 0 and result.status not in SAFETY_VETO_STATUSES:
                 result = req.failure("timeout")
             self._record(req, result, hung=hung)
             return result

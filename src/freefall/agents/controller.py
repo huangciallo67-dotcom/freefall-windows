@@ -214,11 +214,14 @@ async def _screen_lookup(pool, guard, operation, deadline=None):
     """Include scheduling time. Late safety vetoes still prohibit OCR."""
     if deadline is not None and time.monotonic() >= deadline:
         raise TimeoutError
-    loop = asyncio.get_running_loop()
-    done = asyncio.Event()
+    notify = [(asyncio.get_running_loop(), asyncio.Event())]
     raw_fut = pool.submit(operation)
 
     def _signal(_f):
+        pair = notify[0]
+        if pair is None:
+            return
+        loop, done = pair
         try:
             loop.call_soon_threadsafe(done.set)
         except RuntimeError:
@@ -226,18 +229,25 @@ async def _screen_lookup(pool, guard, operation, deadline=None):
 
     # The loop notification can lag completion. Only the executor knows whether
     # cancellation prevented execution or a worker already has a verdict.
-    raw_fut.add_done_callback(_signal)
-    while not raw_fut.done():
-        if guard.stopped:
+    try:
+        raw_fut.add_done_callback(_signal)
+        while not raw_fut.done():
+            if guard.stopped:
+                raw_fut.cancel()
+                return None
+            remaining = 0.015 if deadline is None else deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                await asyncio.wait_for(notify[0][1].wait(), timeout=min(0.015, remaining))
+            except asyncio.TimeoutError:
+                pass
+    except asyncio.CancelledError:
+        if not raw_fut.done():
             raw_fut.cancel()
-            return None
-        remaining = 0.015 if deadline is None else deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        try:
-            await asyncio.wait_for(done.wait(), timeout=min(0.015, remaining))
-        except asyncio.TimeoutError:
-            pass
+        raise
+    finally:
+        notify[0] = None
     if guard.stopped:
         if not raw_fut.done():
             raw_fut.cancel()
@@ -271,6 +281,7 @@ class _Tier0Lookup:
     candidate: uia_tier0.ControlCandidate | None = None
     bypass_cache: bool = False
     wall_deadline: float = float("inf")
+    allow_ocr: bool = True
 
 
 def _invalidate_tier0(status: str) -> None:
@@ -285,7 +296,7 @@ def _invalidate_tier0(status: str) -> None:
     invalidate_cache(reason=reason)
 
 
-def _ocr_integrity_veto(info, live_info) -> str | None:
+def _ocr_integrity_veto(info, live_info, *, expected_hwnd=None, expected_pid=None) -> str | None:
     if live_info is None:
         return "unknown_integrity"
     if any(getattr(window, "uipi_blocked", False) for window in (info, live_info)):
@@ -303,6 +314,15 @@ def _ocr_integrity_veto(info, live_info) -> str | None:
     integrity = uia_tier0._integrity_status(pid)
     if integrity != "allowed":
         return "blocked_integrity" if integrity == "blocked_integrity" else "unknown_integrity"
+    if expected_hwnd is None:
+        expected_hwnd = getattr(info, "root_hwnd", None) or getattr(info, "hwnd", 0)
+    if expected_pid is None:
+        expected_pid = getattr(info, "pid", None)
+    if (type(expected_hwnd) is not int or expected_hwnd <= 0
+            or type(expected_pid) is not int or expected_pid <= 0 or expected_pid == os.getpid()):
+        return "unknown_integrity"
+    if live_hwnd != expected_hwnd or pid != expected_pid:
+        return "window_changed"
     return None
 
 
@@ -336,11 +356,12 @@ class _Tier0Router:
                 self._provider = None
 
     @staticmethod
-    async def _call(pool, guard, operation, deadline):
+    async def _call(pool, guard, operation, deadline, *, fail_closed_timeout: bool = True):
         try:
             return await _screen_lookup(pool, guard, operation, deadline)
         except _InFlightTimeoutError:
-            return uia_tier0.RevalidateResult("unknown_integrity", error="InFlightTimeout")
+            status = "unknown_integrity" if fail_closed_timeout else "timeout"
+            return uia_tier0.RevalidateResult(status, error="InFlightTimeout")
         except TimeoutError:
             return uia_tier0.RevalidateResult("timeout")
         except PermissionError:
@@ -384,7 +405,7 @@ class _Tier0Router:
         for _ in range(2):
             snap = await self._call(pool, guard, partial(
                 provider.snapshot, hwnd, deadline=deadline, generation=generation,
-            ), deadline)
+            ), deadline, fail_closed_timeout=False)
             if snap is None:
                 return finish("cancelled")
             if snap.status in uia_tier0.SAFETY_VETO_STATUSES:
@@ -392,6 +413,9 @@ class _Tier0Router:
                     _invalidate_tier0(snap.status)
                 return finish(snap.status)
             if snap.status != "ok":
+                if snap.status == "timeout":
+                    _invalidate_tier0("timeout")
+                    changed = True
                 if snap.status == "empty_tree" and (snap.negative_cache_hit or not snap.truncated):
                     _invalidate_tier0("negative_cache_hit" if snap.negative_cache_hit else "empty_tree")
                     changed = True
@@ -429,6 +453,8 @@ class _Tier0Router:
             if check is None:
                 return finish("cancelled")
             status = check.status
+            if status == "timeout":
+                return _Tier0Lookup(status, deadline, generation, bypass_cache=changed, allow_ocr=False)
             if status == "ok":
                 live = check.candidate
                 if (live is None or not live.is_enabled or live.is_offscreen or live.is_password
@@ -2460,7 +2486,9 @@ class TriAgentController:
                                 and getattr(info, "safe", False) and not info.uipi_blocked)
                     desktop = (opening and info is not None and window_class in {"Progman", "WorkerW"}
                                and not info.uipi_blocked)
-                    target_hwnd = info.root_hwnd if underlying else (0 if behind_hud else guard.initial_hwnd)
+                    target_hwnd = ((getattr(info, "root_hwnd", None) or getattr(info, "hwnd", 0))
+                                   if underlying else (0 if behind_hud else guard.initial_hwnd))
+                    expected_pid = getattr(info, "pid", None)
 
                     can_remember = (opening and info is not None and target_hwnd
                                     and (desktop or getattr(info, "safe", False)) and not info.uipi_blocked)
@@ -2484,7 +2512,8 @@ class TriAgentController:
                     ocr_aborted = partial(aborted, "instant-ocr", "windows-ocr (zh-CN)")
                     # asyncio.run waits for its default pool even after cancellation.
                     timing = None
-                    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="screen-ocr")
+                    # A timed-out snapshot can still occupy its thread when fresh OCR starts.
+                    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="screen-ocr")
                     cap_backend = wgc_frame = None
 
                     class _CaptureIntegrityVeto(Exception):
@@ -2499,7 +2528,9 @@ class TriAgentController:
                             live_target = fresh_underlying[0] if fresh_underlying else None
                             if is_self_process(live_target):
                                 live_target = None
-                        return _ocr_integrity_veto(info, live_target)
+                        return _ocr_integrity_veto(
+                            info, live_target, expected_hwnd=target_hwnd, expected_pid=expected_pid,
+                        )
 
                     def capture_ocr_image():
                         nonlocal wgc_frame
@@ -2510,11 +2541,19 @@ class TriAgentController:
                             if veto := ocr_veto():
                                 raise _CaptureIntegrityVeto(veto)
                             wgc_frame = cap_backend.grab_frame(display, native_edge)
+                            if veto := ocr_veto():
+                                if wgc_frame is not None:
+                                    wgc_frame.close()
+                                    wgc_frame = None
+                                raise _CaptureIntegrityVeto(veto)
                             if wgc_frame is not None:
                                 return wgc_frame.attach_to_image(wgc_frame.image)
                         if veto := ocr_veto():
                             raise _CaptureIntegrityVeto(veto)
-                        return cap_backend.grab(display, native_edge)
+                        img = cap_backend.grab(display, native_edge)
+                        if veto := ocr_veto():
+                            raise _CaptureIntegrityVeto(veto)
+                        return img
 
                     try:
                         if guard.stopped:
@@ -2557,13 +2596,13 @@ class TriAgentController:
                                 lookup = await self._tier0.locate(
                                     target_label, target_hwnd, exclude_rect, pool, guard,
                                 )
-                                status, tier0_hit = lookup.status, lookup.candidate
-                                bypass_ocr_cache = lookup.bypass_cache
                             except PermissionError:
-                                status = "blocked_integrity"
+                                lookup = _Tier0Lookup("blocked_integrity", 0)
                             except Exception as exc:
                                 emit(f"UIA Tier 0 异常 [{type(exc).__name__}]")
-                                status = "error"
+                                lookup = _Tier0Lookup("error", 0)
+                            status, tier0_hit = lookup.status, lookup.candidate
+                            bypass_ocr_cache = lookup.bypass_cache
                             tier0_ms = (time.perf_counter() - tier0_start) * 1000
                             emit(f"UIA Tier 0 [{status}] {tier0_ms:.1f}ms")
                             if status == "password":
@@ -2574,7 +2613,7 @@ class TriAgentController:
                             if status == "cancelled" or not self.memory.current(epoch):
                                 guard.reason = "session_cancelled"
                                 return aborted("instant-uia", "windows-uia")
-                            if tier0_hit is None and not is_ocr_fallback_allowed(status):
+                            if tier0_hit is None and (not lookup.allow_ocr or not is_ocr_fallback_allowed(status)):
                                 return tier0_blocked(status)
 
                         hit = tier0_hit
@@ -2601,8 +2640,10 @@ class TriAgentController:
                             cached = None
                             if not bypass_ocr_cache:
                                 if veto := ocr_veto():
-                                    return tier0_blocked(veto)
+                                    raise _CaptureIntegrityVeto(veto)
                                 cached = take_prefetched_match(target_hwnd, display, labels[0], exclude_rect)
+                                if cached is not None and (veto := ocr_veto()):
+                                    raise _CaptureIntegrityVeto(veto)
                             if cached and _needs_pinyin_check(labels[0], cached[0]):
                                 cached = None  # Recheck against all candidates on a fresh frame.
                             emit(f"OCR 预热{'命中' if cached else '未命中'} {(time.perf_counter()-search_start)*1000:.1f}ms")
@@ -2870,6 +2911,10 @@ class TriAgentController:
                         if not ocr_failed and not text_only:
                             emit(f"本地 OCR 未在当前画面找到「{target_label}」，回退视觉大脑 ({effective_vision})")
                     except _CaptureIntegrityVeto as exc:
+                        if exc.status == "window_changed":
+                            guard.reason = "window_changed"
+                            guard.cancelled = True
+                            return ocr_aborted()
                         return tier0_blocked(exc.status)
                     finally:
                         cancelled.set()
