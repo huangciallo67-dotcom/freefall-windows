@@ -798,6 +798,73 @@ def test_dispatch_keeps_late_completed_veto(monkeypatch, status):
         assert provider.verify_point(bound(), *SAVE.rect.center).status == status
 
 
+def test_snapshot_outcome_gate_atomic_claim_and_publication():
+    gate = uia.SnapshotOutcomeGate()
+    for status in uia.OCR_FALLBACK_STATUSES | {"ok", "cancelled"}:
+        gate.publish_veto(status)
+    assert gate.veto_status is None
+    assert gate.claim_timeout_fallback() is None
+    gate.publish_veto("unknown_integrity")
+    assert gate.claim_timeout_fallback() == "unknown_integrity"
+    gate.publish_veto("blocked_integrity")
+    assert gate.veto_status == "blocked_integrity"
+
+    gate = uia.SnapshotOutcomeGate()
+    start = threading.Barrier(3, timeout=3)
+
+    def publish(status):
+        start.wait()
+        gate.publish_veto(status)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writers = [pool.submit(publish, status) for status in ("disabled", "ambiguous")]
+        start.wait()
+        claimed = gate.claim_timeout_fallback()
+        for writer in writers:
+            writer.result()
+    winner = gate.veto_status
+    assert winner in {"disabled", "ambiguous"}
+    assert claimed in {None, winner}
+    gate.publish_veto("blocked_integrity")
+    assert gate.claim_timeout_fallback() == winner
+
+
+@pytest.mark.parametrize("status", ["blocked_integrity", "unknown_integrity"])
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_snapshot_worker_publishes_veto_before_completion_even_if_cancelled(monkeypatch, status, cancelled):
+    backend = FakeBackend()
+    gate = uia.SnapshotOutcomeGate()
+    release = threading.Event()
+    observed = []
+    original = uia.Future.set_result
+
+    def inspect_completion(future, result):
+        observed.append((threading.current_thread(), gate.veto_status))
+        original(future, result)
+
+    def integrity(pid):
+        if cancelled:
+            assert release.wait(3)
+        return "unknown" if status == "unknown_integrity" else status
+
+    backend.integrity_status = integrity
+    monkeypatch.setattr(uia.Future, "set_result", inspect_completion)
+    with Tier0Provider(backend=backend) as provider:
+        try:
+            result = provider.snapshot(HWND, budget_ms=150 if cancelled else 400, outcome_gate=gate)
+            if cancelled:
+                assert result.status == "timeout" and provider._active.future.cancelled()
+                assert gate.claim_timeout_fallback() is None
+            else:
+                assert result.status == status
+        finally:
+            release.set()
+        with provider._slot:
+            assert provider._slot.wait_for(lambda: provider._active is None, timeout=2)
+        assert gate.veto_status == status
+        assert observed == ([] if cancelled else [(provider._thread, status)])
+
+
 @pytest.mark.parametrize("status", ["blocked_integrity", "unknown_integrity", "disabled"])
 @pytest.mark.parametrize("race", ["deadline", "wait_timeout", "released_slot"])
 def test_dispatch_recovers_completed_snapshot_veto_after_deadline(monkeypatch, status, race):
@@ -821,7 +888,11 @@ def test_dispatch_recovers_completed_snapshot_veto_after_deadline(monkeypatch, s
     with Tier0Provider(backend=FakeBackend(), clock=clock) as provider:
         monkeypatch.setattr(provider, "_execute", lambda backend, req: verdict)
         monkeypatch.setattr(uia.Future, "result", wait)
-        assert provider._dispatch(HWND, 400, None, None, provider._limits) is verdict
+        gate = uia.SnapshotOutcomeGate()
+        gate.publish_veto = Mock(wraps=gate.publish_veto)
+        assert provider._dispatch(HWND, 400, None, None, provider._limits, outcome_gate=gate) is verdict
+        assert gate.publish_veto.call_args_list == [call(status), call(status)]
+        assert gate.veto_status == status
         assert provider._active is None
         assert provider._worker_breaker.failures == 0
 
@@ -1782,6 +1853,50 @@ def test_benchmark_discards_frame_if_target_changes_during_grab(benchmark, monke
     assert not aborted["fallback_used"] and not result["coord_deltas"]
     cap.grab.assert_called_once()
     bench._run_winrt_pass.assert_not_called()
+
+
+@pytest.fixture(params=[(10, 10, 110, 110), (0, 0, 90, 80)], ids=["drag", "resize"])
+def changed_rect(request):
+    return request.param
+
+
+def assert_rect_drift_aborts_batch(benchmark, mode, grabs):
+    bench, cap, provider = benchmark
+    provider.snapshot.return_value = SnapshotResult("timeout", HWND, (), 0, True, 1)
+    cap.grab.return_value = Mock(size=(100, 100))
+    result = bench.run_benchmark(mode, "test", 4)
+    record, = result["records"]
+    assert result["aborted"] is True and result["completed_runs"] == 1
+    assert record["status"] == "window_changed" and record["ocr_boxes"] == 0
+    assert not record["fallback_used"] and not result["coord_deltas"]
+    assert provider.snapshot.call_count == int(mode == "tier0")
+    assert cap.grab.call_count == grabs
+    cap.grab.return_value.crop.assert_not_called()
+    bench._run_winrt_pass.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["baseline", "tier0"])
+def test_benchmark_aborts_on_rect_drift_before_grab(benchmark, monkeypatch, mode, changed_rect):
+    bench, _, _ = benchmark
+
+    def map_entry(*args):
+        monkeypatch.setattr(bench, "_foreground_hwnd_and_rect", lambda: (HWND, changed_rect))
+        return (0, 0, 100, 100)
+
+    monkeypatch.setattr(bench, "image_rect", map_entry)
+    assert_rect_drift_aborts_batch(benchmark, mode, grabs=0)
+
+
+@pytest.mark.parametrize("mode", ["baseline", "tier0"])
+def test_benchmark_discards_frame_on_rect_drift_during_grab(benchmark, monkeypatch, mode, changed_rect):
+    bench, cap, _ = benchmark
+
+    def grab(*args):
+        monkeypatch.setattr(bench, "_foreground_hwnd_and_rect", lambda: (HWND, changed_rect))
+        return cap.grab.return_value
+
+    cap.grab.side_effect = grab
+    assert_rect_drift_aborts_batch(benchmark, mode, grabs=1)
 
 
 @pytest.mark.parametrize("switch", [False, True])

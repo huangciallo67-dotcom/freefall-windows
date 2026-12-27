@@ -47,12 +47,41 @@ def is_ocr_fallback_allowed(status: str) -> bool:
 Tier0Status = Literal[
     "ok", "empty_tree", "blocked_integrity", "timeout", "circuit_open", "unavailable", "error",
     "busy", "unsupported", "cancelled", "unknown_integrity",
+    "disabled", "ambiguous", "identity_mismatch", "renamed",
 ]
 RevalidateStatus = Literal[
     "ok", "drifted", "missing", "renamed", "disabled", "blocked_integrity",
     "timeout", "circuit_open", "unavailable", "error", "cancelled",
     "incomplete", "busy", "unsupported", "ambiguous", "identity_mismatch", "unknown_integrity",
 ]
+
+
+class SnapshotOutcomeGate:
+    """Share one snapshot's veto across the MTA, executor and OCR capture checks."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._veto: Tier0Status | None = None
+        self._fallback_claimed = False
+
+    @property
+    def veto_status(self) -> Tier0Status | None:
+        with self._lock:
+            return self._veto
+
+    def publish_veto(self, status: str) -> None:
+        if status not in SAFETY_VETO_STATUSES:
+            return
+        with self._lock:
+            # A claim is provisional. Even later vetoes must reach the capture checks.
+            if self._veto is None or (self._veto == "unknown_integrity" and status == "blocked_integrity"):
+                self._veto = cast(Tier0Status, status)
+
+    def claim_timeout_fallback(self) -> Tier0Status | None:
+        with self._lock:
+            if self._veto is None:
+                self._fallback_claimed = True
+            return self._veto
 
 
 class _UiaUnsupportedError(RuntimeError):
@@ -495,6 +524,7 @@ class _Request:
     stats: DropStats = field(default_factory=DropStats)
     startup_failed: bool = False
     skipped_branch: bool = False
+    outcome_gate: SnapshotOutcomeGate | None = None
 
     def remaining(self) -> float:
         # Enforce wall time even when a test clock stands still.
@@ -1015,6 +1045,8 @@ class Tier0Provider:
                     # Never hand exceptions or their apartment-local frames to a caller.
                     req.startup_failed = isinstance(exc, _UiaUnsupportedError)
                     result = req.failure(_failure(exc), type(exc).__name__)
+                if req.outcome_gate is not None and result.status in SAFETY_VETO_STATUSES:
+                    req.outcome_gate.publish_veto(result.status)
                 with self._slot:
                     if req.generation != self._generation or req.future.cancelled():
                         self._active = None
@@ -1054,6 +1086,7 @@ class Tier0Provider:
     def _dispatch(
         self, hwnd: int, budget_ms: int, deadline: float | None, generation: int | None,
         limits: _Limits, *, point: tuple[ControlCandidate, int, int] | None = None, fresh: bool = False,
+        outcome_gate: SnapshotOutcomeGate | None = None,
     ) -> SnapshotResult | RevalidateResult:
         wall_start = time.perf_counter()
         started = self._clock()
@@ -1063,7 +1096,7 @@ class Tier0Provider:
         with self._slot:
             self._last_id += 1
             req = _Request(self._last_id, hwnd, limits, self._clock, started, end,
-                           wall_start + (end - started), self._generation, point, fresh)
+                           wall_start + (end - started), self._generation, point, fresh, outcome_gate=outcome_gate)
             if self._closed:
                 return req.failure("unavailable", "Provider closed")
             if generation is not None and generation != self._generation:
@@ -1116,6 +1149,8 @@ class Tier0Provider:
                 return req.failure("cancelled")
             if req.remaining() <= 0 and result.status not in SAFETY_VETO_STATUSES:
                 result = req.failure("timeout")
+            if req.outcome_gate is not None and result.status in SAFETY_VETO_STATUSES:
+                req.outcome_gate.publish_veto(result.status)
             self._record(req, result, hung=hung)
             return result
 
@@ -1123,9 +1158,12 @@ class Tier0Provider:
         self, hwnd: int, budget_ms: int = 400, *, max_depth: int | None = None,
         max_candidates: int | None = None, max_visited: int | None = None,
         deadline: float | None = None, generation: int | None = None, _fresh: bool = False,
+        outcome_gate: SnapshotOutcomeGate | None = None,
     ) -> SnapshotResult:
         limits = self._limits.capped(max_depth, max_candidates, max_visited)
-        return cast(SnapshotResult, self._dispatch(hwnd, budget_ms, deadline, generation, limits, fresh=_fresh))
+        return cast(SnapshotResult, self._dispatch(
+            hwnd, budget_ms, deadline, generation, limits, fresh=_fresh, outcome_gate=outcome_gate,
+        ))
 
     def revalidate(
         self, cand: ControlCandidate, hwnd: int = 0, budget_ms: int = 150, *,

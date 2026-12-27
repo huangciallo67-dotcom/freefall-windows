@@ -10,7 +10,7 @@ import weakref
 from concurrent.futures import Future
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import ANY, Mock, call
 
 import pytest
 from PIL import Image
@@ -100,7 +100,10 @@ def assert_ocr_click(screen, result):
 
 def lookup_calls(deadline, target, checked=None, count=1):
     common = {"generation": 7, "deadline": deadline}
-    calls = [call.snapshot(HWND, **common), call.revalidate(target, hwnd=HWND, budget_ms=150, **common)]
+    calls = [
+        call.snapshot(HWND, outcome_gate=ANY, **common),
+        call.revalidate(target, hwnd=HWND, budget_ms=150, **common),
+    ]
     if checked:
         calls.extend([call.verify_point(checked, *checked.rect.center, hwnd=HWND, **common)] * count)
     return calls
@@ -113,6 +116,7 @@ def test_uses_revalidated_physical_center(screen, verb, button, count):
     assert result.ok and result.meta["tier"] == "uia_tier0" and not result.meta["ocr"]
     assert (result.meta["x"], result.meta["y"]) == UPDATED.rect.center
     deadline = screen.provider.snapshot.call_args.kwargs["deadline"]
+    assert isinstance(screen.provider.snapshot.call_args.kwargs["outcome_gate"], uia.SnapshotOutcomeGate)
     assert screen.provider.method_calls == lookup_calls(deadline, TARGET, UPDATED, count)
     _win32.focus_window_at.assert_called_once_with(*UPDATED.rect.center)
     assert screen.presses() == [(*UPDATED.rect.center, button)] * count
@@ -228,6 +232,9 @@ def test_one_rescan_then_only_fresh_checked_or_ocr_coordinates(screen, status, r
     assert screen.provider.method_calls == (
         lookup_calls(deadline, TARGET) + lookup_calls(deadline, fresh, checked if recovers else None)
     )
+    first, second = (request.kwargs["outcome_gate"] for request in screen.provider.snapshot.call_args_list)
+    assert isinstance(first, uia.SnapshotOutcomeGate) and isinstance(second, uia.SnapshotOutcomeGate)
+    assert first is not second
     if recovers:
         assert result.ok and screen.presses() == [(*checked.rect.center, "left")]
         assert_no_ocr(screen)
@@ -948,6 +955,158 @@ def test_running_future_at_deadline_fails_closed_without_waiting_for_worker(scre
         screen.mouse.post.assert_not_called()
     else:
         assert [event.kind for (event,), _ in screen.mouse.post.call_args_list] == ["mouse_move"]
+
+
+@pytest.mark.parametrize("exc", [TimeoutError, controller._InFlightTimeoutError])
+def test_snapshot_call_returns_published_veto_on_outer_timeout(monkeypatch, exc):
+    gate = uia.SnapshotOutcomeGate()
+
+    async def timeout(*args):
+        gate.publish_veto("disabled")
+        raise exc
+
+    monkeypatch.setattr(controller, "_screen_lookup", timeout)
+    result = asyncio.run(controller._Tier0Router._call(
+        None, None, None, 0, fail_closed_timeout=False, outcome_gate=gate,
+    ))
+    assert result == uia.RevalidateResult("disabled", error="VetoPublished")
+
+
+@pytest.mark.parametrize("status", ["blocked_integrity", "unknown_integrity"])
+def test_mta_veto_blocks_ocr_while_outer_snapshot_future_is_running(screen, monkeypatch, status):
+    backend = Mock()
+    backend.window_info.return_value = (HWND, WINDOW.pid)
+    backend.integrity_status.return_value = "unknown" if status == "unknown_integrity" else status
+    monkeypatch.setattr(uia, "_integrity_status", lambda pid: "allowed")
+    screen.app.config.uia_tier0_budget_ms = 150
+    release, stalled = threading.Event(), threading.Event()
+    pool = controller.ThreadPoolExecutor(max_workers=2)
+    submit = pool.submit
+    futures = []
+
+    def stall_return(operation):
+        result = operation()
+        assert result.status == operation.keywords["outcome_gate"].veto_status == status
+        stalled.set()
+        assert release.wait(3)
+        return result
+
+    def schedule(operation):
+        future = submit(stall_return, operation)
+        future.cancel = Mock(wraps=future.cancel)
+        futures.append(future)
+        return future
+
+    monkeypatch.setattr(pool, "submit", schedule)
+    monkeypatch.setattr(controller, "ThreadPoolExecutor", Mock(return_value=pool))
+    with Tier0Provider(backend=backend) as provider, pool:
+        screen.factory.return_value = provider
+        try:
+            result = screen.run()
+            future, = futures
+            assert stalled.is_set() and future.running() and not future.done()
+            future.cancel.assert_called_once()
+            assert not result.ok and result.meta["blocked"] and result.meta["status"] == status
+            assert result.meta["ocr"] is False
+            assert_no_ocr(screen)
+            screen.mouse.post.assert_not_called()
+        finally:
+            release.set()
+        assert future.result(timeout=2).status == status
+
+
+def test_snapshot_timeout_result_rechecks_published_veto(screen, monkeypatch):
+    def timeout(hwnd, *, deadline, generation, outcome_gate):
+        outcome_gate.publish_veto("blocked_integrity")
+        return snapshot(status="timeout")
+
+    screen.provider.snapshot.side_effect = timeout
+    invalidate = Mock()
+    monkeypatch.setattr(controller, "_invalidate_tier0", invalidate)
+    result = screen.run()
+    assert not result.ok and result.meta["blocked"] and result.meta["status"] == "blocked_integrity"
+    invalidate.assert_not_called()
+    assert_no_ocr(screen)
+    screen.mouse.post.assert_not_called()
+
+
+@pytest.mark.parametrize("during_probe", [False, True])
+@pytest.mark.parametrize("wgc", [False, True])
+@pytest.mark.parametrize("status", ["blocked_integrity", "unknown_integrity"])
+def test_late_snapshot_veto_after_timeout_claim_blocks_capture(screen, monkeypatch, status, wgc, during_probe):
+    screen.capture.supports_wgc_frame = wgc
+
+    def timeout(hwnd, *, deadline, generation, outcome_gate):
+        outcome_gate.claim_timeout_fallback = Mock(wraps=outcome_gate.claim_timeout_fallback)
+        return snapshot(status="timeout")
+
+    def publish():
+        gate = screen.provider.snapshot.call_args.kwargs["outcome_gate"]
+        gate.claim_timeout_fallback.assert_called_once_with()
+        assert gate.veto_status is None
+        gate.publish_veto(status)
+
+    def before_capture(prefer):
+        if not during_probe:
+            publish()
+        return screen.capture
+
+    def probe(pid):
+        if during_probe:
+            publish()
+        return "allowed"
+
+    integrity = Mock(side_effect=probe)
+    monkeypatch.setattr(uia, "_integrity_status", integrity)
+    screen.provider.snapshot.side_effect = timeout
+    make = Mock(side_effect=before_capture)
+    monkeypatch.setattr("freefall.capture.backends.make_backend", make)
+    result = screen.run()
+    make.assert_called_once_with("auto")
+    assert integrity.call_count == int(during_probe)
+    assert not result.ok and result.meta["blocked"] and result.meta["status"] == status
+    assert result.meta["ocr"] is False
+    assert_no_ocr(screen)
+    screen.mouse.post.assert_not_called()
+
+
+def test_real_electron_traversal_timeout_advances_breaker_and_allows_fresh_ocr(screen, monkeypatch):
+    invalidations = seed_stale_ocr(monkeypatch)
+    search = Mock(wraps=ocr.search_text)
+    monkeypatch.setattr(ocr, "search_text", search)
+    integrity = Mock(return_value="allowed")
+    monkeypatch.setattr(uia, "_integrity_status", integrity)
+    backend = Mock()
+    backend.window_info.return_value = (HWND, WINDOW.pid, "Electron")
+    backend.is_explorer_window.return_value = False
+    backend.integrity_status.return_value = "allowed"
+    release = threading.Event()
+
+    def slow_root(hwnd, remaining_ms):
+        assert release.wait(3)
+        return None
+
+    backend.root.side_effect = slow_root
+    screen.app.config.uia_tier0_budget_ms = 150
+    with Tier0Provider(backend=backend, failure_threshold=1) as provider:
+        screen.factory.return_value = provider
+        try:
+            assert_ocr_click(screen, screen.run())
+            backend.root.assert_called_once()
+            with provider._slot:
+                req = provider._active
+                assert req.outcome_gate.veto_status is None
+                assert provider._slot.wait_for(lambda: req.future.cancelled(), timeout=1)
+                assert provider._windows[HWND, WINDOW.pid].failures == 1
+            assert provider.snapshot(HWND).status == "circuit_open"
+        finally:
+            release.set()
+    invalidations.assert_any_call(reason="uia_target_changed")
+    assert ocr._prefetched is None and ocr._OCR_CACHE.get("old", "winrt_full", "stale") is None
+    ocr.take_prefetched_match.assert_not_called()
+    screen.capture.grab.assert_called_once()
+    assert integrity.call_args_list == [call(WINDOW.pid)] * 2
+    assert search.call_args.kwargs["bypass_cache"] is True
 
 
 @pytest.mark.parametrize("in_flight", [False, True])

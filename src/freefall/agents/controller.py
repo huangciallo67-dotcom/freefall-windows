@@ -282,6 +282,7 @@ class _Tier0Lookup:
     bypass_cache: bool = False
     wall_deadline: float = float("inf")
     allow_ocr: bool = True
+    outcome_gate: uia_tier0.SnapshotOutcomeGate | None = None
 
 
 def _invalidate_tier0(status: str) -> None:
@@ -356,14 +357,20 @@ class _Tier0Router:
                 self._provider = None
 
     @staticmethod
-    async def _call(pool, guard, operation, deadline, *, fail_closed_timeout: bool = True):
+    async def _call(
+        pool, guard, operation, deadline, *, fail_closed_timeout: bool = True,
+        outcome_gate: uia_tier0.SnapshotOutcomeGate | None = None,
+    ):
         try:
             return await _screen_lookup(pool, guard, operation, deadline)
-        except _InFlightTimeoutError:
-            status = "unknown_integrity" if fail_closed_timeout else "timeout"
-            return uia_tier0.RevalidateResult(status, error="InFlightTimeout")
-        except TimeoutError:
-            return uia_tier0.RevalidateResult("timeout")
+        except TimeoutError as exc:
+            in_flight = isinstance(exc, _InFlightTimeoutError)
+            if not fail_closed_timeout and outcome_gate is not None:
+                veto = outcome_gate.claim_timeout_fallback()
+                if veto is not None:
+                    return uia_tier0.RevalidateResult(veto, error="VetoPublished")
+            status = "unknown_integrity" if fail_closed_timeout and in_flight else "timeout"
+            return uia_tier0.RevalidateResult(status, error="InFlightTimeout" if in_flight else None)
         except PermissionError:
             return uia_tier0.RevalidateResult("blocked_integrity")
         except Exception as exc:
@@ -394,18 +401,19 @@ class _Tier0Router:
         generation = provider.generation
         changed = mismatch = False
 
-        def finish(status: str) -> _Tier0Lookup:
+        def finish(status: str, *, outcome_gate: uia_tier0.SnapshotOutcomeGate | None = None) -> _Tier0Lookup:
             # A failed rescan cannot turn affirmative evidence of a rename into an OCR miss.
             if mismatch and status not in {
                 "blocked_integrity", "unknown_integrity", "cancelled", "disabled", "ambiguous",
             }:
                 status = "identity_mismatch"
-            return _Tier0Lookup(status, deadline, generation, bypass_cache=changed)
+            return _Tier0Lookup(status, deadline, generation, bypass_cache=changed, outcome_gate=outcome_gate)
 
         for _ in range(2):
+            gate = uia_tier0.SnapshotOutcomeGate()
             snap = await self._call(pool, guard, partial(
-                provider.snapshot, hwnd, deadline=deadline, generation=generation,
-            ), deadline, fail_closed_timeout=False)
+                provider.snapshot, hwnd, deadline=deadline, generation=generation, outcome_gate=gate,
+            ), deadline, fail_closed_timeout=False, outcome_gate=gate)
             if snap is None:
                 return finish("cancelled")
             if snap.status in uia_tier0.SAFETY_VETO_STATUSES:
@@ -414,8 +422,12 @@ class _Tier0Router:
                 return finish(snap.status)
             if snap.status != "ok":
                 if snap.status == "timeout":
+                    veto = gate.claim_timeout_fallback()
+                    if veto is not None:
+                        return finish(veto)
                     _invalidate_tier0("timeout")
                     changed = True
+                    return finish("timeout", outcome_gate=gate)
                 if snap.status == "empty_tree" and (snap.negative_cache_hit or not snap.truncated):
                     _invalidate_tier0("negative_cache_hit" if snap.negative_cache_hit else "empty_tree")
                     changed = True
@@ -2515,6 +2527,7 @@ class TriAgentController:
                     # A timed-out snapshot can still occupy its thread when fresh OCR starts.
                     pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="screen-ocr")
                     cap_backend = wgc_frame = None
+                    tier0_outcome_gate: uia_tier0.SnapshotOutcomeGate | None = None
 
                     class _CaptureIntegrityVeto(Exception):
                         def __init__(self, status):
@@ -2522,15 +2535,21 @@ class TriAgentController:
                             self.status = status
 
                     def ocr_veto():
+                        if tier0_outcome_gate is not None and (gate_veto := tier0_outcome_gate.veto_status):
+                            return gate_veto
                         live_target = guard.inspect()
                         if is_self_process(live_target):
                             fresh_underlying = inspect_ocr_target()
                             live_target = fresh_underlying[0] if fresh_underlying else None
                             if is_self_process(live_target):
                                 live_target = None
-                        return _ocr_integrity_veto(
+                        live_veto = _ocr_integrity_veto(
                             info, live_target, expected_hwnd=target_hwnd, expected_pid=expected_pid,
                         )
+                        # Foreground and integrity probes can outlast the pending MTA call.
+                        if tier0_outcome_gate is not None:
+                            return tier0_outcome_gate.veto_status or live_veto
+                        return live_veto
 
                     def capture_ocr_image():
                         nonlocal wgc_frame
@@ -2602,6 +2621,7 @@ class TriAgentController:
                                 emit(f"UIA Tier 0 异常 [{type(exc).__name__}]")
                                 lookup = _Tier0Lookup("error", 0)
                             status, tier0_hit = lookup.status, lookup.candidate
+                            tier0_outcome_gate = lookup.outcome_gate
                             bypass_ocr_cache = lookup.bypass_cache
                             tier0_ms = (time.perf_counter() - tier0_start) * 1000
                             emit(f"UIA Tier 0 [{status}] {tier0_ms:.1f}ms")

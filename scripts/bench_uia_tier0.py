@@ -181,22 +181,26 @@ def run_benchmark(mode: str, window_tag: str, runs: int) -> dict[str, Any]:
         return status, live_rect if allowed else None
 
     def recognize():
-        status, live_rect = live_target()
-        if live_rect is None:
+        status, entry_rect = live_target()
+        if entry_rect is None:
             return status, None
-        live_disp = _pick_display(displays, live_rect)
+        live_disp = _pick_display(displays, entry_rect)
         live_edge = max(int(live_disp.width_pt), int(live_disp.height_pt), 1920)
         # Reject an off-display rectangle before capture, then map to the actual frame size.
-        if not _valid_rect(image_rect(live_rect, live_disp, (live_disp.width_pt, live_disp.height_pt))):
+        if not _valid_rect(image_rect(entry_rect, live_disp, (live_disp.width_pt, live_disp.height_pt))):
             return "unknown_integrity", None
-        status, rect = live_target()
-        if rect is None:
+        status, pre_rect = live_target()
+        if pre_rect is None:
             return status, None
+        if pre_rect != entry_rect:
+            return "window_changed", None
         img = cap.grab(live_disp, live_edge)
-        status, rect = live_target()
-        if rect is None:
+        status, post_rect = live_target()
+        if post_rect is None:
             return status, None
-        focus = image_rect(live_rect, live_disp, img.size)
+        if post_rect != entry_rect:
+            return "window_changed", None
+        focus = image_rect(entry_rect, live_disp, img.size)
         if not _valid_rect(focus):
             return "unknown_integrity", None
         return "allowed", (_run_winrt_pass(img.crop(focus)), focus, img.size, live_disp)
