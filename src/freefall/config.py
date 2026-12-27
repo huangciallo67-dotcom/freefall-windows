@@ -72,6 +72,7 @@ def _vendors(vendor: str) -> tuple[str, ...]:
 
 
 FREEFALL_ENVS = {
+    "FREEFALL_UIA_TIER0": "uia_tier0_enabled",
     "FREEFALL_POINTER": "pointer",
     "FREEFALL_DEXTER_URL": "dexter_url",
     "FREEFALL_POINTER_GUARD_BOX": "pointer_guard_box",
@@ -89,7 +90,7 @@ CONFIG_PATHS = [
 # The user config and an explicit --config path keep full trust; environment
 # variables still apply.
 CWD_CONFIG_UNTRUSTED = frozenset({
-    "remote_mode",
+    "remote_mode", "uia_tier0_enabled",
     "base_urls", "keys", "key_envs", "decider", "risk_check", "risk_threshold", "risk_timeout_s",
     "confirmations", "planner_provider", "vision_provider", "chat_provider", "mcp_default_mode",
     "pointer", "dexter_url", "dexter_allow_cleartext", "codex_bin",
@@ -220,9 +221,11 @@ class Config:
     stt_cloud_timeout_sec: float = 4.0
 
     remote_mode: str = "off"
+    uia_tier0_enabled: bool = True
 
     def __post_init__(self) -> None:
         self.remote_mode = _checked("remote_mode", None, self.remote_mode)
+        self.uia_tier0_enabled = _checked("uia_tier0_enabled", None, self.uia_tier0_enabled)
         self.asr_language = _checked("asr_language", None, self.asr_language)
         self.mic_device = _checked("mic_device", None, self.mic_device)
         self.stt_engine = _checked("stt_engine", None, self.stt_engine)
@@ -345,7 +348,7 @@ def _checked(key: str, current: Any, value: Any) -> Any:
         if type(value) not in (int, float):
             return 4.0
         return max(0.5, min(4.0, float(value)))
-    if isinstance(current, bool):
+    if key == "uia_tier0_enabled" or isinstance(current, bool):
         expected, ok = "a boolean", isinstance(value, bool)
     elif isinstance(current, int):
         expected, ok = "an integer", isinstance(value, int) and not isinstance(value, bool)

@@ -58,7 +58,8 @@ def screen(monkeypatch):
     monkeypatch.setattr(ocr, "_run_rapid_pass", Mock(return_value=[]))
     mouse = Mock()
     monkeypatch.setattr("freefall.act.backend.make_input_backend", lambda live: mouse)
-    return ctrl.TriAgentController(Config()), mouse
+    # Exercise the OCR baseline without starting COM against the real foreground window.
+    return ctrl.TriAgentController(Config(uia_tier0_enabled=False)), mouse
 
 
 @pytest.mark.parametrize("case", ["hit", "switched", "expired", "failure", "moved", "click"])

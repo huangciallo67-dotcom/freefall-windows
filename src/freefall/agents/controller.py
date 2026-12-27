@@ -21,6 +21,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from dataclasses import dataclass, field, is_dataclass, replace
@@ -28,9 +29,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .. import instant
-from ..guide_overlay import GuideAnnotation
 from ..app_index import resolve_app_target
+from ..capture import uia_tier0
 from ..config import Config, load_config, split_spec
+from ..guide_overlay import GuideAnnotation
 from ..providers import chatgpt, presets, structured
 from ..providers.base import Message, ProviderError
 from ..redact import redact
@@ -200,6 +202,91 @@ class _ClickGuard:
                     self.reason = "window_changed"
         self.cancelled = bool(self.reason)
         return self.cancelled
+
+
+async def _screen_lookup(pool, guard, operation):
+    """Keep checking Esc and the foreground while a native lookup is in flight."""
+    future = asyncio.get_running_loop().run_in_executor(pool, operation)
+    while not future.done():
+        if guard.stopped:
+            future.cancel()
+            return None
+        await asyncio.wait([future], timeout=0.015)
+    if guard.stopped:
+        if not future.cancelled():
+            future.exception()  # Discard a late failure as well as a late hit.
+        return None
+    return future.result()
+
+
+class _Tier0Router:
+    """Share one lazy provider, including its breaker, across dispatch's shallow copies."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._provider: uia_tier0.Tier0Provider | None = None
+
+    def _get_provider(self) -> uia_tier0.Tier0Provider:
+        with self._lock:
+            if self._provider is None:
+                self._provider = uia_tier0.Tier0Provider()
+                # Session cancellation can run on the Esc hook. Never wait for COM there.
+                self._cleanup = weakref.finalize(self, self._provider.close, timeout_s=0)
+            return self._provider
+
+    def close(self) -> None:
+        with self._lock:
+            if self._provider is not None:
+                self._cleanup()
+                self._provider = None
+
+    async def locate(
+        self, label: str, hwnd: int, exclude_rect: tuple[float, float, float, float] | None,
+        pool: ThreadPoolExecutor, guard: _ClickGuard,
+    ) -> tuple[str, uia_tier0.ControlCandidate | None]:
+        from ..capture.ocr_win import invalidate_cache
+
+        name = uia_tier0._normalize(label)
+        if name == "[password]":
+            return "password", None
+        if not name or instant._RISKY_OCR.search(name.replace(" ", "")):
+            return "unsafe_label", None
+
+        def usable(cand: uia_tier0.ControlCandidate | None) -> bool:
+            if (cand is None or not cand.is_enabled or cand.is_offscreen or cand.is_password
+                    or not cand.rect.is_valid() or uia_tier0._normalize(cand.name) != name):
+                return False
+            x, y = cand.rect.center
+            return not (exclude_rect and exclude_rect[0] <= x <= exclude_rect[2]
+                        and exclude_rect[1] <= y <= exclude_rect[3])
+
+        provider = self._get_provider()
+        for _ in range(2):
+            snap = await _screen_lookup(pool, guard, partial(provider.snapshot, hwnd))
+            if snap is None:
+                return "cancelled", None
+            if snap.status != "ok":
+                return snap.status, None
+            # A partial tree cannot establish uniqueness, even with one exact name.
+            if snap.truncated or snap.hwnd != hwnd:
+                return "incomplete", None
+            matches = [c for c in snap.candidates if uia_tier0._normalize(c.name) == name]
+            if len(matches) != 1 or not usable(matches[0]):
+                return "ambiguous" if len(matches) > 1 else "miss", None
+            check = await _screen_lookup(
+                pool, guard, partial(provider.revalidate, matches[0], hwnd=hwnd, budget_ms=150),
+            )
+            if check is None:
+                return "cancelled", None
+            if check.status == "ok" and usable(check.candidate):
+                return "ok", check.candidate
+            if check.status not in {"ok", "drifted", "missing", "renamed", "disabled"}:
+                return check.status, None
+            # A prefetched OCR winner can predate the change, even with the same HWND and ROI.
+            invalidate_cache(reason="uia_target_changed")
+            if check.status == "ok":
+                return "invalid", None
+        return check.status, None
 
 
 async def _post_click(executor, guard, x, y, button, count, *, validate_point=None):
@@ -972,6 +1059,7 @@ class TriAgentController:
                  memory_ttl_s: float = 60.0, max_steps: int = 3):
         self.config = config or load_config()
         self.kernel = WindowsActionKernel(self.config)
+        self._tier0 = _Tier0Router()
         self.memory = SessionMemory(memory_ttl_s)
         self.max_steps = max(1, int(max_steps))
         clean_ws = (workspace or "").strip().strip('"').strip("'")
@@ -1375,6 +1463,7 @@ class TriAgentController:
 
         self.memory.clear()
         cancel_prefetch()
+        self._tier0.close()
 
     def _annotate(self, on_guide, bbox, label, action="click", meta=None):
         verb = {"click": "点击", "double_click": "双击", "right_click": "右键点击"}[action]
@@ -2169,27 +2258,61 @@ class TriAgentController:
                         if guard.stopped:
                             return ocr_aborted()
 
-                        display = pick_display(0)
-                        search_start = time.perf_counter()
+                        # The environment off switch also applies to an already constructed Config.
+                        uia_enabled = self.config.uia_tier0_enabled and os.getenv("FREEFALL_UIA_TIER0") != "0"
+                        tier0_hit = None
+                        foreground_click = (
+                            uia_enabled and live and not step_guide and not find_label and not behind_hud
+                            and intent is not None and intent.kind == "click_text"
+                            and target_hwnd and not instant.extract_drive_letter(target_label)
+                        )
+                        foreground = self.kernel.check_foreground(inspect_fg=lambda: info) if foreground_click else None
+                        if foreground and foreground.uipi_blocked:
+                            return local_result(False, "Windows 安全隔离（UIPI）阻止了前台窗口操作，未点击。",
+                                                reason="uipi_blocked", uipi_blocked=True, blocked=True, ocr=False)
+                        if foreground and foreground.allowed and getattr(info, "safe", False):
+                            tier0_start = time.perf_counter()
+                            try:
+                                status, tier0_hit = await self._tier0.locate(
+                                    target_label, target_hwnd, exclude_rect, pool, guard,
+                                )
+                            except PermissionError:
+                                status = "blocked_integrity"
+                            except Exception as exc:
+                                emit(f"UIA Tier 0 异常 [{type(exc).__name__}]")
+                                status = "error"
+                            tier0_ms = (time.perf_counter() - tier0_start) * 1000
+                            emit(f"UIA Tier 0 [{status}] {tier0_ms:.1f}ms")
+                            if status == "blocked_integrity":
+                                return local_result(False, "Windows 安全隔离（UIPI）阻止了读取目标窗口，未点击。",
+                                                    status=status, reason="uipi_blocked", uipi_blocked=True,
+                                                    blocked=True, tier="uia_tier0", ocr=False)
+                            if status == "password":
+                                return local_result(False, "不能使用密码占位符定位控件，未点击。",
+                                                    status=status, blocked=True, ocr=False)
+                            if guard.stopped:
+                                return aborted("instant-uia", "windows-uia")
+                            if not self.memory.current(epoch):
+                                guard.reason = "session_cancelled"
+                                return aborted("instant-uia", "windows-uia")
+
+                        hit = tier0_hit
                         uia_hit = None
-                        try_desktop_uia = (
-                            sys.platform == "win32"
-                            and not explorer
-                            and (
+                        if hit is None:
+                            display = pick_display(0)
+                            search_start = time.perf_counter()
+                            if uia_enabled and sys.platform == "win32" and not explorer and (
                                 window_class in {"Progman", "WorkerW"}
                                 or (behind_hud and underlying is None)
                                 or step_guide
-                            )
-                        )
-                        if try_desktop_uia:
-                            from ..capture.desktop_uia import find_desktop_icon
+                            ):
+                                from ..capture.desktop_uia import find_desktop_icon
 
-                            uia_hit = find_desktop_icon(labels, exclude_rect=exclude_rect, display=display)
-                        if uia_hit is not None:
-                            hit = uia_hit
-                            width = height = 0
-                            emit(f"⚡ 桌面 UIA 命中「{uia_hit.name}」@ {uia_hit.center} {uia_hit.elapsed_ms:.1f}ms")
-                        else:
+                                uia_hit = find_desktop_icon(labels, exclude_rect=exclude_rect, display=display)
+                                if uia_hit is not None:
+                                    hit = uia_hit
+                                    emit(f"⚡ 桌面 UIA 命中「{uia_hit.name}」@ {uia_hit.center} {uia_hit.elapsed_ms:.1f}ms")
+                        if hit is None:
                             cap_backend = make_backend("auto")
                             # Capture at FULL native display resolution so Chinese game/UI fonts stay razor-sharp for OCR
                             native_edge = max(int(display.width_pt), int(display.height_pt), 1920)
@@ -2242,18 +2365,10 @@ class TriAgentController:
                                         focus_rect=img_focus, bypass_cache=attempt > 0,
                                         **({"mode": mode} if mode else {}),
                                     )
-                                    future = asyncio.get_running_loop().run_in_executor(pool, recognize)
-                                    while not future.done():
-                                        if guard.stopped:
-                                            future.cancel()
-                                            return ocr_aborted()
-                                        await asyncio.wait([future], timeout=0.015)
-                                    if guard.stopped:
-                                        if not future.cancelled():
-                                            future.exception()  # Discard a late failure as well as a late hit.
-                                        return ocr_aborted()
                                     try:
-                                        result = future.result()
+                                        result = await _screen_lookup(pool, guard, recognize)
+                                        if result is None:
+                                            return ocr_aborted()
                                     except TimeoutError:
                                         return timeout_result()
                                     except Exception as ocr_exc:
@@ -2327,7 +2442,16 @@ class TriAgentController:
                         if guard.stopped:
                             return ocr_aborted()
                         if hit is not None:
-                            if uia_hit is not None:
+                            if tier0_hit is not None:
+                                # UIA supplies physical screen coordinates, including negative monitor origins.
+                                sx, sy = tier0_hit.rect.center
+                                matched_name = tier0_hit.name
+                                hit_channel, hit_model = "instant-uia", "windows-uia"
+                                meta = {
+                                    "uia": True, "ocr": False, "x": sx, "y": sy, "matched": matched_name,
+                                    "uia_ms": tier0_ms, "click_ms": 0.0, "tier": "uia_tier0", "cache_hit": False,
+                                }
+                            elif uia_hit is not None:
                                 sx, sy = float(uia_hit.center[0]), float(uia_hit.center[1])
                                 matched_name = uia_hit.name
                                 dx1, dy1 = round(display.x), round(display.y)
@@ -2381,18 +2505,19 @@ class TriAgentController:
                                 return local_result(True, f"已找到「{target_label}」。", status="done", **meta)
                             from .._win32 import focus_window_at
 
-                            point = self.kernel.check_point(sx, sy, expected_hwnd=target_hwnd if explorer else 0,
-                                                            allow_desktop=True)
+                            expected_hwnd = target_hwnd if explorer or tier0_hit is not None else 0
+                            point = self.kernel.check_point(sx, sy, expected_hwnd=expected_hwnd,
+                                                            allow_desktop=tier0_hit is None)
                             win_info = point.info
                             if guard.stopped:
-                                return ocr_aborted()
-                            if win_info.get("uipi_blocked"):
+                                return aborted(hit_channel, hit_model)
+                            if point.uipi_blocked or win_info.get("uipi_blocked"):
                                 emit("点击中止 [uipi_blocked]")
                                 win_title = win_info.get("title") or "目标窗口"
                                 return AgentResult(
                                     target="screen",
                                     ok=False,
-                                    channel="instant-ocr-uipi",
+                                    channel=hit_channel + "-uipi",
                                     model=hit_model,
                                     error=(
                                         f"已找到「{matched_name}」@ ({int(sx)}, {int(sy)})，但「{win_title}」正在以管理员权限运行，"
@@ -2404,7 +2529,7 @@ class TriAgentController:
 
                             if not point.allowed:
                                 guard.reason = "console_window" if point.reason == "console_window" else "occluded"
-                                return ocr_aborted()
+                                return aborted(hit_channel, hit_model)
 
                             # Activate target window (game/launcher) first so the first click isn't eaten by focus activation
                             from .._win32 import decide_click_count_at
@@ -2416,11 +2541,11 @@ class TriAgentController:
                             meta["click_reason"] = decision.reason
                             click_started = time.perf_counter()
                             if guard.stopped:
-                                return ocr_aborted()
+                                return aborted(hit_channel, hit_model)
                             guard.allow_hwnd(win_info.get("hwnd"))
                             focus_window_at(sx, sy)
                             if not await _post_click(executor, guard, sx, sy, click_button, click_count):
-                                return ocr_aborted()
+                                return aborted(hit_channel, hit_model)
                             meta["click_ms"] = (time.perf_counter() - click_started) * 1000
                             return AgentResult(
                                 target="screen",
