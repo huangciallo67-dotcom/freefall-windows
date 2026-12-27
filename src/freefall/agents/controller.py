@@ -32,6 +32,7 @@ from typing import Any, Callable
 from .. import instant
 from ..app_index import resolve_app_target
 from ..capture import uia_tier0
+from ..capture.uia_tier0 import is_ocr_fallback_allowed
 from ..config import Config, load_config, split_spec
 from ..guide_overlay import GuideAnnotation
 from ..providers import chatgpt, presets, structured
@@ -244,16 +245,11 @@ def _invalidate_tier0(status: str) -> None:
     from ..capture.ocr_win import invalidate_cache
 
     reason = {
+        "miss": "uia_complete_miss", "negative_cache_hit": "uia_negative_cache_hit",
         "disabled": "uia_target_disabled", "ambiguous": "uia_target_ambiguous",
         "renamed": "uia_target_mismatch", "identity_mismatch": "uia_target_mismatch",
     }.get(status, "uia_target_changed")
     invalidate_cache(reason=reason)
-
-
-_TIER0_OCR_FALLBACK = {
-    "empty_tree", "timeout", "busy", "circuit_open", "com_error", "error", "unsupported",
-    "unavailable", "incomplete", "miss", "unsafe_label",
-}
 
 
 class _Tier0Router:
@@ -300,7 +296,8 @@ class _Tier0Router:
         self, label: str, hwnd: int, exclude_rect: tuple[float, float, float, float] | None,
         pool: ThreadPoolExecutor, guard: _ClickGuard,
     ) -> _Tier0Lookup:
-        budget_s = self._config.uia_tier0_budget_ms / 1000
+        budget_ms = max(50, min(uia_tier0.MAX_BUDGET_MS, int(self._config.uia_tier0_budget_ms)))
+        budget_s = budget_ms / 1000
         # On Windows Python 3.12 the monotonic clock can tick in ~16 ms steps.
         # Bound the same interval at high resolution as well, including focus and sleeps.
         wall_deadline = time.perf_counter() + budget_s
@@ -322,7 +319,9 @@ class _Tier0Router:
 
         def finish(status: str) -> _Tier0Lookup:
             # A failed rescan cannot turn affirmative evidence of a rename into an OCR miss.
-            if mismatch and status not in {"blocked_integrity", "cancelled", "disabled", "ambiguous"}:
+            if mismatch and status not in {
+                "blocked_integrity", "unknown_integrity", "cancelled", "disabled", "ambiguous",
+            }:
                 status = "identity_mismatch"
             return _Tier0Lookup(status, deadline, generation, bypass_cache=changed)
 
@@ -333,6 +332,9 @@ class _Tier0Router:
             if snap is None:
                 return finish("cancelled")
             if snap.status != "ok":
+                if snap.status == "empty_tree" and snap.negative_cache_hit:
+                    _invalidate_tier0("negative_cache_hit")
+                    changed = True
                 if snap.status in {"disabled", "ambiguous", "identity_mismatch", "renamed"}:
                     _invalidate_tier0(snap.status)
                 if snap.status in {"drifted", "missing"}:
@@ -352,10 +354,11 @@ class _Tier0Router:
                 return finish("disabled")
             if snap.truncated:
                 return finish("incomplete")
-            if not matches:
-                return finish("miss")
-            target = matches[0]
-            if target.is_password or target.is_offscreen or not target.rect.is_valid() or excluded(target):
+            target = matches[0] if matches else None
+            if (target is None or target.is_password or target.is_offscreen
+                    or not target.rect.is_valid() or excluded(target)):
+                _invalidate_tier0("miss")
+                changed = True
                 return finish("miss")
             if target.hwnd and target.hwnd != hwnd:
                 _invalidate_tier0("identity_mismatch")
@@ -387,7 +390,8 @@ class _Tier0Router:
             _invalidate_tier0(status)
             changed = True
             mismatch |= status in {"renamed", "identity_mismatch"}
-        return finish(status)
+        # Both attempts lost the target. Route the miss to a fresh OCR frame.
+        return finish("miss" if status in {"drifted", "missing"} else status)
 
     async def verify_point(
         self, cand: uia_tier0.ControlCandidate, x: int, y: int, *, hwnd: int,
@@ -2445,6 +2449,10 @@ class TriAgentController:
                         bypass_ocr_cache = False
 
                         def tier0_blocked(status):
+                            if status == "unknown_integrity":
+                                return local_result(False, "无法确认目标窗口的安全级别，已停止读取和点击。",
+                                                    status=status, reason=status, blocked=True,
+                                                    tier="uia_tier0", ocr=False)
                             if status == "blocked_integrity":
                                 return local_result(False, "Windows 安全隔离（UIPI）阻止了读取目标窗口，未点击。",
                                                     status=status, reason="uipi_blocked", uipi_blocked=True,
@@ -2490,9 +2498,8 @@ class TriAgentController:
                             if status == "cancelled" or not self.memory.current(epoch):
                                 guard.reason = "session_cancelled"
                                 return aborted("instant-uia", "windows-uia")
-                            if tier0_hit is None and status not in _TIER0_OCR_FALLBACK:
-                                if status not in {"drifted", "missing"} or not bypass_ocr_cache:
-                                    return tier0_blocked(status)
+                            if tier0_hit is None and not is_ocr_fallback_allowed(status):
+                                return tier0_blocked(status)
 
                         hit = tier0_hit
                         uia_hit = None
@@ -2743,6 +2750,8 @@ class TriAgentController:
                             if guard.stopped:
                                 return aborted(hit_channel, hit_model)
                             guard.allow_hwnd(win_info.get("hwnd"))
+                            # Win32 focus_window_at is synchronous and cannot be preempted mid-call.
+                            # Recheck the deadline on return and again before every physical mouse_down.
                             focused = focus_window_at(sx, sy)
                             validate = None
                             if tier0_hit is not None:

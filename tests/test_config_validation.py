@@ -62,3 +62,16 @@ def test_valid_values_still_load(tmp_path):
         False,
         ["com.apple.Safari"],
     )
+
+
+@pytest.mark.parametrize("value,clamped", [(49, 50), (401, 400), (2000, 400)])
+def test_uia_budget_file_is_strict_and_env_is_clamped(tmp_path, monkeypatch, value, clamped):
+    from freefall.config import Config
+
+    message = "uia_tier0_budget_ms must be an integer between 50 and 400"
+    with pytest.raises(ValueError, match=message):
+        Config(uia_tier0_budget_ms=value)
+    with pytest.raises(ValueError, match=message):
+        load_config(write(tmp_path, f"uia_tier0_budget_ms = {value}\n"))
+    monkeypatch.setenv("FREEFALL_UIA_TIER0_BUDGET_MS", str(value))
+    assert load_config(write(tmp_path, "")).uia_tier0_budget_ms == clamped

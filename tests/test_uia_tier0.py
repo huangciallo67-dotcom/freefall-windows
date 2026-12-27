@@ -161,7 +161,7 @@ def test_startup_failure_is_unavailable_and_does_not_uninitialize():
 def test_depth_stops_entire_walk_without_visiting_other_siblings():
     branch = Node()
     for _ in range(50):
-        branch = Node(children=(branch,))
+        branch = Node(replace(SAVE, runtime_id=()), children=(branch,))
     backend = FakeBackend(branch, Node())
     with Tier0Provider(backend=backend, max_depth=999) as provider:
         result = provider.snapshot(HWND, max_depth=999)
@@ -175,7 +175,7 @@ def test_depth_stops_entire_walk_without_visiting_other_siblings():
     (Node(replace(SAVE, is_offscreen=True)), 3000, 0),
 ])
 def test_count_caps_stop_before_next_element(node, visited, count):
-    backend = FakeBackend(*([node] * 4000))
+    backend = FakeBackend(*([replace(node, data=replace(node.data, runtime_id=()))] * 4000))
     with Tier0Provider(backend=backend, max_candidates=9999, max_visited=9999) as provider:
         result = provider.snapshot(HWND, max_candidates=9999, max_visited=9999)
     assert result.truncated and len(result.candidates) == count
@@ -183,7 +183,7 @@ def test_count_caps_stop_before_next_element(node, visited, count):
 
 
 def test_per_request_and_constructor_caps_can_tighten_limits():
-    backend = FakeBackend(Node(), Node(), Node())
+    backend = FakeBackend(*(Node(replace(SAVE, runtime_id=(i,))) for i in range(3)))
     with Tier0Provider(backend=backend, max_candidates=2) as provider:
         first = provider.snapshot(HWND, max_candidates=10)
         second = provider.snapshot(HWND, max_visited=1)
@@ -230,24 +230,17 @@ def test_budget_exhausted_by_backend_setup_prevents_first_window_lookup():
 
 
 def test_cache_is_limited_to_metadata_and_direct_children(monkeypatch, tmp_path):
-    properties = {
-        "RuntimeId", "AutomationId", "Name", "ControlType", "BoundingRectangle",
-        "IsEnabled", "IsOffscreen", "IsPassword", "ProcessId", "NativeWindowHandle",
-    }
-    library = SimpleNamespace(
-        CUIAutomation=object(), CUIAutomation8=object(),
-        IUIAutomation=object(), IUIAutomation2=object(),
-        TreeScope_Element=1, TreeScope_Children=2,
-        **{f"UIA_{prop}PropertyId": prop for prop in properties},
-    )
+    properties = {30000, 30011, 30005, 30003, 30001, 30010, 30022, 30019, 30002, 30020, 30009, 30031}
+    library = SimpleNamespace(CLSID_CUIAutomation8=object(), IUIAutomation2=object())
     client = Mock()
-    factory = Mock()
-    factory.return_value.QueryInterface.return_value = client
-    module = SimpleNamespace(GetModule=lambda dll: library, CreateObject=factory)
+    factory = Mock(return_value=client)
+    module = SimpleNamespace(GetModule=Mock(side_effect=AssertionError), gen_dir="original")
     gen = SimpleNamespace(__path__=["original"])
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    monkeypatch.setitem(sys.modules, "comtypes", SimpleNamespace(client=module, gen=gen))
+    com = SimpleNamespace(client=module, gen=gen, CoCreateInstance=factory)
+    monkeypatch.setitem(sys.modules, "comtypes", com)
     monkeypatch.setitem(sys.modules, "comtypes.client", module)
+    monkeypatch.setattr(uia.static, "load_uia_static_bindings", lambda: library)
     root = client.ElementFromHandleBuildCache.return_value = Node(ROOT)
     child = Node()
     walker = client.ControlViewWalker
@@ -255,6 +248,7 @@ def test_cache_is_limited_to_metadata_and_direct_children(monkeypatch, tmp_path)
     walker.GetNextSiblingElementBuildCache.return_value = None
     adapter = uia._RealUiaComBackend()
     adapter._client = None
+    adapter._com = com
     backend = FakeBackend()
     backend.root = adapter.root
     backend.children = adapter.children
@@ -266,8 +260,10 @@ def test_cache_is_limited_to_metadata_and_direct_children(monkeypatch, tmp_path)
     assert cache.TreeScope == 1
     assert len(cache.method_calls) == len(properties)
     cache.AddProperty.assert_has_calls([call(prop) for prop in properties], any_order=True)
-    assert gen.__path__ == [str(tmp_path / "freefall-windows" / "comtypes_gen"), "original"]
-    assert module.gen_dir == gen.__path__[0]
+    factory.assert_called_once_with(library.CLSID_CUIAutomation8, interface=library.IUIAutomation2)
+    module.GetModule.assert_not_called()
+    assert gen.__path__ == ["original"] and module.gen_dir == "original"
+    assert not list(tmp_path.iterdir())
     assert walker.method_calls == [
         call.GetFirstChildElementBuildCache(root, cache),
         call.GetFirstChildElementBuildCache(child, cache),
@@ -289,8 +285,8 @@ def test_filters_invalid_rects_and_offscreen_but_keeps_visible_descendants_and_d
             Rect(*bounds)
     disabled = replace(SAVE, is_enabled=False)
     backend = FakeBackend(
-        *(Node(replace(SAVE, automation_id=str(i))) for i in range(len(bad))),
-        Node(replace(SAVE, is_offscreen=True), (Node(disabled),)),
+        *(Node(replace(SAVE, automation_id=str(i), runtime_id=(i,))) for i in range(len(bad))),
+        Node(replace(SAVE, is_offscreen=True, runtime_id=(42,)), (Node(disabled),)),
     )
     def read(node):
         if node.data.automation_id.isdigit():
@@ -301,7 +297,7 @@ def test_filters_invalid_rects_and_offscreen_but_keeps_visible_descendants_and_d
     backend.on_read = read
     with Tier0Provider(backend=backend) as provider:
         result = provider.snapshot(HWND)
-    assert result.status == "ok" and result.candidates == (bound(disabled, SAVE),)
+    assert result.status == "ok" and result.candidates == (bound(disabled, replace(SAVE, runtime_id=(42,))),)
     assert result.drop_stats == uia.DropStats(dropped_zero_rect=5, dropped_offscreen=1)
     assert result.visited_nodes == 7 and not result.truncated
 
@@ -389,7 +385,7 @@ def test_late_result_and_busy_request_cannot_pollute_next_call():
         if hwnd == 1:
             entered.set()
             assert release.wait(2)
-        return Node(children=(Node(replace(SAVE, name=str(hwnd))),))
+        return Node(ROOT, children=(Node(replace(SAVE, name=str(hwnd))),))
 
     backend.on_root = wait_for_release
     with Tier0Provider(backend=backend) as provider:
@@ -413,10 +409,13 @@ def test_three_timeouts_cooldown_exclusive_probe_and_recovery():
     backend = FakeBackend(Node())
     entered, release = threading.Event(), threading.Event()
 
+    backend.window_info = lambda hwnd: (hwnd or 1, 1000 + (hwnd or 1))
+    backend.window_pid = Mock(side_effect=lambda hwnd: 1000 + hwnd)
+
     def timed_root(hwnd):
-        if hwnd == 1:
+        if hwnd == 1 and clock.now < 15:
             raise TimeoutError
-        if hwnd == 2:
+        if hwnd == 1:
             entered.set()
             assert release.wait(2)
         return backend.tree
@@ -424,25 +423,31 @@ def test_three_timeouts_cooldown_exclusive_probe_and_recovery():
     backend.on_root = timed_root
     with Tier0Provider(backend=backend, clock=clock) as provider:
         assert provider.revalidate(SAVE, 1).status == "timeout"
-        assert provider.snapshot(3).status == "ok"  # breaks the timeout streak
-        for _ in range(3):
+        assert provider.snapshot(3).status == "ok"
+        for _ in range(2):
             assert provider.snapshot(1).status == "timeout"
-        count = len(backend.calls)
-        assert provider.revalidate(SAVE, 3).status == "circuit_open"
+        calls = len(backend.calls)
+        assert provider.revalidate(SAVE, 1).status == "circuit_open"
+        backend.window_pid.assert_called_once_with(1)
+        assert len(backend.calls) == calls
+        assert provider.snapshot(3).status == "ok"
+        count = sum(c[0] == "root" for c in backend.calls)
         clock.now = 14.999
-        assert provider.snapshot(3).status == "circuit_open" and len(backend.calls) == count
+        assert provider.snapshot(1).status == provider.snapshot(0).status == "circuit_open"
+        assert sum(c[0] == "root" for c in backend.calls) == count
         clock.now = 15.0
         with ThreadPoolExecutor(max_workers=1) as pool:
-            probe = pool.submit(provider.snapshot, 2)
+            probe = pool.submit(provider.snapshot, 1)
             try:
                 assert entered.wait(1)
-                concurrent = provider.snapshot(3)
+                concurrent = provider.snapshot(1)
                 assert concurrent.status == "circuit_open"
+                assert provider.snapshot(3).status == "busy"
             finally:
                 release.set()
             success = probe.result(timeout=1)
         assert success.status == "ok" and success.request_id < concurrent.request_id
-        assert provider.snapshot(3).status == "ok"
+        assert provider.snapshot(1).status == provider.snapshot(3).status == "ok"
 
 
 def test_failed_probe_reopens_for_a_full_cooldown():
@@ -450,8 +455,11 @@ def test_failed_probe_reopens_for_a_full_cooldown():
     backend = FakeBackend(Node())
     with Tier0Provider(backend=backend, clock=clock, failure_threshold=1) as provider:
         assert provider.snapshot(HWND, 0).status == "timeout"
+        backend.on_root = Mock(side_effect=TimeoutError)
+        assert provider.snapshot(HWND).status == "timeout"
         clock.now = 15
-        assert provider.snapshot(HWND, 0).status == "timeout"
+        assert provider.snapshot(HWND).status == "timeout"
+        backend.on_root = None
         clock.now = 29
         assert provider.snapshot(HWND).status == "circuit_open"
         clock.now = 30
@@ -642,7 +650,9 @@ def test_unresolved_integrity_prunes_root_child_and_hit_ancestry(pid):
     backend.pid = pid
     with Tier0Provider(backend=backend, self_hwnds=[888]) as provider:
         root = provider.snapshot(0)
-        assert root.status == "empty_tree" and root.drop_stats.dropped_pid_unknown == 1
+        assert root.status == "unknown_integrity" and root.drop_stats.dropped_pid_unknown == 1
+        assert provider.revalidate(bound()).status == "unknown_integrity"
+        assert provider.verify_point(bound(), *SAVE.rect.center).status == "unknown_integrity"
         assert not any(c[0] == "root" for c in backend.calls)
         backend.pid = PID
         snap = provider.snapshot(0)
@@ -652,7 +662,8 @@ def test_unresolved_integrity_prunes_root_child_and_hit_ancestry(pid):
         for unsafe in (Node(pid=pid), Node(pid=os.getpid()), Node(hwnd=888)):
             for path in [(unsafe,), (decorative, unsafe)]:
                 backend.path = path
-                assert provider.verify_point(bound(), *SAVE.rect.center).status != "ok"
+                expected = "unknown_integrity" if unsafe.pid == pid else "missing"
+                assert provider.verify_point(bound(), *SAVE.rect.center).status == expected
         backend.blocked.add(PID + 9)
         backend.path = (decorative, Node(pid=PID + 9))
         assert provider.verify_point(bound(), *SAVE.rect.center).status == "blocked_integrity"
@@ -677,36 +688,38 @@ def test_production_integrity_is_tri_state(monkeypatch):
     assert uia._integrity_status(PID) == "unknown"
 
 
-@pytest.mark.parametrize("stage", ["cache", "module", "factory", "query", "request", "walker"])
+@pytest.mark.parametrize("stage", ["cache", "module", "factory", "scope", "request", "walker"])
 def test_initialization_access_denied_is_unsupported_not_uipi(monkeypatch, tmp_path, stage):
     from unittest.mock import PropertyMock
 
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    module = Mock()
-    gen = SimpleNamespace(__path__=[])
-    monkeypatch.setitem(sys.modules, "comtypes", SimpleNamespace(client=module, gen=gen))
-    factory = module.CreateObject
-    client = factory.return_value.QueryInterface.return_value
-    if stage == "cache":
-        monkeypatch.setattr(uia.tempfile, "NamedTemporaryFile", Mock(side_effect=PermissionError()))
-    elif stage == "walker":
-        monkeypatch.setattr(type(client), "ControlViewWalker", PropertyMock(side_effect=PermissionError()),
-                            raising=False)
+    module = Mock(gen_dir="original")
+    gen = SimpleNamespace(__path__=["original"])
+    com = SimpleNamespace(client=module, gen=gen, CoCreateInstance=Mock())
+    monkeypatch.setitem(sys.modules, "comtypes", com)
+    bindings = Mock()
+    monkeypatch.setattr(uia.static, "load_uia_static_bindings", bindings)
+    factory = com.CoCreateInstance
+    client = factory.return_value
+    cache = client.CreateCacheRequest.return_value
+    if stage in {"walker", "scope"}:
+        obj, name = (client, "ControlViewWalker") if stage == "walker" else (cache, "TreeScope")
+        monkeypatch.setattr(type(obj), name, PropertyMock(side_effect=PermissionError()), raising=False)
     else:
-        {"module": module.GetModule, "factory": factory, "query": factory.return_value.QueryInterface,
+        {"module": bindings, "factory": factory, "cache": cache.AddProperty,
          "request": client.CreateCacheRequest}[stage].side_effect = PermissionError()
     backend = FakeBackend()
     adapter = uia._RealUiaComBackend()
     adapter._client = None
+    adapter._com = com
     backend.root = adapter.root
     backend.element_from_point = adapter.element_from_point
     with Tier0Provider(backend=backend) as provider:
         assert provider.snapshot(HWND).status == "unsupported"
         assert provider.verify_point(bound(), *SAVE.rect.center).status == "unsupported"
-    if stage == "cache":
-        module.GetModule.assert_not_called()
-    else:
-        assert module.gen_dir == str(tmp_path / "freefall-windows" / "comtypes_gen")
+    module.GetModule.assert_not_called()
+    assert module.gen_dir == "original" and gen.__path__ == ["original"]
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("stage", ["snapshot", "verify_point"])
@@ -739,7 +752,7 @@ def test_single_flight_cancel_wakes_waiter_preserves_breaker_and_daemon(stage):
             assert pending.result(timeout=0.2).status == "cancelled"
             assert provider.snapshot(HWND).status == "busy"
             assert provider.verify_point(bound(), *SAVE.rect.center, generation=0).status == "cancelled"
-            assert provider._timeouts == 1
+            assert provider._windows[HWND, PID].failures == 1
         finally:
             release.set()
         with provider._slot:
@@ -789,7 +802,7 @@ def test_wide_row_adopts_primary_label_and_preserves_identity(kind):
     fallback = replace(LABEL, control_type="Text", name=" ＳＡＶＥ ", automation_id="caption",
                        runtime_id=(6,), rect=Rect(325, 108, 400, 135))
     button = replace(LABEL, control_type="Button", automation_id="more", runtime_id=(8,), name="More")
-    backend = FakeBackend(Node(row, (Node(fallback), Node(LABEL), Node(button))))
+    backend = FakeBackend(Node(row, (Node(LABEL), Node(button))))
     with Tier0Provider(backend=backend) as provider:
         snap = provider.snapshot(0)
         target = replace(bound(row), rect=LABEL.rect, primary_label_runtime_id=(7,),
@@ -805,9 +818,9 @@ def test_wide_row_adopts_primary_label_and_preserves_identity(kind):
         backend.path = (Node(LABEL), Node(replace(row, runtime_id=(9,))))
         assert provider.verify_point(target, *target.rect.center).status != "ok"
         backend.tree = Node(ROOT, (Node(row, (
-            Node(replace(LABEL, is_offscreen=True)),
+            Node(replace(LABEL, is_offscreen=True, runtime_id=(2,), automation_id="hidden")),
             Node(replace(LABEL, rect=Rect(250, 100, 320, 140), name="Outside")),
-            Node(replace(fallback, control_type="Edit")), Node(fallback),
+            Node(replace(fallback, control_type="Edit", runtime_id=(3,))), Node(fallback),
         )),))
         anchored = provider.snapshot(HWND).candidates[0]
         assert anchored.rect == fallback.rect and anchored.primary_label_runtime_id == (6,)
@@ -817,7 +830,8 @@ def test_wide_row_adopts_primary_label_and_preserves_identity(kind):
 
 @pytest.mark.parametrize("kind", ["Button", "CheckBox", "ComboBox", "Edit", "Hyperlink", "MenuItem",
                                   "RadioButton", "Slider", "Spinner", "SplitButton", "TabItem", "Thumb",
-                                  "ScrollBar", "ToolBar", "ListItem", "TreeItem", "DataItem", "Unknown"])
+                                  "ScrollBar", "ToolBar", "ListItem", "TreeItem", "DataItem", "Unknown",
+                                  "Custom", "Pane", "Group", "Header", "TitleBar", "Separator", "StatusBar"])
 def test_interactive_hit_or_intermediate_control_never_clicks_through(kind):
     child = Node(replace(SAVE, runtime_id=(55,), control_type=kind))
     decorative = Node(replace(SAVE, runtime_id=(56,), control_type="Text"))
@@ -838,7 +852,7 @@ def test_unproven_hit_state_and_parent_step_bound():
             assert provider.verify_point(bound(), *SAVE.rect.center).status != "ok"
         assert provider.verify_point(bound(), SAVE.rect.right, SAVE.rect.top).status == "drifted"
         decorations = tuple(Node(replace(SAVE, control_type=t, runtime_id=(i,)))
-                            for i, t in enumerate(sorted(uia._DECORATIVE)))
+                            for i, t in enumerate((sorted(uia._DECORATIVE) * 5)[:9]))
         backend.path = (*decorations, Node())
         assert provider.verify_point(bound(), *SAVE.rect.center).status == "missing"
         assert sum(c[0] == "parent" for c in backend.calls) == 8
@@ -849,9 +863,9 @@ def test_unproven_hit_state_and_parent_step_bound():
 def test_electron_drop_stats_negative_ttl_window_title_pid_and_fresh_probe():
     clock = Clock()
     backend = FakeBackend(
-        Node(replace(SAVE, control_type="Pane"), (Node(replace(SAVE, name=" \t ")),)),
-        Node(replace(SAVE, is_offscreen=True)), Node(pid=0, children=(Node(),)),
-        Node(replace(SAVE, automation_id="invalid")),
+        Node(replace(SAVE, control_type="Pane", runtime_id=(1,)), (Node(replace(SAVE, name=" \t ")),)),
+        Node(replace(SAVE, is_offscreen=True, runtime_id=(2,))), Node(pid=0, children=(Node(),)),
+        Node(replace(SAVE, automation_id="invalid", runtime_id=(3,))),
     )
     backend.on_read = lambda node: None if node.data.automation_id == "invalid" else node.data
     backend.window_info = Mock(return_value=(HWND, PID, "Electron"))
@@ -861,18 +875,21 @@ def test_electron_drop_stats_negative_ttl_window_title_pid_and_fresh_probe():
         assert first.drop_stats == uia.DropStats(1, 1, 1, 1, 1, False)
         with pytest.raises(FrozenInstanceError):
             first.drop_stats.budget_hit = True
+        backend.tree = replace(backend.tree, children=tuple(n for n in backend.tree.children if n.pid))
+        clean = provider.snapshot(HWND)
+        assert not clean.negative_cache_hit and clean.visited_nodes == 4 and not clean.truncated
         clock.now = 1.999
         hit = provider.snapshot(HWND)
         assert hit.status == "empty_tree" and hit.negative_cache_hit and hit.hwnd == HWND
         assert hit.visited_nodes == 0 and not hit.truncated and hit.drop_stats == uia.DropStats()
-        assert backend.yielded == 5
+        assert backend.yielded == 9
         clock.now = 2.0
         assert not provider.snapshot(HWND).negative_cache_hit
         backend.window_info.return_value = (HWND, PID, "New tab")
         assert not provider.snapshot(HWND).negative_cache_hit
         backend.window_info.return_value = (HWND, PID + 1, "New tab")
         assert not provider.snapshot(HWND).negative_cache_hit
-        assert backend.yielded == 20
+        assert backend.yielded == 21
         backend.blocked.add(PID + 1)
         assert provider.snapshot(HWND).status == "blocked_integrity"
         backend.blocked.clear()
@@ -974,11 +991,375 @@ def test_expired_half_open_probe_cancel_preserves_breaker_state():
             assert entered.wait(1)
             provider.cancel()
             assert future.result(timeout=0.2).status == "cancelled"
-            assert provider._open_until == 15.0 and provider._timeouts == 1
+            assert provider._windows[HWND, PID].open_until == 15.0 and provider._windows[HWND, PID].failures == 1
         finally:
             release.set()
         with provider._slot:
             assert provider._slot.wait_for(lambda: provider._active is None, timeout=1)
         backend.on_root = None
         assert provider.snapshot(HWND).status == "ok"
-        assert provider._open_until is None and provider._timeouts == 0
+        assert provider._windows[HWND, PID].open_until is None and provider._windows[HWND, PID].failures == 0
+
+
+@pytest.mark.parametrize("kind,flags", [
+    ("Text", {"is_keyboard_focusable": True}), ("Image", {"is_invokable": True}),
+    ("Custom", {}), ("Pane", {}), ("Group", {}),
+])
+@pytest.mark.parametrize("target", [ROW, SAVE])
+def test_strict_display_boundary_at_center_and_on_path(kind, flags, target):
+    backend = FakeBackend()
+    obstacle = Node(replace(target, runtime_id=(44,), control_type=kind, **flags))
+    text = Node(replace(target, runtime_id=(45,), control_type="Text"))
+    with Tier0Provider(backend=backend) as provider:
+        for path in [(obstacle, Node(target)), (text, obstacle, Node(target))]:
+            backend.path = path
+            assert provider.verify_point(bound(target), *target.rect.center).status == "identity_mismatch"
+
+
+@pytest.mark.parametrize("other", [
+    replace(LABEL, runtime_id=(22,)),
+    replace(LABEL, runtime_id=(22,), is_offscreen=True),
+    replace(LABEL, runtime_id=(22,), name="Other"),
+    replace(LABEL, runtime_id=(22,), automation_id="", control_type="Text"),
+])
+def test_conflicting_row_children_never_bind_or_suppress(other):
+    backend = FakeBackend(Node(ROW, (Node(LABEL), Node(other))))
+    with Tier0Provider(backend=backend) as provider:
+        snap = provider.snapshot(HWND)
+        assert not snap.truncated
+        row = snap.candidates[0]
+        assert row == bound(ROW) and not row.primary_label_runtime_id
+        assert bound(LABEL, ROW) in snap.candidates
+        if not other.is_offscreen:
+            assert bound(other, ROW) in snap.candidates
+        for label in (LABEL, other):
+            if label.control_type == "Edit":
+                backend.path = (Node(label), Node(ROW))
+                assert provider.verify_point(row, *label.rect.center).status == "identity_mismatch"
+
+
+@pytest.mark.parametrize("child", [
+    replace(LABEL, name="Other"), replace(LABEL, name="Other", automation_id="plain"),
+    replace(LABEL, automation_id="plain"), replace(LABEL, is_password=True),
+    replace(LABEL, runtime_id=()), replace(LABEL, is_offscreen=True), replace(LABEL, is_enabled=False),
+    replace(LABEL, rect=Rect(200, 105, 440, 135)),
+])
+def test_ineligible_edits_do_not_bind_or_verify(child):
+    backend = FakeBackend(Node(ROW, (Node(child),)))
+    backend.path = (Node(child), Node(ROW))
+    with Tier0Provider(backend=backend) as provider:
+        row = provider.snapshot(HWND).candidates[0]
+        assert row == bound(ROW)
+        assert provider.verify_point(row, *LABEL.rect.center).status == "identity_mismatch"
+
+
+def test_localized_explorer_value_only_binds_exact_runtime_id_after_complete_walk():
+    child = Node(replace(LABEL, name="名称"))
+    backend = FakeBackend(Node(ROW, (child,)))
+    backend.item_display_value = Mock(return_value="  ＳＡＶＥ ")
+    with Tier0Provider(backend=backend) as provider:
+        partial = provider.snapshot(HWND, max_visited=2)
+        assert partial.truncated and partial.candidates == (bound(ROW), bound(child.data, ROW))
+        snap = provider.snapshot(HWND)
+        row, = snap.candidates
+        assert row.rect == LABEL.rect and row.label_runtime_id == LABEL.runtime_id
+        assert backend.item_display_value.call_args.args[0] is child
+        backend.path = (child, Node(ROW))
+        assert provider.verify_point(row, *row.rect.center).status == "ok"
+        backend.path = (Node(replace(child.data, runtime_id=(12,))), Node(ROW))
+        assert provider.verify_point(row, *row.rect.center).status == "identity_mismatch"
+        backend.path = (child, Node(replace(ROW, runtime_id=(34,), control_type="Pane")), Node(ROW))
+        assert provider.verify_point(row, *row.rect.center).status == "identity_mismatch"
+        backend.item_display_value.return_value = "Other"
+        assert provider.snapshot(HWND).candidates == (bound(ROW), bound(child.data, ROW))
+
+
+def test_display_value_rechecks_password_and_reads_only_uncached_value_inside_budget():
+    adapter = uia._RealUiaComBackend()
+    adapter._client = SimpleNamespace()
+    check = Mock(return_value=80)
+    element = Mock(CachedIsPassword=True)
+    assert adapter.item_display_value(element, check) == ""
+    element.GetCurrentPropertyValue.assert_not_called()
+    element.CachedIsPassword = False
+    element.GetCurrentPropertyValue.return_value = "Save"
+    assert adapter.item_display_value(element, check) == "Save"
+    element.GetCurrentPropertyValue.assert_called_once_with(30045)
+    assert check.call_count >= 4
+    element.GetCurrentPropertyValue.side_effect = PermissionError
+    with pytest.raises(PermissionError):
+        adapter.item_display_value(element, check)
+
+
+def test_decoder_reads_cached_interaction_flags():
+    adapter = uia._RealUiaComBackend()
+    adapter._runtime_id = 30000
+    adapter._type_names = {50020: "Text"}
+    element = SimpleNamespace(
+        CachedIsPassword=False, CachedBoundingRectangle=SAVE.rect, CachedControlType=50020,
+        CachedAutomationId="caption", CachedName="Save", CachedIsEnabled=True, CachedIsOffscreen=False,
+        CachedIsKeyboardFocusable=True, GetCachedPropertyValue=Mock(side_effect={30000: (7,), 30031: True}.__getitem__),
+    )
+    decoded = adapter.candidate(element)
+    assert decoded.is_keyboard_focusable and decoded.is_invokable
+
+
+@pytest.mark.parametrize("automation_id", ["", "save"])
+def test_bare_pane_is_not_a_stable_container(automation_id):
+    pane = replace(ROOT, runtime_id=(), automation_id="", control_type="Pane")
+    button = replace(SAVE, runtime_id=(), automation_id=automation_id)
+    backend = FakeBackend(Node(pane, (Node(button),)), Node(pane))
+    with Tier0Provider(backend=backend) as provider:
+        old, = provider.snapshot(HWND).candidates
+        assert old.parent_key == "Pane:" and old.parent_runtime_id == ()
+        live = shifted(2, original=button)
+        backend.tree = Node(ROOT, (Node(pane), Node(pane, (Node(live),))), HWND)
+        backend.path = (Node(live), Node(pane), backend.tree)
+        assert provider.revalidate(old).status == "missing"
+        assert provider.verify_point(old, *old.rect.center).status == "missing"
+
+
+@pytest.mark.parametrize("automation_id", ["", "save"])
+def test_weak_identity_counts_far_siblings_before_drift(automation_id):
+    button = replace(SAVE, runtime_id=(), automation_id=automation_id)
+    far = Node(shifted(300, original=button))
+    backend = FakeBackend(Node(button), far)
+    with Tier0Provider(backend=backend) as provider:
+        assert provider.revalidate(bound(button)).status == "ambiguous"
+        backend.tree = Node(ROOT, (far,), HWND)
+        assert provider.revalidate(bound(button)).status == "drifted"
+
+
+@pytest.mark.parametrize("pid", [0, -1, PID + 2])
+def test_root_element_unknown_integrity_is_terminal(pid):
+    backend = FakeBackend(Node())
+    backend.tree = replace(backend.tree, pid=pid)
+    backend.unknown.add(pid)
+    with Tier0Provider(backend=backend) as provider:
+        snap = provider.snapshot(HWND)
+        assert snap.status == "unknown_integrity" and snap.drop_stats.dropped_pid_unknown == 1
+        assert provider.revalidate(SAVE).status == "unknown_integrity"
+        assert backend.yielded == 0
+
+
+@pytest.mark.parametrize("unknown", [True, False])
+def test_incomplete_negative_evidence_never_populates_cache(unknown):
+    backend = FakeBackend(Node(replace(SAVE, name=""), pid=0 if unknown else PID))
+    with Tier0Provider(backend=backend) as provider:
+        first = provider.snapshot(HWND, max_visited=2 if unknown else 1)
+        assert first.status == "empty_tree" and not first.candidates
+        assert first.truncated == (not unknown) and first.drop_stats.dropped_pid_unknown == int(unknown)
+        backend.tree = Node(ROOT, (Node(),))
+        second = provider.snapshot(HWND)
+        assert second.status == "ok" and not second.negative_cache_hit and second.candidates == (bound(),)
+
+
+def test_cycle_back_edge_and_duplicate_sibling_end_only_the_repeated_level():
+    a, b, c = (replace(SAVE, runtime_id=(i,)) for i in range(3))
+    backend = FakeBackend(Node(a, (Node(b, (Node(a),)),)), Node(c))
+    with Tier0Provider(backend=backend) as provider:
+        snap = provider.snapshot(HWND)
+        assert snap.truncated and snap.visited_nodes == 4
+        assert snap.candidates == (bound(a), bound(b, a), bound(c))
+        backend.tree = Node(ROOT, (Node(a), Node(a), Node(c)))
+        dup = provider.snapshot(HWND)
+        assert dup.truncated and dup.visited_nodes == 2 and dup.candidates == (bound(a),)
+        backend.tree = Node(ROOT, (Node(ROOT),))
+        assert provider.snapshot(HWND).truncated
+
+
+def test_identical_empty_ids_do_not_form_cycles_and_cousins_are_independent():
+    empty = replace(SAVE, runtime_id=())
+    backend = FakeBackend(*(Node(empty, (Node(empty), Node(SAVE))) for _ in range(3)))
+    with Tier0Provider(backend=backend) as provider:
+        snap = provider.snapshot(HWND)
+        assert not snap.truncated and snap.visited_nodes == len(snap.candidates) == 9
+
+
+def test_recycled_hwnd_resets_open_breaker_and_window_state_is_bounded():
+    backend = FakeBackend(Node())
+    backend.pid = 1001
+    backend.on_root = Mock(side_effect=TimeoutError)
+    with Tier0Provider(backend=backend) as provider:
+        for _ in range(3):
+            assert provider.snapshot(1).status == "timeout"
+        assert provider.snapshot(1).status == "circuit_open"
+        backend.pid = 1002
+        backend.on_root = None
+        assert provider.snapshot(1).status == "ok"
+        assert (1, 1001) not in provider._windows
+        for hwnd in range(2, 70):
+            assert provider.snapshot(hwnd).status == "ok"
+        assert len(provider._windows) <= 64
+
+
+def test_hung_native_calls_trip_global_worker_breaker_across_windows():
+    entered, release = threading.Event(), threading.Event()
+    backend = FakeBackend(Node())
+    clock = Clock()
+
+    def hang(hwnd):
+        entered.set()
+        assert release.wait(2)
+        return backend.tree
+
+    backend.on_root = hang
+    with Tier0Provider(backend=backend, clock=clock) as provider:
+        for hwnd in (1, 2, 3):
+            entered.clear()
+            release.clear()
+            try:
+                assert provider.snapshot(hwnd, budget_ms=60).status == "timeout"
+                assert entered.is_set()
+                assert provider.snapshot(4).status == ("busy" if hwnd < 3 else "circuit_open")
+            finally:
+                release.set()
+            with provider._slot:
+                assert provider._slot.wait_for(lambda: provider._active is None, timeout=1)
+        backend.on_root = None
+        assert provider.snapshot(4).status == "circuit_open"
+        clock.now = 15.0
+        assert provider.snapshot(4).status == "ok"
+        assert provider.snapshot(1).status == "ok"
+
+
+def test_shared_fallback_policy_is_explicit():
+    allowed = {"empty_tree", "timeout", "busy", "circuit_open", "com_error", "error", "unsupported",
+               "unavailable", "incomplete", "miss", "unsafe_label"}
+    assert uia.OCR_FALLBACK_STATUSES == allowed
+    assert all(map(uia.is_ocr_fallback_allowed, allowed))
+    assert not any(map(uia.is_ocr_fallback_allowed, [
+        "blocked_integrity", "unknown_integrity", "disabled", "ambiguous", "identity_mismatch",
+        "renamed", "password", "cancelled", "ok", "unknown",
+    ]))
+
+
+@pytest.fixture
+def benchmark(monkeypatch):
+    from contextlib import nullcontext
+    from PIL import Image
+    from scripts import bench_uia_tier0 as bench
+
+    cap = Mock(supports_wgc_frame=True)
+    cap.grab.return_value = Image.new("RGB", (100, 100))
+    provider = Mock()
+    monkeypatch.setattr(bench, "ensure_dpi_aware", Mock())
+    monkeypatch.setattr(bench, "_foreground_hwnd_and_rect", lambda: (HWND, (0, 0, 100, 100)))
+    display = SimpleNamespace(x=0, y=0, width_pt=100, height_pt=100)
+    monkeypatch.setattr(bench, "list_displays", lambda: [display])
+    monkeypatch.setattr(bench, "warm_up_ocr", Mock())
+    monkeypatch.setattr(bench, "make_backend", lambda mode: cap)
+    monkeypatch.setattr(bench, "image_rect", lambda *args: (0, 0, 100, 100))
+    monkeypatch.setattr(bench, "_run_winrt_pass", Mock(return_value=[]))
+    monkeypatch.setattr(bench, "Tier0Provider", lambda: nullcontext(provider))
+    return bench, cap, provider
+
+
+@pytest.mark.parametrize("status", [
+    "blocked_integrity", "unknown_integrity", "disabled", "ambiguous", "identity_mismatch",
+    "renamed", "cancelled", "password",
+])
+def test_benchmark_stops_before_capture_on_terminal_decisions(benchmark, status):
+    bench, cap, provider = benchmark
+    provider.snapshot.return_value = SnapshotResult(status, HWND, (), 0, False, 1)
+    result = bench.run_benchmark("tier0", "test", 1)
+    record, = result["records"]
+    assert record["status"] == status and not record["fallback_used"] and record["ocr_boxes"] == 0
+    assert result["ocr_inside_uia_rect_rate"] == 0.0
+    cap.grab.assert_not_called()
+    bench._run_winrt_pass.assert_not_called()
+
+
+@pytest.mark.parametrize("status", ["blocked_integrity", "unknown_integrity"])
+def test_benchmark_never_compares_after_integrity_stop_even_if_next_scan_succeeds(benchmark, status):
+    bench, cap, provider = benchmark
+    provider.snapshot.side_effect = [
+        SnapshotResult(status, HWND, (), 0, False, 1),
+        SnapshotResult("ok", HWND, (SAVE,), 1, False, 1),
+    ]
+    bench.run_benchmark("tier0", "test", 2)
+    cap.grab.assert_not_called()
+    bench._run_winrt_pass.assert_not_called()
+
+
+def test_benchmark_separates_circuit_and_negative_hits(benchmark):
+    bench, cap, provider = benchmark
+    provider.snapshot.side_effect = [
+        SnapshotResult("circuit_open", HWND, (), 0, False, 1, negative_cache_hit=True),
+        SnapshotResult("empty_tree", HWND, (), 0, False, 1, negative_cache_hit=True),
+        SnapshotResult("ok", HWND, (SAVE,), 1, True, 1),
+    ]
+    result = bench.run_benchmark("tier0", "test", 3)
+    assert cap.grab.call_count == bench._run_winrt_pass.call_count == 3
+    assert [r["negative_cache_hit"] for r in result["records"]] == [False, True, False]
+    assert [r["circuit_open_hit"] for r in result["records"]] == [True, False, False]
+    for key in ("negative_cache_hits", "circuit_open_hits"):
+        assert result[key] == result["totals"][key] == 1
+
+
+def test_benchmark_reports_real_column_bounds_and_inside_rate(benchmark):
+    bench, _, provider = benchmark
+    column = Rect(305, 258, 710, 287)
+    candidates = (replace(ROW, rect=column), replace(ROW, name="Load", rect=column))
+    boxes = [SimpleNamespace(text=name, bbox=(x, 260, x + 20, 280))
+             for name, x in [("Save", 315), ("Load", 710)]]
+    deltas = bench._measure_coord_delta(candidates, boxes, 0, 0, 1, 1)
+    assert deltas[0]["uia_rect"] == [305, 258, 710, 287]
+    assert deltas[0]["dx_px"] == 182 and deltas[0]["ocr_inside_uia_rect"] is True
+    assert deltas[1]["ocr_inside_uia_rect"] is False
+    provider.snapshot.return_value = SnapshotResult("ok", HWND, candidates, 2, False, 1)
+    bench._run_winrt_pass.return_value = boxes
+    result = bench.run_benchmark("tier0", "test", 1)
+    assert result["coord_deltas"] == deltas
+    assert result["ocr_inside_uia_rect_rate"] == 0.5 and result["ocr_inside_uia_rect_count"] == 1
+
+
+def test_window_breaker_failed_probe_reopens_independently_of_other_windows():
+    clock = Clock()
+    backend = FakeBackend(Node())
+    backend.window_info = lambda hwnd: (hwnd or 1, 1000 + (hwnd or 1))
+
+    def probe(hwnd):
+        if hwnd == 1 and clock.now < 15:
+            raise TimeoutError
+        if hwnd == 1 and clock.now == 15:
+            raise RuntimeError("failed half-open probe")
+        return backend.tree
+
+    backend.on_root = probe
+    with Tier0Provider(backend=backend, clock=clock) as provider:
+        for _ in range(3):
+            assert provider.snapshot(1).status == "timeout"
+        assert provider.snapshot(1).status == "circuit_open"
+        clock.now = 15
+        assert provider.snapshot(0).status == "error"
+        clock.now = 29.999
+        assert provider.snapshot(3).status == "ok"
+        assert provider.snapshot(1).status == "circuit_open"
+        clock.now = 30
+        assert provider.snapshot(1).status == "ok"
+
+
+def test_display_value_deadline_after_read_discards_entire_scan():
+    clock = Clock()
+    backend = FakeBackend(Node(ROW, (Node(replace(LABEL, name="名称")),)))
+
+    def slow_value(element, check):
+        assert check() > 0
+        clock.now = 0.401
+        return ROW.name
+
+    backend.item_display_value = slow_value
+    with Tier0Provider(backend=backend, clock=clock) as provider:
+        snap = provider.snapshot(HWND)
+        assert snap.status == "timeout" and not snap.candidates
+
+
+def test_duplicate_display_id_with_invalid_bounds_disqualifies_first_label():
+    invalid = Node(replace(LABEL, runtime_id=(20,)))
+    backend = FakeBackend(Node(ROW, (Node(LABEL), invalid)))
+    backend.on_read = lambda node: None if node is invalid else node.data
+    with Tier0Provider(backend=backend) as provider:
+        snap = provider.snapshot(HWND)
+        assert snap.candidates == (bound(ROW), bound(LABEL, ROW))
+        assert snap.drop_stats.dropped_zero_rect == 1

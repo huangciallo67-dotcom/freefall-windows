@@ -356,8 +356,8 @@ def _checked(key: str, current: Any, value: Any) -> Any:
             return 4.0
         return max(0.5, min(4.0, float(value)))
     if key == "uia_tier0_budget_ms":
-        if type(value) is not int or not 20 <= value <= 2000:
-            raise ValueError("uia_tier0_budget_ms must be an integer between 20 and 2000")
+        if type(value) is not int or not 50 <= value <= 400:
+            raise ValueError("uia_tier0_budget_ms must be an integer between 50 and 400")
         return value
     if key == "uia_tier0_negative_cache_s":
         if type(value) not in (int, float) or not 0 <= value <= 300:
@@ -456,7 +456,7 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
             if f.name in {"uia_tier0_budget_ms", "uia_tier0_negative_cache_s"}:
                 try:
                     if f.name == "uia_tier0_budget_ms":
-                        cfg.uia_tier0_budget_ms = max(20, min(2000, int(raw)))
+                        cfg.uia_tier0_budget_ms = max(50, min(400, int(raw)))
                     else:
                         ttl = float(raw)
                         if math.isfinite(ttl):

@@ -529,7 +529,7 @@ def test_invalid_focus_result_blocks_all_input(screen, focused):
     assert_no_ocr(screen)
 
 
-@pytest.mark.parametrize("failure", ["missing", "disabled", "timeout", "blocked_integrity", "unsupported"])
+@pytest.mark.parametrize("failure", ["missing", "disabled", "timeout", "blocked_integrity", "unknown_integrity", "unsupported"])
 @pytest.mark.parametrize("press", [1, 2])
 def test_double_click_hit_test_before_each_down_rejects_failed_press(screen, failure, press):
     _win32.focus_window_at.return_value = True
@@ -544,6 +544,8 @@ def test_double_click_hit_test_before_each_down_rejects_failed_press(screen, fai
     assert not result.ok and result.meta["blocked"] and not result.meta["ocr"]
     if failure == "blocked_integrity":
         assert result.meta["uipi_blocked"] and "UIPI" in result.error
+    elif failure == "unknown_integrity":
+        assert result.meta["status"] == failure
     sequence = [c.args[0].kind if c[0] == "post" else c[0] for c in order.method_calls]
     assert sequence == ["focus", "mouse_move"] + ["point", "mouse_down", "mouse_up"] * (press - 1) + ["point"]
     assert screen.presses() == [(*UPDATED.rect.center, "left")] * (press - 1)
@@ -653,7 +655,7 @@ def test_explorer_primary_label_anchor_routes_as_parent_row(screen, hit_button):
 
 
 @pytest.mark.parametrize("field,invalid", [
-    ("uia_tier0_budget_ms", [True, 20.0, 19, 2001, "400"]),
+    ("uia_tier0_budget_ms", [True, 20.0, 19, 49, 401, 2000, 2001, "400"]),
     ("uia_tier0_negative_cache_s", [False, -0.1, 300.01, float("nan"), float("inf"), "1"]),
 ])
 def test_tier0_config_rejects_invalid_values(field, invalid):
@@ -663,20 +665,20 @@ def test_tier0_config_rejects_invalid_values(field, invalid):
 
 
 @pytest.mark.parametrize("raw_ms,raw_ttl,expected", [
-    ("20", "0", (20, 0.0)), ("50", "1.25", (50, 1.25)),
-    ("2001", "999", (2000, 300.0)), ("0", "-1", (20, 0.0)),
+    ("20", "0", (50, 0.0)), ("50", "1.25", (50, 1.25)),
+    ("2001", "999", (400, 300.0)), ("0", "-1", (50, 0.0)),
     ("broken", "nan", (400, 20.0)), ("3.14", "inf", (400, 20.0)),
 ])
 def test_tier0_cwd_untrusted_and_env_safely_parsed(monkeypatch, tmp_path, raw_ms, raw_ttl, expected):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(config, "CONFIG_PATHS", [config.CWD_CONFIG])
-    config.CWD_CONFIG.write_text("uia-tier0-budget-ms = 500\nuia_tier0_negative_cache_s = 12", encoding="utf-8")
+    config.CWD_CONFIG.write_text("uia-tier0-budget-ms = 350\nuia_tier0_negative_cache_s = 12", encoding="utf-8")
     monkeypatch.delenv("FREEFALL_UIA_TIER0_BUDGET_MS", raising=False)
     monkeypatch.delenv("FREEFALL_UIA_TIER0_NEGATIVE_CACHE_S", raising=False)
     defaults = config.load_config()
     assert (defaults.uia_tier0_budget_ms, defaults.uia_tier0_negative_cache_s) == (400, 20.0)
     trusted = config.load_config(config.CWD_CONFIG)
-    assert (trusted.uia_tier0_budget_ms, trusted.uia_tier0_negative_cache_s) == (500, 12.0)
+    assert (trusted.uia_tier0_budget_ms, trusted.uia_tier0_negative_cache_s) == (350, 12.0)
     monkeypatch.setenv("FREEFALL_UIA_TIER0_BUDGET_MS", raw_ms)
     monkeypatch.setenv("FREEFALL_UIA_TIER0_NEGATIVE_CACHE_S", raw_ttl)
     cfg = config.load_config()
@@ -762,5 +764,69 @@ def test_unknown_revalidation_decision_fails_closed(screen):
     screen.provider.revalidate.return_value = uia.RevalidateResult("occluded")
     result = screen.run()
     assert not result.ok and result.meta["blocked"]
+    assert_no_ocr(screen)
+    screen.mouse.post.assert_not_called()
+
+
+@pytest.mark.parametrize("snap,reason", [
+    (snapshot(replace(TARGET, name="Send")), "uia_complete_miss"),
+    (snapshot(replace(TARGET, is_offscreen=True)), "uia_complete_miss"),
+    (snapshot(), "uia_complete_miss"),
+    (replace(snapshot(status="empty_tree"), negative_cache_hit=True), "uia_negative_cache_hit"),
+])
+def test_first_miss_or_negative_hit_requires_fresh_ocr(screen, monkeypatch, snap, reason):
+    invalidations = seed_stale_ocr(monkeypatch)
+    screen.provider.snapshot.return_value = snap
+    search = Mock(wraps=ocr.search_text)
+    monkeypatch.setattr(ocr, "search_text", search)
+    assert_ocr_click(screen, screen.run())
+    invalidations.assert_any_call(reason=reason)
+    assert ocr._prefetched is None and ocr._OCR_CACHE.get("old", "winrt_full", "stale") is None
+    ocr.take_prefetched_match.assert_not_called()
+    screen.capture.grab.assert_called_once()
+    assert search.call_args_list[0].kwargs["bypass_cache"] is True
+    assert (*TARGET.rect.center, "left") not in screen.presses()
+
+
+@pytest.mark.parametrize("stage", ["snapshot", "rescan", "revalidate", "press"])
+def test_unknown_integrity_stops_before_capture_or_press(screen, stage):
+    unknown = uia.RevalidateResult("unknown_integrity")
+    if stage == "snapshot":
+        screen.provider.snapshot.return_value = snapshot(status=unknown.status)
+    elif stage == "rescan":
+        screen.provider.snapshot.side_effect = [snapshot(TARGET), snapshot(status=unknown.status)]
+        screen.provider.revalidate.return_value = uia.RevalidateResult("renamed")
+    elif stage == "revalidate":
+        screen.provider.revalidate.return_value = unknown
+    else:
+        screen.provider.verify_point.return_value = unknown
+    result = screen.run()
+    assert not result.ok and result.meta["status"] == unknown.status
+    assert result.meta["blocked"] and not result.meta["ocr"] and result.meta["tier"] == "uia_tier0"
+    assert_no_ocr(screen)
+    assert not screen.presses()
+
+
+@pytest.mark.parametrize("configured,seconds", [(1, 0.05), (2000, 0.4)])
+def test_mutated_router_config_is_still_bounded(screen, monkeypatch, configured, seconds):
+    monkeypatch.setattr(controller, "time", SimpleNamespace(
+        monotonic=lambda: 100.0, perf_counter=time.perf_counter, sleep=time.sleep,
+    ))
+    screen.app.config.uia_tier0_budget_ms = configured
+    assert screen.run().ok
+    assert screen.provider.snapshot.call_args.kwargs["deadline"] == pytest.approx(100 + seconds)
+
+
+@pytest.mark.parametrize("pid", [0, os.getpid() + 1])
+def test_unresolved_root_process_stops_real_provider_to_controller_route(screen, pid):
+    backend = Mock()
+    backend.window_info.return_value = (HWND, pid)
+    backend.integrity_status.return_value = "unknown"
+    with Tier0Provider(backend=backend) as provider:
+        screen.factory.return_value = provider
+        result = screen.run()
+    assert not result.ok and result.meta["blocked"] and result.meta["status"] == "unknown_integrity"
+    assert result.meta["tier"] == "uia_tier0" and result.meta["ocr"] is False
+    backend.root.assert_not_called()
     assert_no_ocr(screen)
     screen.mouse.post.assert_not_called()

@@ -24,7 +24,7 @@ from freefall._win32 import ensure_dpi_aware
 from freefall.capture.backends import make_backend
 from freefall.capture.displays import list_displays
 from freefall.capture.ocr_win import _run_winrt_pass, image_rect, warm_up_ocr
-from freefall.capture.uia_tier0 import DropStats, Tier0Provider
+from freefall.capture.uia_tier0 import DropStats, Tier0Provider, is_ocr_fallback_allowed
 
 
 def _percentile(values: list[float], p: float) -> float:
@@ -82,6 +82,10 @@ def _measure_coord_delta(candidates, ocr_boxes, origin_x: float, origin_y: float
             {
                 "name": cand.name,
                 "uia_center": [ux, uy],
+                "uia_rect": [cand.rect.left, cand.rect.top, cand.rect.right, cand.rect.bottom],
+                "ocr_inside_uia_rect": bool(
+                    cand.rect.left <= ox <= cand.rect.right and cand.rect.top <= oy <= cand.rect.bottom
+                ),
                 "ocr_center": [round(ox, 2), round(oy, 2)],
                 "dx_px": dx,
                 "dy_px": dy,
@@ -124,13 +128,19 @@ def run_benchmark(mode: str, window_tag: str, runs: int) -> dict[str, Any]:
                 start = time.perf_counter()
                 snap = provider.snapshot(hwnd, budget_ms=400) if provider is not None else None
                 localized = bool(snap and snap.status == "ok" and snap.candidates and not snap.truncated)
-                fallback = snap is not None and not localized
+                fallback = False
                 ocr_count = 0
                 if localized:
                     last_candidates = snap.candidates
                 else:
-                    boxes, _, _ = recognize()
-                    ocr_count = len(boxes)
+                    if snap is not None:
+                        fallback_status = "incomplete" if snap.status == "ok" else snap.status
+                        fallback = is_ocr_fallback_allowed(fallback_status)
+                        if not fallback:
+                            last_candidates = ()
+                    if snap is None or fallback:
+                        boxes, _, _ = recognize()
+                        ocr_count = len(boxes)
                 elapsed = round((time.perf_counter() - start) * 1000, 2)
                 records.append({
                     "status": snap.status if snap else ("ok" if ocr_count else "miss"),
@@ -138,7 +148,8 @@ def run_benchmark(mode: str, window_tag: str, runs: int) -> dict[str, Any]:
                     "fallback_used": fallback,
                     "e2e_ms": elapsed,
                     "uia_ms": round(snap.elapsed_ms, 2) if snap else 0.0,
-                    "negative_cache_hit": bool(snap and snap.negative_cache_hit),
+                    "circuit_open_hit": bool(snap and snap.status == "circuit_open"),
+                    "negative_cache_hit": bool(snap and snap.negative_cache_hit and snap.status != "circuit_open"),
                     "visited_nodes": snap.visited_nodes if snap else ocr_count,
                     "candidates": len(snap.candidates) if snap else ocr_count,
                     "ocr_boxes": ocr_count,
@@ -147,7 +158,8 @@ def run_benchmark(mode: str, window_tag: str, runs: int) -> dict[str, Any]:
                 })
         _, mem_peak = tracemalloc.get_traced_memory()
         # Comparison pass is outside all timed runs.
-        if last_candidates and win_rect is not None:
+        integrity_blocked = any(r["status"] in {"blocked_integrity", "unknown_integrity"} for r in records)
+        if not integrity_blocked and last_candidates and win_rect is not None:
             boxes, focus, size = recognize()
             sx, sy = disp.width_pt / max(1, size[0]), disp.height_pt / max(1, size[1])
             coord_deltas = _measure_coord_delta(
@@ -158,10 +170,13 @@ def run_benchmark(mode: str, window_tag: str, runs: int) -> dict[str, Any]:
         if getattr(cap, "supports_wgc_frame", False) is True:
             cap.close()
 
-    metrics = ("truncated", "fallback_used", "e2e_ms", "uia_ms", "negative_cache_hit",
+    metrics = ("truncated", "fallback_used", "e2e_ms", "uia_ms", "negative_cache_hit", "circuit_open_hit",
                "visited_nodes", "candidates", "ocr_boxes", "hit", *asdict(DropStats()))
     totals = {key: sum(record[key] for record in records) for key in metrics}
     averages = {key: round(total / max(1, runs), 4) for key, total in totals.items()}
+    totals["negative_cache_hits"] = totals["negative_cache_hit"]
+    totals["circuit_open_hits"] = totals["circuit_open_hit"]
+    inside_count = sum(1 for delta in coord_deltas if delta["ocr_inside_uia_rect"])
     latencies_ms = [record["e2e_ms"] for record in records]
     return {
         "mode": mode,
@@ -177,6 +192,10 @@ def run_benchmark(mode: str, window_tag: str, runs: int) -> dict[str, Any]:
         "hit_rate": averages["hit"],
         "mem_delta_bytes": max(0, mem_peak - mem_before),
         "coord_deltas": coord_deltas,
+        "ocr_inside_uia_rect_count": inside_count,
+        "ocr_inside_uia_rect_rate": round(inside_count / len(coord_deltas), 4) if coord_deltas else 0.0,
+        "circuit_open_hits": totals["circuit_open_hits"],
+        "negative_cache_hits": totals["negative_cache_hits"],
         "latencies_ms": latencies_ms,
         "records": records,
         "totals": totals,

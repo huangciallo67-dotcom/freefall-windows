@@ -367,6 +367,14 @@ def explorer_ocr(monkeypatch, explorer):
     monkeypatch.setattr("freefall.capture.backends.make_backend", lambda _: capture)
     monkeypatch.setattr(ocr, "_OCR_CACHE", ocr.OCRFrameCache())
     monkeypatch.setattr(ocr, "take_prefetched_match", lambda *args: None)
+    # Offline rig uses synthetic hwnd=17; stub Tier 0 as an empty UIA tree instead of probing live Win32.
+    fake_tier0 = SimpleNamespace(
+        generation=0,
+        snapshot=lambda hwnd, *a, **kw: controller.uia_tier0.SnapshotResult("empty_tree", hwnd, (), 1, False, 0.0),
+        cancel=lambda: 0,
+        close=lambda timeout_s=0: None,
+    )
+    monkeypatch.setattr(controller.uia_tier0, "Tier0Provider", lambda **kw: fake_tier0)
     explorer.title = "此电脑"
     return explorer
 
