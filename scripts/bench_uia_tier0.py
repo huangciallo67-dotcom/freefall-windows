@@ -24,7 +24,7 @@ from freefall._win32 import ensure_dpi_aware
 from freefall.capture.backends import make_backend
 from freefall.capture.displays import list_displays
 from freefall.capture.ocr_win import _run_winrt_pass, image_rect, warm_up_ocr
-from freefall.capture.uia_tier0 import DropStats, Tier0Provider, is_ocr_fallback_allowed
+from freefall.capture.uia_tier0 import DropStats, Tier0Provider, _integrity_status, is_ocr_fallback_allowed
 
 
 def _percentile(values: list[float], p: float) -> float:
@@ -47,6 +47,41 @@ def _foreground_hwnd_and_rect() -> tuple[int, tuple[int, int, int, int] | None]:
     if rc.right <= rc.left or rc.bottom <= rc.top:
         return hwnd, None
     return hwnd, (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+
+
+def _window_pid(hwnd: int) -> int:
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        pid = wintypes.DWORD()
+        ctypes.set_last_error(0)
+        if user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid)):
+            return pid.value
+        if ctypes.get_last_error() == 5:
+            raise PermissionError("Window access denied")
+    except PermissionError:
+        raise
+    except (OSError, AttributeError):
+        pass
+    return 0
+
+
+def _valid_rect(rect: tuple[float, float, float, float] | None) -> bool:
+    return rect is not None and rect[2] > rect[0] and rect[3] > rect[1]
+
+
+def _check_capture_gate(hwnd: int, win_rect: tuple[int, int, int, int] | None) -> tuple[bool, str]:
+    if hwnd <= 0 or not _valid_rect(win_rect):
+        return False, "unknown_integrity"
+    try:
+        pid = _window_pid(hwnd)
+    except PermissionError:
+        return False, "blocked_integrity"
+    if pid <= 0:
+        return False, "unknown_integrity"
+    integrity = _integrity_status(pid)
+    if integrity == "allowed":
+        return True, "allowed"
+    return False, "blocked_integrity" if integrity == "blocked_integrity" else "unknown_integrity"
 
 
 def _norm(text: str) -> str:
@@ -115,10 +150,17 @@ def run_benchmark(mode: str, window_tag: str, runs: int) -> dict[str, Any]:
     cap = make_backend("auto")
 
     def recognize():
+        allowed, status = _check_capture_gate(hwnd, win_rect)
+        if not allowed:
+            return status, None
+        # Reject an off-display rectangle before capture, then map to the actual frame size.
+        if not _valid_rect(image_rect(win_rect, disp, (disp.width_pt, disp.height_pt))):
+            return "unknown_integrity", None
         img = cap.grab(disp, native_edge)
-        focus = image_rect(win_rect, disp, img.size) if win_rect else None
-        focus = focus or (0, 0, img.width, img.height)
-        return _run_winrt_pass(img.crop(focus)), focus, img.size
+        focus = image_rect(win_rect, disp, img.size)
+        if not _valid_rect(focus):
+            return "unknown_integrity", None
+        return "allowed", (_run_winrt_pass(img.crop(focus)), focus, img.size)
 
     tracemalloc.start()
     mem_before, _ = tracemalloc.get_traced_memory()
@@ -130,6 +172,7 @@ def run_benchmark(mode: str, window_tag: str, runs: int) -> dict[str, Any]:
                 localized = bool(snap and snap.status == "ok" and snap.candidates and not snap.truncated)
                 fallback = False
                 ocr_count = 0
+                status = snap.status if snap else "miss"
                 if localized:
                     last_candidates = snap.candidates
                 else:
@@ -139,11 +182,18 @@ def run_benchmark(mode: str, window_tag: str, runs: int) -> dict[str, Any]:
                         if not fallback:
                             last_candidates = ()
                     if snap is None or fallback:
-                        boxes, _, _ = recognize()
-                        ocr_count = len(boxes)
+                        gate_status, recognized = recognize()
+                        if recognized is None:
+                            status = gate_status
+                            fallback = False
+                            last_candidates = ()
+                        else:
+                            ocr_count = len(recognized[0])
+                            if snap is None and ocr_count:
+                                status = "ok"
                 elapsed = round((time.perf_counter() - start) * 1000, 2)
                 records.append({
-                    "status": snap.status if snap else ("ok" if ocr_count else "miss"),
+                    "status": status,
                     "truncated": bool(snap and snap.truncated),
                     "fallback_used": fallback,
                     "e2e_ms": elapsed,
@@ -160,11 +210,13 @@ def run_benchmark(mode: str, window_tag: str, runs: int) -> dict[str, Any]:
         # Comparison pass is outside all timed runs.
         integrity_blocked = any(r["status"] in {"blocked_integrity", "unknown_integrity"} for r in records)
         if not integrity_blocked and last_candidates and win_rect is not None:
-            boxes, focus, size = recognize()
-            sx, sy = disp.width_pt / max(1, size[0]), disp.height_pt / max(1, size[1])
-            coord_deltas = _measure_coord_delta(
-                last_candidates, boxes, disp.x + focus[0] * sx, disp.y + focus[1] * sy, sx, sy,
-            )
+            _, comparison = recognize()
+            if comparison is not None:
+                boxes, focus, size = comparison
+                sx, sy = disp.width_pt / max(1, size[0]), disp.height_pt / max(1, size[1])
+                coord_deltas = _measure_coord_delta(
+                    last_candidates, boxes, disp.x + focus[0] * sx, disp.y + focus[1] * sy, sx, sy,
+                )
     finally:
         tracemalloc.stop()
         if getattr(cap, "supports_wgc_frame", False) is True:

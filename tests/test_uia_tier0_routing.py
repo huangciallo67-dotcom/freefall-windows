@@ -48,6 +48,7 @@ def screen(monkeypatch):
     monkeypatch.setattr(uia, "Tier0Provider", factory)
     monkeypatch.setattr(desktop_uia, "find_desktop_icon", Mock(return_value=None))
     monkeypatch.setattr(_win32, "inspect_foreground_window", Mock(return_value=WINDOW))
+    monkeypatch.setattr(_win32, "_check_pid_uipi_blocked", lambda pid: False)
     monkeypatch.setattr(_win32, "inspect_ocr_target", lambda: None)
     monkeypatch.setattr(_win32, "get_active_target_window_rect", lambda: None)
     monkeypatch.setattr(_win32, "inspect_window_at", Mock(return_value={"hwnd": HWND}))
@@ -760,6 +761,71 @@ def test_deadline_includes_executor_scheduling_and_cancels_queued_work():
     operation.assert_not_called()
 
 
+@pytest.mark.parametrize("during_wait", [False, True])
+@pytest.mark.parametrize("status", [
+    "blocked_integrity", "unknown_integrity", "disabled", "ambiguous", "identity_mismatch", "renamed",
+    "permission_error",
+])
+def test_overdue_snapshot_veto_survives_executor_and_router(screen, monkeypatch, status, during_wait):
+    now = [100.0]
+    monkeypatch.setattr(controller, "time", SimpleNamespace(monotonic=lambda: now[0], perf_counter=time.perf_counter))
+    future = Mock()
+    future.done.side_effect = [False, True] if during_wait else [True]
+    future.cancelled.return_value = False
+    future.exception.return_value = PermissionError() if status == "permission_error" else None
+    future.result.return_value = snapshot(status=status)
+
+    def schedule(pool, operation):
+        now[0] += 1
+        return future
+
+    loop = SimpleNamespace(run_in_executor=schedule)
+    monkeypatch.setattr(controller, "asyncio", SimpleNamespace(run=asyncio.run, get_running_loop=lambda: loop))
+    result = screen.run()
+    expected = "blocked_integrity" if status == "permission_error" else status
+    assert not result.ok and result.meta["blocked"] and result.meta["status"] == expected
+    future.cancel.assert_not_called()
+    assert_no_ocr(screen)
+    screen.mouse.post.assert_not_called()
+
+
+@pytest.mark.parametrize("tier0", ["timeout", "off"])
+@pytest.mark.parametrize("case", [
+    "no_foreground_window", "unknown_integrity", "no_hwnd", "no_pid", "uipi", "unknown", "blocked_integrity",
+])
+def test_ocr_requires_positive_live_integrity(screen, monkeypatch, tier0, case):
+    screen.app.config.uia_tier0_enabled = tier0 != "off"
+    live = WINDOW
+    if case in {"no_foreground_window", "unknown_integrity"}:
+        live = replace(WINDOW, blocked_reason=case)
+    elif case == "no_hwnd":
+        live = replace(WINDOW, hwnd=0, root_hwnd=0)
+    elif case == "no_pid":
+        live = replace(WINDOW, pid=0)
+    elif case == "uipi":
+        live = replace(WINDOW, uipi_blocked=True)
+    else:
+        monkeypatch.setattr(uia, "_integrity_status", lambda pid: case)
+
+    def expire(*args, **kwargs):
+        _win32.inspect_foreground_window.return_value = live
+        return snapshot(status="timeout")
+
+    if tier0 == "timeout" and case != "no_hwnd":
+        screen.provider.snapshot.side_effect = expire
+    else:
+        _win32.inspect_foreground_window.return_value = live
+    result = screen.run()
+    expected = "blocked_integrity" if case in {"uipi", "blocked_integrity"} else "unknown_integrity"
+    assert not result.ok and result.meta["blocked"] and result.meta["status"] == expected
+    if tier0 == "timeout" and case != "no_hwnd":
+        screen.provider.snapshot.assert_called_once()
+    else:
+        screen.factory.assert_not_called()
+    assert_no_ocr(screen)
+    screen.mouse.post.assert_not_called()
+
+
 def test_unknown_revalidation_decision_fails_closed(screen):
     screen.provider.revalidate.return_value = uia.RevalidateResult("occluded")
     result = screen.run()
@@ -772,6 +838,7 @@ def test_unknown_revalidation_decision_fails_closed(screen):
     (snapshot(replace(TARGET, name="Send")), "uia_complete_miss"),
     (snapshot(replace(TARGET, is_offscreen=True)), "uia_complete_miss"),
     (snapshot(), "uia_complete_miss"),
+    (snapshot(status="empty_tree"), "uia_empty_tree"),
     (replace(snapshot(status="empty_tree"), negative_cache_hit=True), "uia_negative_cache_hit"),
 ])
 def test_first_miss_or_negative_hit_requires_fresh_ocr(screen, monkeypatch, snap, reason):

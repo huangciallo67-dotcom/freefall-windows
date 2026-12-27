@@ -658,15 +658,18 @@ def test_unresolved_integrity_prunes_root_child_and_hit_ancestry(pid):
         snap = provider.snapshot(0)
         assert snap.candidates == (bound(),) and snap.drop_stats.dropped_pid_unknown == 1
         assert snap.visited_nodes == 2 and backend.yielded == 2
-        decorative = Node(replace(SAVE, runtime_id=(42,), control_type="Text"))
+        target = replace(bound(ROW), primary_label_runtime_id=LABEL.runtime_id)
         for unsafe in (Node(pid=pid), Node(pid=os.getpid()), Node(hwnd=888)):
-            for path in [(unsafe,), (decorative, unsafe)]:
-                backend.path = path
-                expected = "unknown_integrity" if unsafe.pid == pid else "missing"
-                assert provider.verify_point(bound(), *SAVE.rect.center).status == expected
+            backend.path = (unsafe,)
+            expected = "unknown_integrity" if unsafe.pid == pid else "missing"
+            assert provider.verify_point(bound(), *SAVE.rect.center).status == expected
+            backend.path = (Node(LABEL), replace(unsafe, data=ROW))
+            expected = "unknown_integrity" if unsafe.pid == pid else "identity_mismatch"
+            assert provider.verify_point(target, *LABEL.rect.center).status == expected
         backend.blocked.add(PID + 9)
-        backend.path = (decorative, Node(pid=PID + 9))
-        assert provider.verify_point(bound(), *SAVE.rect.center).status == "blocked_integrity"
+        backend.path = (Node(LABEL), Node(ROW, pid=PID + 9))
+        assert provider.verify_point(target, *LABEL.rect.center).status == "blocked_integrity"
+        assert sum(c[0] == "parent" for c in backend.calls) == 4
 
 
 def test_production_integrity_is_tri_state(monkeypatch):
@@ -766,6 +769,34 @@ def test_single_flight_cancel_wakes_waiter_preserves_breaker_and_daemon(stage):
     assert not worker.is_alive()
 
 
+def test_missing_foreground_is_terminal_for_all_requests():
+    backend = FakeBackend(Node())
+    backend.window_info = Mock(return_value=(0, 0))
+    with Tier0Provider(backend=backend) as provider:
+        assert provider.snapshot(0).status == "unknown_integrity"
+        assert provider.revalidate(bound()).status == "unknown_integrity"
+        assert provider.verify_point(bound(), *SAVE.rect.center).status == "unknown_integrity"
+        assert not any(c[0] in {"root", "point"} for c in backend.calls)
+
+
+@pytest.mark.parametrize("status", [
+    "blocked_integrity", "unknown_integrity", "disabled", "ambiguous", "identity_mismatch", "renamed",
+])
+def test_dispatch_keeps_late_completed_veto(monkeypatch, status):
+    clock = Clock()
+    original = uia.Future.result
+
+    def late(future, *args, **kwargs):
+        result = original(future, *args, **kwargs)
+        clock.now = 1.0
+        return result
+
+    with Tier0Provider(backend=FakeBackend(), clock=clock) as provider:
+        monkeypatch.setattr(provider, "_execute", lambda backend, req: RevalidateResult(status))
+        monkeypatch.setattr(uia.Future, "result", late)
+        assert provider.verify_point(bound(), *SAVE.rect.center).status == status
+
+
 def test_deadline_includes_wait_and_rejects_late_completed_future(monkeypatch):
     clock = Clock()
     backend = FakeBackend(Node())
@@ -810,9 +841,12 @@ def test_wide_row_adopts_primary_label_and_preserves_identity(kind):
         assert snap.candidates == (target, bound(button, row))
         assert target.rect.center == (380, 120) and row.rect.center == (750, 120)
         assert provider.revalidate(target).candidate == target
-        for path in [(Node(row),), (Node(LABEL), Node(row)), (Node(fallback), Node(row))]:
+        for path in [(Node(row),), (Node(LABEL), Node(row))]:
             backend.path = path
             assert provider.verify_point(target, *target.rect.center).status == "ok"
+        backend.path = (Node(fallback), Node(row))
+        assert provider.verify_point(target, *target.rect.center).status == "identity_mismatch"
+        assert sum(c[0] == "parent" for c in backend.calls) == 1
         backend.path = (Node(button), Node(row))
         assert provider.verify_point(target, *target.rect.center).status == "identity_mismatch"
         backend.path = (Node(LABEL), Node(replace(row, runtime_id=(9,))))
@@ -840,7 +874,20 @@ def test_interactive_hit_or_intermediate_control_never_clicks_through(kind):
         for path in [(child, Node()), (decorative, child, Node())]:
             backend.path = path
             assert provider.verify_point(bound(), *SAVE.rect.center).status == "identity_mismatch"
-    assert sum(c[0] == "parent" for c in backend.calls) == 1
+    assert sum(c[0] == "parent" for c in backend.calls) == 0
+
+
+@pytest.mark.parametrize("target", [ROOT, SAVE, ROW])
+@pytest.mark.parametrize("kind,nonleaf", [
+    ("Text", False), ("Image", False), ("Toggle", False), ("Text", True), ("Image", True),
+])
+def test_unbound_hit_never_asks_for_parent(target, kind, nonleaf):
+    child = Node(replace(target, runtime_id=(54,), control_type=kind), (Node(),) if nonleaf else ())
+    backend = FakeBackend()
+    backend.path = (child, Node(target))
+    with Tier0Provider(backend=backend) as provider:
+        assert provider.verify_point(bound(target), *target.rect.center).status == "identity_mismatch"
+    assert sum(c[0] == "parent" for c in backend.calls) == 0
 
 
 def test_unproven_hit_state_and_parent_step_bound():
@@ -851,13 +898,14 @@ def test_unproven_hit_state_and_parent_step_bound():
             backend.path = (Node(replace(SAVE, **changed)),)
             assert provider.verify_point(bound(), *SAVE.rect.center).status != "ok"
         assert provider.verify_point(bound(), SAVE.rect.right, SAVE.rect.top).status == "drifted"
-        decorations = tuple(Node(replace(SAVE, control_type=t, runtime_id=(i,)))
-                            for i, t in enumerate((sorted(uia._DECORATIVE) * 5)[:9]))
-        backend.path = (*decorations, Node())
-        assert provider.verify_point(bound(), *SAVE.rect.center).status == "missing"
-        assert sum(c[0] == "parent" for c in backend.calls) == 8
-        backend.path = (*decorations[1:], Node())
-        assert provider.verify_point(bound(), *SAVE.rect.center).status == "ok"
+        for kind in ("Text", "Image"):
+            backend.path = (Node(replace(SAVE, control_type=kind, runtime_id=(5,))), Node())
+            assert provider.verify_point(bound(), *SAVE.rect.center).status == "identity_mismatch"
+        assert sum(c[0] == "parent" for c in backend.calls) == 0
+        target = replace(bound(ROW), primary_label_runtime_id=LABEL.runtime_id)
+        backend.path = (Node(LABEL), Node(replace(LABEL, control_type="Text", runtime_id=(6,))), Node(ROW))
+        assert provider.verify_point(target, *LABEL.rect.center).status == "identity_mismatch"
+        assert sum(c[0] == "parent" for c in backend.calls) == 1
 
 
 def test_electron_drop_stats_negative_ttl_window_title_pid_and_fresh_probe():
@@ -915,8 +963,9 @@ def test_benchmark_measures_real_fallback_path_and_reports_each_run(monkeypatch)
     clock = Clock()
     monkeypatch.setattr(bench, "time", SimpleNamespace(perf_counter=clock))
     monkeypatch.setattr(bench, "ensure_dpi_aware", Mock())
-    monkeypatch.setattr(bench, "_foreground_hwnd_and_rect", lambda: (HWND, None))
-    monkeypatch.setattr(bench, "list_displays", lambda: [SimpleNamespace(width_pt=100, height_pt=100)])
+    monkeypatch.setattr(bench, "_foreground_hwnd_and_rect", lambda: (HWND, (0, 0, 100, 100)))
+    monkeypatch.setattr(bench, "_check_capture_gate", lambda *args: (True, "allowed"))
+    monkeypatch.setattr(bench, "list_displays", lambda: [SimpleNamespace(x=0, y=0, width_pt=100, height_pt=100)])
     monkeypatch.setattr(bench, "warm_up_ocr", Mock())
     cap = Mock(supports_wgc_frame=True)
     cap.grab.return_value = Image.new("RGB", (100, 100))
@@ -924,7 +973,7 @@ def test_benchmark_measures_real_fallback_path_and_reports_each_run(monkeypatch)
 
     def read(crop):
         clock.now += 0.030
-        return [object()]
+        return [SimpleNamespace(text="Save", bbox=(0, 0, 20, 20))]
 
     recognize = Mock(side_effect=read)
     monkeypatch.setattr(bench, "_run_winrt_pass", recognize)
@@ -944,7 +993,8 @@ def test_benchmark_measures_real_fallback_path_and_reports_each_run(monkeypatch)
 
     monkeypatch.setattr(bench, "Tier0Provider", lambda: nullcontext(provider))
     result = bench.run_benchmark("tier0", "test", 4)
-    assert cap.grab.call_count == recognize.call_count == 3
+    assert cap.grab.call_count == recognize.call_count == 4  # Three timed fallbacks plus comparison.
+    assert len(result["coord_deltas"]) == 1
     assert result["latencies_ms"] == [35, 35, 35, 5]
     assert [r["status"] for r in result["records"]] == ["empty_tree", "empty_tree", "timeout", "ok"]
     assert all(set(vars(uia.DropStats())) <= record.keys() for record in result["records"])
@@ -1056,13 +1106,16 @@ def test_ineligible_edits_do_not_bind_or_verify(child):
 def test_localized_explorer_value_only_binds_exact_runtime_id_after_complete_walk():
     child = Node(replace(LABEL, name="名称"))
     backend = FakeBackend(Node(ROW, (child,)))
+    backend.is_explorer_window = Mock(return_value=True)
     backend.item_display_value = Mock(return_value="  ＳＡＶＥ ")
     with Tier0Provider(backend=backend) as provider:
         partial = provider.snapshot(HWND, max_visited=2)
         assert partial.truncated and partial.candidates == (bound(ROW), bound(child.data, ROW))
+        assert backend.item_display_value.call_count == 0
         snap = provider.snapshot(HWND)
         row, = snap.candidates
         assert row.rect == LABEL.rect and row.label_runtime_id == LABEL.runtime_id
+        assert backend.item_display_value.call_count == 1
         assert backend.item_display_value.call_args.args[0] is child
         backend.path = (child, Node(ROW))
         assert provider.verify_point(row, *row.rect.center).status == "ok"
@@ -1074,21 +1127,126 @@ def test_localized_explorer_value_only_binds_exact_runtime_id_after_complete_wal
         assert provider.snapshot(HWND).candidates == (bound(ROW), bound(child.data, ROW))
 
 
+@pytest.mark.parametrize("case", [
+    "max_visited", "max_candidates", "cycle", "skipped", "nested_skip", "duplicate", "zero_rect",
+    "password_duplicate", "offscreen_duplicate", "disabled_duplicate", "focusable_duplicate",
+    "competing_text", "non_explorer", "no_verifier", "focusable", "invokable", "password", "matching_name",
+])
+def test_display_value_never_requested_without_unique_safe_explorer_cell(case):
+    child = Node(replace(LABEL, name="Save" if case == "matching_name" else "名称",
+                         is_keyboard_focusable=case == "focusable", is_password=case == "password",
+                         is_invokable=case == "invokable"), (Node(pid=0),) if case == "nested_skip" else ())
+    duplicate = Node(replace(LABEL, runtime_id=(22,), is_password=case == "password_duplicate",
+                             is_enabled=case != "disabled_duplicate", is_offscreen=case == "offscreen_duplicate",
+                             is_keyboard_focusable=case == "focusable_duplicate"))
+    extra = {
+        "cycle": (child,), "skipped": (Node(pid=0),),
+        "competing_text": (Node(replace(LABEL, automation_id="", control_type="Text", runtime_id=(23,))),),
+    }.get(case, (duplicate,) if case.endswith("duplicate") or case == "zero_rect" else ())
+    backend = FakeBackend(Node(ROW, (child, *extra)))
+    if case == "zero_rect":
+        backend.on_read = lambda node: None if node is duplicate else node.data
+    if case != "no_verifier":
+        backend.is_explorer_window = Mock(return_value=case != "non_explorer")
+    backend.item_display_value = Mock(return_value="Save")
+    with Tier0Provider(backend=backend) as provider:
+        snap = provider.snapshot(HWND, **({case: 2} if case.startswith("max_") else {}))
+    assert snap.status == "ok"
+    assert snap.candidates[0].primary_label_runtime_id == (LABEL.runtime_id if case == "matching_name" else ())
+    assert backend.item_display_value.call_count == 0
+
+
+def live_cell(readonly=False, **changes):
+    fields = dict(CachedIsPassword=False, CurrentIsPassword=0, CurrentControlType=50004,
+                  CurrentAutomationId="System.ItemNameDisplay", CurrentIsEnabled=True, CurrentIsOffscreen=False,
+                  CurrentIsKeyboardFocusable=False, CurrentHasKeyboardFocus=0,
+                  CurrentClassName="UIProperty", CurrentFrameworkId="DirectUI")
+    element = Mock(**(fields | changes))
+    element.GetCurrentPropertyValue.side_effect = [readonly, "Save"]
+    return element
+
+
+@pytest.mark.parametrize("changes", [
+    {"CachedIsPassword": True}, {"CachedIsPassword": None}, {"CurrentIsPassword": True}, {"CurrentIsPassword": None},
+    {"CurrentIsKeyboardFocusable": True}, {"CurrentHasKeyboardFocus": True},
+    {"CurrentIsKeyboardFocusable": 0.0}, {"CurrentHasKeyboardFocus": None},
+    {"CurrentClassName": "TextBox"}, {"CurrentFrameworkId": "XAML"},
+    {"CurrentControlType": 50000}, {"CurrentControlType": 50004.0}, {"CurrentAutomationId": "Other"},
+    {"CurrentIsEnabled": False}, {"CurrentIsOffscreen": True},
+    {"readonly": None}, {"readonly": 0.0}, {"readonly": -1}, {"readonly": RuntimeError()},
+])
+def test_live_cell_denial_never_reads_value(changes):
+    adapter = uia._RealUiaComBackend()
+    adapter._client = SimpleNamespace()
+    element = live_cell(**changes)
+    assert adapter.item_display_value(element, lambda: 80) == ""
+    assert element.GetCurrentPropertyValue.call_args_list.count(call(30045)) == 0
+
+
+@pytest.mark.parametrize("readonly", [True, 1, False, 0])
+def test_verified_explorer_cell_reads_once_and_binds(readonly):
+    adapter = uia._RealUiaComBackend()
+    adapter._client = SimpleNamespace()
+    element = live_cell(readonly)
+    backend = FakeBackend(Node(ROW, (Node(replace(LABEL, name="名称")),)))
+    backend.is_explorer_window = Mock(return_value=True)
+    backend.item_display_value = lambda node, check: adapter.item_display_value(element, check)
+    with Tier0Provider(backend=backend) as provider:
+        row, = provider.snapshot(HWND).candidates
+    backend.is_explorer_window.assert_called_once_with(HWND, PID)
+    assert row.primary_label_runtime_id == LABEL.runtime_id and row.rect == LABEL.rect
+    assert element.GetCurrentPropertyValue.call_args_list == [call(30046), call(30045)]
+
+
 def test_display_value_rechecks_password_and_reads_only_uncached_value_inside_budget():
     adapter = uia._RealUiaComBackend()
     adapter._client = SimpleNamespace()
     check = Mock(return_value=80)
-    element = Mock(CachedIsPassword=True)
+    element = live_cell(CachedIsPassword=True)
     assert adapter.item_display_value(element, check) == ""
     element.GetCurrentPropertyValue.assert_not_called()
     element.CachedIsPassword = False
-    element.GetCurrentPropertyValue.return_value = "Save"
     assert adapter.item_display_value(element, check) == "Save"
-    element.GetCurrentPropertyValue.assert_called_once_with(30045)
+    assert element.GetCurrentPropertyValue.call_args_list == [call(30046), call(30045)]
     assert check.call_count >= 4
-    element.GetCurrentPropertyValue.side_effect = PermissionError
-    with pytest.raises(PermissionError):
-        adapter.item_display_value(element, check)
+    for error in (PermissionError, TimeoutError):
+        for responses in ([error], [True, error]):
+            element.GetCurrentPropertyValue.side_effect = responses
+            with pytest.raises(error):
+                adapter.item_display_value(element, check)
+
+
+@pytest.mark.parametrize("window_class,image,expected", [
+    ("CabinetWClass", "Windows/explorer.exe", True),
+    ("ExploreWClass", "Windows/explorer.exe", True),
+    ("CabinetWClass", "tmp/explorer.exe", False),
+    ("Notepad", "Windows/explorer.exe", False),
+    ("CabinetWClass", None, False),
+])
+def test_explorer_identity_requires_real_image_and_window_class(monkeypatch, window_class, image, expected):
+    user32, kernel32 = Mock(), Mock()
+    monkeypatch.setattr(uia.ctypes, "WinDLL", lambda name, **kw: {"user32": user32, "kernel32": kernel32}[name],
+                        raising=False)
+
+    def write(buffer, text):
+        buffer.value = text
+        return len(text)
+
+    user32.GetClassNameW.side_effect = lambda hwnd, buf, size: write(buf, window_class)
+    kernel32.GetSystemWindowsDirectoryW.side_effect = lambda buf, size: write(buf, os.path.normpath("C:/Windows"))
+    kernel32.OpenProcess.return_value = 1234
+    kernel32.QueryFullProcessImageNameW.side_effect = (
+        (lambda handle, flags, buf, size: write(buf, os.path.normpath("C:/" + image))) if image else OSError()
+    )
+    adapter = uia._RealUiaComBackend()
+    assert not adapter.is_explorer_window(0, PID) and not adapter.is_explorer_window(HWND, 0)
+    assert adapter.is_explorer_window(HWND, PID) is expected
+    if window_class == "Notepad":
+        kernel32.OpenProcess.assert_not_called()
+    else:
+        kernel32.OpenProcess.assert_called_once_with(0x1000, False, PID)
+        kernel32.CloseHandle.assert_called_once()
+        assert kernel32.CloseHandle.call_args.args[0].value == 1234
 
 
 def test_decoder_reads_cached_interaction_flags():
@@ -1140,6 +1298,18 @@ def test_root_element_unknown_integrity_is_terminal(pid):
         assert snap.status == "unknown_integrity" and snap.drop_stats.dropped_pid_unknown == 1
         assert provider.revalidate(SAVE).status == "unknown_integrity"
         assert backend.yielded == 0
+
+
+@pytest.mark.parametrize("child", [Node(pid=os.getpid()), Node(hwnd=888)])
+def test_self_or_excluded_branch_prevents_negative_cache(child):
+    backend = FakeBackend(child)
+    with Tier0Provider(backend=backend, self_hwnds=[888]) as provider:
+        for _ in range(2):
+            snap = provider.snapshot(HWND)
+            assert snap.status == "empty_tree" and snap.skipped_branch is True
+            assert not snap.negative_cache_hit and not snap.truncated and not provider._negative
+            assert snap.visited_nodes == 1 and snap.drop_stats.dropped_pid_unknown == 0
+    assert sum(c[0] == "root" for c in backend.calls) == 2
 
 
 @pytest.mark.parametrize("unknown", [True, False])
@@ -1245,6 +1415,8 @@ def benchmark(monkeypatch):
     provider = Mock()
     monkeypatch.setattr(bench, "ensure_dpi_aware", Mock())
     monkeypatch.setattr(bench, "_foreground_hwnd_and_rect", lambda: (HWND, (0, 0, 100, 100)))
+    monkeypatch.setattr(bench, "_window_pid", lambda hwnd: PID)
+    monkeypatch.setattr(bench, "_integrity_status", lambda pid: "allowed")
     display = SimpleNamespace(x=0, y=0, width_pt=100, height_pt=100)
     monkeypatch.setattr(bench, "list_displays", lambda: [display])
     monkeypatch.setattr(bench, "warm_up_ocr", Mock())
@@ -1280,6 +1452,33 @@ def test_benchmark_never_compares_after_integrity_stop_even_if_next_scan_succeed
     bench.run_benchmark("tier0", "test", 2)
     cap.grab.assert_not_called()
     bench._run_winrt_pass.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["baseline", "tier0"])
+@pytest.mark.parametrize("case", ["no_hwnd", "no_rect", "empty_rect", "no_pid", "denied", "blocked_integrity",
+                                  "unknown", "outside", "zero_focus"])
+def test_benchmark_capture_gate_fails_before_grab(benchmark, monkeypatch, mode, case):
+    bench, cap, provider = benchmark
+    provider.snapshot.return_value = SnapshotResult("timeout", HWND, (), 0, True, 1)
+    if case in {"no_hwnd", "no_rect", "empty_rect"}:
+        hwnd = 0 if case == "no_hwnd" else HWND
+        rect = (0, 0, 0, 5) if case == "empty_rect" else None
+        monkeypatch.setattr(bench, "_foreground_hwnd_and_rect", lambda: (hwnd, rect))
+    elif case == "no_pid":
+        monkeypatch.setattr(bench, "_window_pid", lambda hwnd: 0)
+    elif case == "denied":
+        monkeypatch.setattr(bench, "_window_pid", Mock(side_effect=PermissionError))
+    elif case == "outside":
+        monkeypatch.setattr(bench, "image_rect", lambda *args: None)
+    elif case == "zero_focus":
+        monkeypatch.setattr(bench, "image_rect", lambda *args: (0, 0, 0, 0))
+    else:
+        monkeypatch.setattr(bench, "_integrity_status", lambda pid: case)
+    record, = bench.run_benchmark(mode, "test", 1)["records"]
+    expected = "blocked_integrity" if case in {"blocked_integrity", "denied"} else "unknown_integrity"
+    assert record["status"] == expected and record["hit"] is False
+    assert record["fallback_used"] is False and record["ocr_boxes"] == 0
+    assert cap.grab.call_count == bench._run_winrt_pass.call_count == 0
 
 
 def test_benchmark_separates_circuit_and_negative_hits(benchmark):
@@ -1343,6 +1542,7 @@ def test_window_breaker_failed_probe_reopens_independently_of_other_windows():
 def test_display_value_deadline_after_read_discards_entire_scan():
     clock = Clock()
     backend = FakeBackend(Node(ROW, (Node(replace(LABEL, name="名称")),)))
+    backend.is_explorer_window = Mock(return_value=True)
 
     def slow_value(element, check):
         assert check() > 0

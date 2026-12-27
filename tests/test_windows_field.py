@@ -370,7 +370,10 @@ def explorer_ocr(monkeypatch, explorer):
     # Offline rig uses synthetic hwnd=17; stub Tier 0 as an empty UIA tree instead of probing live Win32.
     fake_tier0 = SimpleNamespace(
         generation=0,
-        snapshot=lambda hwnd, *a, **kw: controller.uia_tier0.SnapshotResult("empty_tree", hwnd, (), 1, False, 0.0),
+        snapshot=lambda hwnd, *a, **kw: (
+            controller.uia_tier0.SnapshotResult("empty_tree", hwnd, (), 1, False, 0.0) if hwnd == 17
+            else controller.uia_tier0.SnapshotResult("unknown_integrity", hwnd, (), 0, False, 0.0)
+        ),
         cancel=lambda: 0,
         close=lambda timeout_s=0: None,
     )

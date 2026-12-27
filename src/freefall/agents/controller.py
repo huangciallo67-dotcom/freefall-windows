@@ -207,7 +207,7 @@ class _ClickGuard:
 
 
 async def _screen_lookup(pool, guard, operation, deadline=None):
-    """Include scheduling time and discard completions that arrive after the deadline."""
+    """Include scheduling time. Late safety vetoes still prohibit OCR."""
     if deadline is not None and time.monotonic() >= deadline:
         raise TimeoutError
     future = asyncio.get_running_loop().run_in_executor(pool, operation)
@@ -217,16 +217,27 @@ async def _screen_lookup(pool, guard, operation, deadline=None):
             return None
         remaining = 0.015 if deadline is None else deadline - time.monotonic()
         if remaining <= 0:
+            if future.done():
+                break
             future.cancel()
+            if future.done() and not future.cancelled():
+                break
             raise TimeoutError
         await asyncio.wait([future], timeout=min(0.015, remaining))
     if guard.stopped:
         if not future.cancelled():
             future.exception()
         return None
+    if future.cancelled():
+        raise TimeoutError
     if deadline is not None and time.monotonic() >= deadline:
-        if not future.cancelled():
-            future.exception()
+        exc = future.exception()
+        if isinstance(exc, PermissionError):
+            raise exc
+        if exc is None:
+            result = future.result()
+            if getattr(result, "status", None) in uia_tier0.SAFETY_VETO_STATUSES:
+                return result
         raise TimeoutError
     return future.result()
 
@@ -245,11 +256,30 @@ def _invalidate_tier0(status: str) -> None:
     from ..capture.ocr_win import invalidate_cache
 
     reason = {
+        "empty_tree": "uia_empty_tree",
         "miss": "uia_complete_miss", "negative_cache_hit": "uia_negative_cache_hit",
         "disabled": "uia_target_disabled", "ambiguous": "uia_target_ambiguous",
         "renamed": "uia_target_mismatch", "identity_mismatch": "uia_target_mismatch",
     }.get(status, "uia_target_changed")
     invalidate_cache(reason=reason)
+
+
+def _ocr_integrity_veto(info, live_info) -> str | None:
+    if any(getattr(window, "uipi_blocked", False) for window in (info, live_info)):
+        return "blocked_integrity"
+    if any(getattr(window, "blocked_reason", None) in {"no_foreground_window", "unknown_integrity"}
+           for window in (info, live_info)):
+        return "unknown_integrity"
+    if not (getattr(live_info, "root_hwnd", None) or getattr(live_info, "hwnd", 0)):
+        return "unknown_integrity"
+    if hasattr(live_info, "pid"):
+        pid = live_info.pid
+        if not pid or pid <= 0:
+            return "unknown_integrity"
+        integrity = uia_tier0._integrity_status(pid)
+        if integrity != "allowed":
+            return "blocked_integrity" if integrity == "blocked_integrity" else "unknown_integrity"
+    return None
 
 
 class _Tier0Router:
@@ -331,12 +361,14 @@ class _Tier0Router:
             ), deadline)
             if snap is None:
                 return finish("cancelled")
-            if snap.status != "ok":
-                if snap.status == "empty_tree" and snap.negative_cache_hit:
-                    _invalidate_tier0("negative_cache_hit")
-                    changed = True
-                if snap.status in {"disabled", "ambiguous", "identity_mismatch", "renamed"}:
+            if snap.status in uia_tier0.SAFETY_VETO_STATUSES:
+                if snap.status not in {"blocked_integrity", "unknown_integrity"}:
                     _invalidate_tier0(snap.status)
+                return finish(snap.status)
+            if snap.status != "ok":
+                if snap.status == "empty_tree" and (snap.negative_cache_hit or not snap.truncated):
+                    _invalidate_tier0("negative_cache_hit" if snap.negative_cache_hit else "empty_tree")
+                    changed = True
                 if snap.status in {"drifted", "missing"}:
                     _invalidate_tier0(snap.status)
                     changed = True
@@ -2428,6 +2460,11 @@ class TriAgentController:
                     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="screen-ocr")
                     cap_backend = wgc_frame = None
 
+                    def ocr_veto():
+                        if step_guide or (behind_hud and underlying is None):
+                            return None
+                        return _ocr_integrity_veto(info, info if underlying else guard.inspect())
+
                     def capture_ocr_image():
                         nonlocal wgc_frame
                         if wgc_frame is not None:
@@ -2473,8 +2510,7 @@ class TriAgentController:
                         )
                         foreground = self.kernel.check_foreground(inspect_fg=lambda: info) if foreground_click else None
                         if foreground and foreground.uipi_blocked:
-                            return local_result(False, "Windows 安全隔离（UIPI）阻止了前台窗口操作，未点击。",
-                                                reason="uipi_blocked", uipi_blocked=True, blocked=True, ocr=False)
+                            return tier0_blocked("blocked_integrity")
                         if foreground and foreground.allowed and getattr(info, "safe", False):
                             tier0_start = time.perf_counter()
                             try:
@@ -2518,6 +2554,8 @@ class TriAgentController:
                                     hit = uia_hit
                                     emit(f"⚡ 桌面 UIA 命中「{uia_hit.name}」@ {uia_hit.center} {uia_hit.elapsed_ms:.1f}ms")
                         if hit is None:
+                            if veto := ocr_veto():
+                                return tier0_blocked(veto)
                             cap_backend = make_backend("auto")
                             # Capture at FULL native display resolution so Chinese game/UI fonts stay razor-sharp for OCR
                             native_edge = max(int(display.width_pt), int(display.height_pt), 1920)
@@ -2638,6 +2676,8 @@ class TriAgentController:
                                 else:
                                     if await _async_interruptible_sleep(delay, guard):
                                         return ocr_aborted()
+                                    if veto := ocr_veto():
+                                        return tier0_blocked(veto)
                                     fresh = capture_ocr_image()
                                     if (not ocr_deadline and fresh.size == img.size
                                             and compute_frame_hash(fresh) == compute_frame_hash(img)):

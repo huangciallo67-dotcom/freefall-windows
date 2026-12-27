@@ -30,8 +30,10 @@ _ROWS = {"ListItem", "DataItem", "TreeItem"}
 _ITEM_NAME = "System.ItemNameDisplay"
 _STRUCTURAL = {"Pane", "Window", "ScrollBar", "Thumb", "Separator", "TitleBar",
                "ToolBar", "StatusBar", "Group"}
-_DECORATIVE = frozenset({"Text", "Image"})
 
+SAFETY_VETO_STATUSES: frozenset[str] = frozenset({
+    "blocked_integrity", "unknown_integrity", "disabled", "ambiguous", "identity_mismatch", "renamed",
+})
 OCR_FALLBACK_STATUSES: frozenset[str] = frozenset({
     "empty_tree", "timeout", "busy", "circuit_open", "com_error", "error", "unsupported",
     "unavailable", "incomplete", "miss", "unsafe_label",
@@ -139,6 +141,7 @@ class SnapshotResult:
     request_id: int = 0
     drop_stats: DropStats = field(default_factory=DropStats)
     negative_cache_hit: bool = False
+    skipped_branch: bool = False
 
 
 @dataclass(frozen=True)
@@ -285,6 +288,40 @@ class _RealUiaComBackend:
     def integrity_status(self, pid: int) -> _Integrity:
         return _integrity_status(pid)
 
+    def is_explorer_window(self, hwnd: int, pid: int) -> bool:
+        if hwnd <= 0 or pid <= 0:
+            return False
+        try:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            name = ctypes.create_unicode_buffer(256)
+            if (not user32.GetClassNameW(ctypes.c_void_p(hwnd), name, len(name))
+                    or name.value not in {"CabinetWClass", "ExploreWClass"}):
+                return False
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            path = ctypes.create_unicode_buffer(32768)
+            get_dir = getattr(kernel32, "GetSystemWindowsDirectoryW", None)
+            if get_dir is None:
+                windows_dir = os.environ.get("SystemRoot", "")
+            else:
+                if not 0 < get_dir(path, len(path)) < len(path):
+                    return False
+                windows_dir = path.value
+            if not windows_dir:
+                return False
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return False
+            try:
+                size = ctypes.c_ulong(len(path))
+                if not kernel32.QueryFullProcessImageNameW(ctypes.c_void_p(handle), 0, path, ctypes.byref(size)):
+                    return False
+                return os.path.normcase(path.value) == os.path.normcase(os.path.join(windows_dir, "explorer.exe"))
+            finally:
+                kernel32.CloseHandle(ctypes.c_void_p(handle))
+        except (AttributeError, OSError, ValueError, ctypes.ArgumentError):
+            return False
+
     def _timeouts(self, remaining_ms: int) -> None:
         # IUIAutomation2 rejects either property below 50 ms (E_INVALIDARG).
         # The caller's absolute deadline still wins, even during a native call.
@@ -357,19 +394,35 @@ class _RealUiaComBackend:
 
     def item_display_value(self, element: Any, remaining_ms: _RemainingMs) -> str:
         """Only the row binder may request this uncached Explorer column value."""
+        def flag(value: Any, expected: bool) -> bool:
+            return value is expected or (type(value) is int and value == int(expected))
+
         remaining_ms()
-        if bool(element.CachedIsPassword):
-            return ""
         self._timeouts(remaining_ms())
-        remaining_ms()
         try:
+            if not flag(element.CachedIsPassword, False) or not flag(element.CurrentIsPassword, False):
+                return ""
+            control_type = element.CurrentControlType
+            if (type(control_type) is not int or control_type != 50004 or element.CurrentAutomationId != _ITEM_NAME
+                    or not flag(element.CurrentIsEnabled, True) or not flag(element.CurrentIsOffscreen, False)
+                    or not flag(element.CurrentIsKeyboardFocusable, False)
+                    or not flag(element.CurrentHasKeyboardFocus, False)):
+                return ""
+            remaining_ms()
+            readonly = element.GetCurrentPropertyValue(static.UIA_ValueIsReadOnlyPropertyId)
+            # Explorer's F2-renamable Name cell reports writable even outside rename mode.
+            if not flag(readonly, True) and not (
+                flag(readonly, False) and element.CurrentClassName == "UIProperty"
+                and element.CurrentFrameworkId == "DirectUI"
+            ):
+                return ""
+            remaining_ms()
             value = element.GetCurrentPropertyValue(static.UIA_ValueValuePropertyId)
         except Exception as exc:
-            if _failure(exc) in {"timeout", "blocked_integrity"}:
+            if isinstance(exc, CancelledError) or _failure(exc) in {"timeout", "blocked_integrity"}:
                 raise
             return ""
-        finally:
-            remaining_ms()
+        remaining_ms()
         return value if isinstance(value, str) else ""
 
 
@@ -403,6 +456,7 @@ class _Request:
     visited: int = 0
     stats: DropStats = field(default_factory=DropStats)
     startup_failed: bool = False
+    skipped_branch: bool = False
 
     def remaining(self) -> float:
         # Enforce wall time even when a test clock stands still.
@@ -423,10 +477,12 @@ class _Request:
         self, status: Tier0Status, candidates: tuple[ControlCandidate, ...] = (), *,
         truncated: bool = False, error: str | None = None, cached: bool = False,
     ) -> SnapshotResult:
+        truncated = truncated or status == "timeout"
         return SnapshotResult(
-            status, self.hwnd, candidates, self.visited, truncated or status == "timeout",
+            status, self.hwnd, candidates, self.visited, truncated,
             self.elapsed(), error, self.request_id,
             replace(self.stats, budget_hit=True) if status == "timeout" else self.stats, cached,
+            self.skipped_branch or truncated,
         )
 
     def failure(self, status: Tier0Status, error: str | None = None) -> SnapshotResult | RevalidateResult:
@@ -512,52 +568,70 @@ class _Level:
     sibling_rids: set[tuple[int, ...]] = field(default_factory=set)
     item_name_display_count: int = 0
     valid_labels: list[tuple[ControlCandidate, int | None]] = field(default_factory=list)
+    deferred_display_labels: list[tuple[ControlCandidate, Any, int | None]] = field(default_factory=list)
     children_known: bool = True
 
     def consider_label(
-        self, child: ControlCandidate, element: Any, backend: _UiaComBackend, req: _Request,
-        candidates: list[ControlCandidate],
+        self, child: ControlCandidate, element: Any, candidates: list[ControlCandidate],
     ) -> None:
         if self.row_index is None or self.row_bounds is None:
             return
         display = child.automation_id == _ITEM_NAME
         self.item_name_display_count += int(display)
         if (not child.runtime_id or child.is_password or child.is_offscreen or not child.is_enabled
+                or child.is_keyboard_focusable or child.is_invokable
                 or not child.rect.is_valid() or not self.row_bounds.contains(child.rect)):
             return
-        explorer_edit = display and child.control_type == "Edit"
-        if not explorer_edit and child.control_type != "Text":
+        display_edit = display and child.control_type == "Edit"
+        if not display_edit and child.control_type != "Text":
             return
-        row_name = _normalize(candidates[self.row_index].name)
-        if _normalize(child.name) != row_name:
-            read = getattr(backend, "item_display_value", None) if explorer_edit else None
-            if read is None:
+        index = len(candidates) if child.name.strip() else None
+        if _normalize(child.name) == _normalize(candidates[self.row_index].name):
+            self.valid_labels.append((child, index))
+        elif display_edit:
+            self.deferred_display_labels.append((child, element, index))
+
+    def finish(
+        self, candidates: list[ControlCandidate], backend: _UiaComBackend, req: _Request, is_explorer: bool,
+    ) -> None:
+        try:
+            if self.row_index is None or not self.children_known or self.item_name_display_count > 1:
                 return
-            req.check()
-            value = read(element, req.check)
-            req.check()
-            if not isinstance(value, str) or _normalize(value) != row_name:
+            row = candidates[self.row_index]
+            if self.valid_labels:
+                if len(self.valid_labels) != 1 or self.deferred_display_labels:
+                    return
+                label, index = self.valid_labels[0]
+            elif is_explorer and len(self.deferred_display_labels) == 1 and self.item_name_display_count == 1:
+                read = getattr(backend, "item_display_value", None)
+                if not callable(read):
+                    return
+                label, element, index = self.deferred_display_labels[0]
+                req.check()
+                value = read(element, req.check)
+                req.check()
+                if not isinstance(value, str) or _normalize(value) != _normalize(row.name):
+                    return
+            else:
                 return
-        # Keep the child visible until the entire sibling list proves uniqueness.
-        self.valid_labels.append((child, len(candidates) if child.name.strip() else None))
-
-    def finish(self, candidates: list[ControlCandidate]) -> None:
-        if (self.row_index is None or not self.children_known or self.item_name_display_count > 1
-                or len(self.valid_labels) != 1):
-            return
-        label, index = self.valid_labels[0]
-        candidates[self.row_index] = replace(
-            candidates[self.row_index], rect=label.rect, primary_label_runtime_id=label.runtime_id,
-            primary_label_automation_id=label.automation_id,
-        )
-        if index is not None:
-            candidates.pop(index)
+            candidates[self.row_index] = replace(
+                row, rect=label.rect, primary_label_runtime_id=label.runtime_id,
+                primary_label_automation_id=label.automation_id,
+            )
+            if (index is not None and 0 <= index < len(candidates)
+                    and candidates[index].runtime_id == label.runtime_id):
+                candidates.pop(index)
+        finally:
+            self.deferred_display_labels.clear()
 
 
-def _collect(backend: _UiaComBackend, req: _Request, allowed: Callable[[int, int], bool]) -> SnapshotResult:
+def _collect(
+    backend: _UiaComBackend, req: _Request, allowed: Callable[[int, int], bool], is_explorer: bool,
+) -> SnapshotResult:
     """Walk one lazy sibling iterator per level. Never pull past any limit."""
     limits = req.limits
     if not (limits.depth and limits.candidates and limits.visited):
+        req.skipped_branch = True
         return req.snapshot("empty_tree", truncated=True)
     root = backend.root(req.hwnd, req.check)
     req.check()
@@ -568,66 +642,75 @@ def _collect(backend: _UiaComBackend, req: _Request, allowed: Callable[[int, int
     stack = [_Level(backend.children(root, req.check), parent_id, parent_key)]
     ancestor_rids: set[tuple[int, ...]] = {parent_id} if parent_id else set()
     cycle_truncated = False
-    while stack:
-        req.check()
-        if (len(stack) > limits.depth or req.visited >= limits.visited
-                or len(candidates) >= limits.candidates):
-            break
-        level = stack[-1]
-        element = next(level.children, None)
-        req.check()
-        if element is None:
-            level.finish(candidates)
-            ancestor_rids.discard(stack.pop().parent_id)
-            continue
-        req.visited += 1
-        if not allowed(*backend.identity(element)):
-            level.children_known = False
-            continue
-        req.check()
-        cand = backend.candidate(element)
-        req.check()
-        if cand is None or not cand.runtime_id:
-            rid, key = backend.container(element)
-        else:
-            rid, key = cand.runtime_id, f"{cand.control_type}:{cand.automation_id}"
-        if rid:
-            if rid in level.sibling_rids or rid in ancestor_rids:
-                cycle_truncated = True
+    try:
+        while stack:
+            req.check()
+            if (len(stack) > limits.depth or req.visited >= limits.visited
+                    or len(candidates) >= limits.candidates):
+                break
+            level = stack[-1]
+            element = next(level.children, None)
+            req.check()
+            if element is None:
+                level.finish(candidates, backend, req, is_explorer)
                 ancestor_rids.discard(stack.pop().parent_id)
                 continue
-            level.sibling_rids.add(rid)
+            req.visited += 1
+            if not allowed(*backend.identity(element)):
+                for active in stack:
+                    active.children_known = False
+                continue
+            req.check()
+            cand = backend.candidate(element)
+            req.check()
+            if cand is None or not cand.runtime_id:
+                rid, key = backend.container(element)
+            else:
+                rid, key = cand.runtime_id, f"{cand.control_type}:{cand.automation_id}"
+            if rid:
+                if rid in level.sibling_rids or rid in ancestor_rids:
+                    cycle_truncated = req.skipped_branch = True
+                    for active in stack:
+                        active.children_known = False
+                    level.deferred_display_labels.clear()
+                    ancestor_rids.discard(stack.pop().parent_id)
+                    continue
+                level.sibling_rids.add(rid)
 
-        row_index: int | None = None
-        row_bounds: Rect | None = None
-        stats = req.stats
-        if cand is None:
-            # Even a zero-area child can disprove uniqueness of the Name column.
-            level.item_name_display_count += int(key.partition(":")[2] == _ITEM_NAME)
-        else:
-            level.consider_label(cand, element, backend, req, candidates)
-        if cand is None or not cand.rect.is_valid():
-            req.stats = replace(stats, dropped_zero_rect=stats.dropped_zero_rect + 1)
-        elif cand.is_offscreen:
-            req.stats = replace(stats, dropped_offscreen=stats.dropped_offscreen + 1)
-        elif cand.control_type in _STRUCTURAL:
-            req.stats = replace(stats, dropped_control_type=stats.dropped_control_type + 1)
-        elif not cand.is_password and not cand.name.strip():
-            req.stats = replace(stats, dropped_empty_name=stats.dropped_empty_name + 1)
-        else:
-            if cand.control_type in _ROWS and not cand.is_password:
-                row_index, row_bounds = len(candidates), cand.rect
-            candidates.append(replace(cand, hwnd=req.hwnd, parent_runtime_id=level.parent_id,
-                                      parent_key=level.parent_key))
-        req.check()
-        if (len(stack) >= limits.depth or req.visited >= limits.visited
-                or len(candidates) >= limits.candidates):
-            break
-        if rid:
-            ancestor_rids.add(rid)
-        stack.append(_Level(backend.children(element, req.check), rid, key, row_index, row_bounds))
-    return req.snapshot("ok" if candidates else "empty_tree", tuple(candidates),
-                        truncated=bool(stack) or cycle_truncated)
+            row_index: int | None = None
+            row_bounds: Rect | None = None
+            stats = req.stats
+            if cand is None:
+                # Even a zero-area child can disprove uniqueness of the Name column.
+                level.item_name_display_count += int(key.partition(":")[2] == _ITEM_NAME)
+            else:
+                level.consider_label(cand, element, candidates)
+            if cand is None or not cand.rect.is_valid():
+                req.stats = replace(stats, dropped_zero_rect=stats.dropped_zero_rect + 1)
+            elif cand.is_offscreen:
+                req.stats = replace(stats, dropped_offscreen=stats.dropped_offscreen + 1)
+            elif cand.control_type in _STRUCTURAL:
+                req.stats = replace(stats, dropped_control_type=stats.dropped_control_type + 1)
+            elif not cand.is_password and not cand.name.strip():
+                req.stats = replace(stats, dropped_empty_name=stats.dropped_empty_name + 1)
+            else:
+                if cand.control_type in _ROWS and not cand.is_password:
+                    row_index, row_bounds = len(candidates), cand.rect
+                candidates.append(replace(cand, hwnd=req.hwnd, parent_runtime_id=level.parent_id,
+                                          parent_key=level.parent_key))
+            req.check()
+            if (len(stack) >= limits.depth or req.visited >= limits.visited
+                    or len(candidates) >= limits.candidates):
+                break
+            if rid:
+                ancestor_rids.add(rid)
+            stack.append(_Level(backend.children(element, req.check), rid, key, row_index, row_bounds))
+    finally:
+        for level in stack:
+            level.deferred_display_labels.clear()
+    truncated = bool(stack) or cycle_truncated
+    req.skipped_branch |= truncated
+    return req.snapshot("ok" if candidates else "empty_tree", tuple(candidates), truncated=truncated)
 
 
 def _verify_point(
@@ -662,9 +745,11 @@ def _verify_point(
         return True
 
     element = backend.element_from_point(x, y, req.check)
-    for depth in range(9):  # Hit plus at most eight parents, including a weak target's container.
+    for depth in range(2):  # Direct hit, or the immediate parent of a snapshot-bound row label.
         if not safe(element):
-            return "unknown_integrity" if req.stats.dropped_pid_unknown else "missing"
+            if req.stats.dropped_pid_unknown:
+                return "unknown_integrity"
+            return "identity_mismatch" if depth else "missing"
         item = backend.candidate(element)
         req.check()
         if item is None or item.is_password or item.is_offscreen or (item.hwnd and item.hwnd != req.hwnd):
@@ -683,8 +768,8 @@ def _verify_point(
             if not inside:
                 return "drifted"
             if not cand.runtime_id:
-                if depth == 8:
-                    return "missing"
+                if depth:
+                    return "identity_mismatch"  # Weak proof would require another parent step.
                 parent = backend.parent(element, req.check)
                 if not safe(parent):
                     return "unknown_integrity" if req.stats.dropped_pid_unknown else "missing"
@@ -693,7 +778,7 @@ def _verify_point(
                     return "missing"
                 # A windowless UIA fragment can share a name and parent key with
                 # another window. Require an actual HWND in the bounded chain.
-                for _ in range(7 - depth):
+                for _ in range(7):
                     if window_proven:
                         break
                     parent = backend.parent(parent, req.check)
@@ -703,20 +788,14 @@ def _verify_point(
                     return "missing"
             return "ok" if item.is_enabled else "disabled"
 
-        if not item.is_enabled:
-            return "identity_mismatch"
-        primary = (
+        if not (
             depth == 0 and cand.control_type in _ROWS and bool(cand.primary_label_runtime_id)
             and item.runtime_id == cand.primary_label_runtime_id and item.control_type in {"Text", "Edit"}
-            and not item.is_keyboard_focusable and not item.is_invokable
-        )
-        decorative = item.control_type in _DECORATIVE and not item.is_keyboard_focusable and not item.is_invokable
-        if not inside or not (primary or decorative):
+            and item.is_enabled and inside and not item.is_keyboard_focusable and not item.is_invokable
+        ):
             return "identity_mismatch"
-        if depth == 8:
-            break
         element = backend.parent(element, req.check)
-    return "missing"
+    return "identity_mismatch"
 
 
 @dataclass
@@ -813,12 +892,14 @@ class Tier0Provider:
         def allowed(hwnd: int, pid: int) -> bool:
             req.check()
             if pid == own_pid or hwnd in self._excluded:
+                req.skipped_branch = True
                 return False
             if pid not in checked:
                 status = backend.integrity_status(pid) if pid > 0 else "unknown"
-                if status == "blocked_integrity":
-                    raise PermissionError("UIA blocked by window integrity")
                 if status != "allowed":
+                    req.skipped_branch = True
+                    if status == "blocked_integrity":
+                        raise PermissionError("UIA blocked by window integrity")
                     req.stats = replace(req.stats, dropped_pid_unknown=req.stats.dropped_pid_unknown + 1)
                     return False
                 checked.add(pid)
@@ -826,11 +907,19 @@ class Tier0Provider:
 
         req.check()
         if req.hwnd in self._excluded:
+            req.skipped_branch = True
             return req.failure("unavailable") if req.point else req.snapshot("empty_tree")
         info = backend.window_info(req.hwnd)
         req.hwnd, pid = info[:2]
         req.window = (req.hwnd, pid, info[2] if len(info) == 3 else "")
-        if not req.hwnd or not allowed(req.hwnd, pid):
+        if req.hwnd in self._excluded:
+            req.skipped_branch = True
+            return req.failure("unavailable") if req.point else req.snapshot("empty_tree")
+        if not req.hwnd or pid <= 0:
+            req.skipped_branch = True
+            req.stats = replace(req.stats, dropped_pid_unknown=req.stats.dropped_pid_unknown + 1)
+            return req.failure("unknown_integrity")
+        if not allowed(req.hwnd, pid):
             if req.stats.dropped_pid_unknown:
                 return req.failure("unknown_integrity")
             return req.failure("unavailable") if req.point else req.snapshot("empty_tree")
@@ -843,12 +932,16 @@ class Tier0Provider:
                 req.fresh = True  # half-open probes must actually reach UIA
         if req.point is not None:
             status = _verify_point(backend, req, allowed, *req.point)
-            req.check()
+            if status not in SAFETY_VETO_STATUSES:
+                req.check()
             return RevalidateResult(status, req.point[0] if status == "ok" else None,
                                     elapsed_ms=req.elapsed(), request_id=req.request_id)
         if not req.fresh and self._ttl and self._negative.get(req.window, -math.inf) > self._clock():
             return req.snapshot("empty_tree", cached=True)
-        return _collect(backend, req, allowed)
+        check_explorer = getattr(backend, "is_explorer_window", None)
+        is_explorer = bool(check_explorer(req.hwnd, pid)) if callable(check_explorer) else False
+        req.check()
+        return _collect(backend, req, allowed, is_explorer)
 
     def _worker(self, backend: _UiaComBackend | None) -> None:
         if backend is None:
@@ -905,7 +998,7 @@ class Tier0Provider:
         if self._ttl and req.window and isinstance(result, SnapshotResult):
             if (result.status == "empty_tree" and not result.truncated and result.visited_nodes > 0
                     and not result.candidates and result.drop_stats.dropped_pid_unknown == 0
-                    and not result.negative_cache_hit):
+                    and not result.negative_cache_hit and not result.skipped_branch):
                 self._negative[req.window] = self._clock() + self._ttl
                 self._negative.move_to_end(req.window)
                 if len(self._negative) > 64:
@@ -968,11 +1061,14 @@ class Tier0Provider:
             if hung:
                 req.future.cancel()
             elif self._active is req and not req.future.cancelled():
+                if result.status == "timeout":
+                    # Completion may have won the slot between the wait timeout and this lock.
+                    result = req.future.result()
                 self._active = None
                 self._slot.notify_all()
             if req.generation != self._generation:
                 return req.failure("cancelled")
-            if req.remaining() <= 0 and result.status not in {"unknown_integrity", "blocked_integrity"}:
+            if req.remaining() <= 0 and (hung or result.status not in SAFETY_VETO_STATUSES):
                 result = req.failure("timeout")
             self._record(req, result, hung=hung)
             return result

@@ -17,9 +17,13 @@ UIA_IsOffscreenPropertyId = 30022
 UIA_IsPasswordPropertyId = 30019
 UIA_ProcessIdPropertyId = 30002
 UIA_NativeWindowHandlePropertyId = 30020
+UIA_HasKeyboardFocusPropertyId = 30008
 UIA_IsKeyboardFocusablePropertyId = 30009
+UIA_ClassNamePropertyId = 30012
+UIA_FrameworkIdPropertyId = 30024
 UIA_IsInvokePatternAvailablePropertyId = 30031
 UIA_ValueValuePropertyId = 30045
+UIA_ValueIsReadOnlyPropertyId = 30046
 
 CONTROL_TYPE_NAMES = {
     50000: "Button",
