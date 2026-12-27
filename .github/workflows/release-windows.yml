@@ -34,6 +34,8 @@ jobs:
           $v340Files = (Get-Item tests/test_v340_*.py).FullName
           $winFiles = (Get-Item tests/test_windows_*.py).FullName
           python -m pytest -p no:cacheprovider $v3Files $v33Files $v331Files $v340Files $winFiles `
+            tests/test_uia_tier0.py `
+            tests/test_uia_tier0_routing.py `
             tests/test_providers.py `
             tests/test_provider_sse.py `
             tests/test_privacy.py `

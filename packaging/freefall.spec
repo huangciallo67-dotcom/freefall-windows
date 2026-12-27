@@ -9,6 +9,7 @@ if silero_vad.is_file():
     datas.append((str(silero_vad), "models"))
 binaries = []
 hiddenimports = collect_submodules("freefall") + [
+    "comtypes", "comtypes.automation",
     "sherpa_onnx", "sounddevice", "_sounddevice_data", "onnxruntime", "pypinyin",
     "rapidocr_onnxruntime", "cv2", "mss", "PIL", "win32api", "win32gui",
     "win32con", "pywintypes", "winrt", "winrt.runtime", "winrt.windows.media.ocr",
