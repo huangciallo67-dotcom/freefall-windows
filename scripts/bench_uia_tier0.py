@@ -132,16 +132,16 @@ def _measure_coord_delta(candidates, ocr_boxes, origin_x: float, origin_y: float
     return deltas
 
 
+def _pick_display(displays, rect):
+    cx, cy = (rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2
+    return next((d for d in displays if d.x <= cx < d.x + d.width_pt
+                 and d.y <= cy < d.y + d.height_pt), displays[0])
+
+
 def run_benchmark(mode: str, window_tag: str, runs: int) -> dict[str, Any]:
     ensure_dpi_aware()
-    hwnd, win_rect = _foreground_hwnd_and_rect()
+    target_hwnd, initial_rect = _foreground_hwnd_and_rect()
     displays = list_displays()
-    disp = displays[0]
-    if win_rect:
-        cx, cy = (win_rect[0] + win_rect[2]) / 2, (win_rect[1] + win_rect[3]) / 2
-        disp = next((d for d in displays if d.x <= cx < d.x + d.width_pt
-                     and d.y <= cy < d.y + d.height_pt), disp)
-    native_edge = max(int(disp.width_pt), int(disp.height_pt), 1920)
     records: list[dict[str, Any]] = []
     coord_deltas: list[dict[str, Any]] = []
     last_candidates = ()
@@ -150,17 +150,24 @@ def run_benchmark(mode: str, window_tag: str, runs: int) -> dict[str, Any]:
     cap = make_backend("auto")
 
     def recognize():
-        allowed, status = _check_capture_gate(hwnd, win_rect)
+        live_hwnd, live_rect = _foreground_hwnd_and_rect()
+        if target_hwnd <= 0 or live_hwnd <= 0:
+            return "unknown_integrity", None
+        if live_hwnd != target_hwnd:
+            return "window_changed", None
+        allowed, status = _check_capture_gate(live_hwnd, live_rect)
         if not allowed:
             return status, None
+        live_disp = _pick_display(displays, live_rect)
+        live_edge = max(int(live_disp.width_pt), int(live_disp.height_pt), 1920)
         # Reject an off-display rectangle before capture, then map to the actual frame size.
-        if not _valid_rect(image_rect(win_rect, disp, (disp.width_pt, disp.height_pt))):
+        if not _valid_rect(image_rect(live_rect, live_disp, (live_disp.width_pt, live_disp.height_pt))):
             return "unknown_integrity", None
-        img = cap.grab(disp, native_edge)
-        focus = image_rect(win_rect, disp, img.size)
+        img = cap.grab(live_disp, live_edge)
+        focus = image_rect(live_rect, live_disp, img.size)
         if not _valid_rect(focus):
             return "unknown_integrity", None
-        return "allowed", (_run_winrt_pass(img.crop(focus)), focus, img.size)
+        return "allowed", (_run_winrt_pass(img.crop(focus)), focus, img.size, live_disp)
 
     tracemalloc.start()
     mem_before, _ = tracemalloc.get_traced_memory()
@@ -168,7 +175,7 @@ def run_benchmark(mode: str, window_tag: str, runs: int) -> dict[str, Any]:
         with Tier0Provider() if mode == "tier0" else nullcontext() as provider:
             for _ in range(runs):
                 start = time.perf_counter()
-                snap = provider.snapshot(hwnd, budget_ms=400) if provider is not None else None
+                snap = provider.snapshot(target_hwnd, budget_ms=400) if provider is not None else None
                 localized = bool(snap and snap.status == "ok" and snap.candidates and not snap.truncated)
                 fallback = False
                 ocr_count = 0
@@ -208,11 +215,12 @@ def run_benchmark(mode: str, window_tag: str, runs: int) -> dict[str, Any]:
                 })
         _, mem_peak = tracemalloc.get_traced_memory()
         # Comparison pass is outside all timed runs.
-        integrity_blocked = any(r["status"] in {"blocked_integrity", "unknown_integrity"} for r in records)
-        if not integrity_blocked and last_candidates and win_rect is not None:
+        capture_blocked = any(r["status"] in {"blocked_integrity", "unknown_integrity", "window_changed"}
+                              for r in records)
+        if not capture_blocked and last_candidates and initial_rect is not None:
             _, comparison = recognize()
             if comparison is not None:
-                boxes, focus, size = comparison
+                boxes, focus, size, disp = comparison
                 sx, sy = disp.width_pt / max(1, size[0]), disp.height_pt / max(1, size[1])
                 coord_deltas = _measure_coord_delta(
                     last_candidates, boxes, disp.x + focus[0] * sx, disp.y + focus[1] * sy, sx, sy,
@@ -233,8 +241,8 @@ def run_benchmark(mode: str, window_tag: str, runs: int) -> dict[str, Any]:
     return {
         "mode": mode,
         "window_tag": window_tag,
-        "hwnd": hwnd,
-        "window_rect": list(win_rect) if win_rect else None,
+        "hwnd": target_hwnd,
+        "window_rect": list(initial_rect) if initial_rect else None,
         "runs": runs,
         "p50_ms": _percentile(latencies_ms, 50),
         "p95_ms": _percentile(latencies_ms, 95),

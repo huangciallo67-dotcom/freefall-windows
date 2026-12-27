@@ -1,5 +1,6 @@
 """Offline tests. Fake HTTP transport, foreground, OCR, hooks and input."""
 import json
+import os
 import threading
 import time
 from types import SimpleNamespace
@@ -64,8 +65,9 @@ def rig(monkeypatch):
 
     monkeypatch.setattr(httpx, "post", post)
     monkeypatch.setattr(_win32, "inspect_foreground_window", lambda: SimpleNamespace(
-        hwnd=r.hwnd, root_hwnd=r.hwnd, title=r.title, root_class_name="CabinetWClass",
+        hwnd=r.hwnd, root_hwnd=r.hwnd, pid=os.getpid() + 1, title=r.title, root_class_name="CabinetWClass",
         safe=True, uipi_blocked=False))
+    monkeypatch.setattr(_win32, "_check_pid_uipi_blocked", lambda pid: False)
     monkeypatch.setattr(_win32, "inspect_window_at", lambda *args: {"hwnd": r.hwnd})
     monkeypatch.setattr("freefall.capture.displays_win.popup_client_rect", lambda hwnd: r.rect)
     monkeypatch.setattr("freefall.capture.displays.cursor_position", lambda: (-1270, -130))

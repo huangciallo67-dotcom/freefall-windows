@@ -257,6 +257,7 @@ def test_cache_is_limited_to_metadata_and_direct_children(monkeypatch, tmp_path)
         capped = provider.snapshot(HWND, max_candidates=1)
         assert capped.truncated and capped.candidates == (bound(),)
     cache = client.CreateCacheRequest.return_value
+    assert adapter._not_supported is client.ReservedNotSupportedValue
     assert cache.TreeScope == 1
     assert len(cache.method_calls) == len(properties)
     cache.AddProperty.assert_has_calls([call(prop) for prop in properties], any_order=True)
@@ -1117,6 +1118,7 @@ def test_localized_explorer_value_only_binds_exact_runtime_id_after_complete_wal
         assert row.rect == LABEL.rect and row.label_runtime_id == LABEL.runtime_id
         assert backend.item_display_value.call_count == 1
         assert backend.item_display_value.call_args.args[0] is child
+        assert backend.item_display_value.call_args.kwargs == {"expected_pid": PID}
         backend.path = (child, Node(ROW))
         assert provider.verify_point(row, *row.rect.center).status == "ok"
         backend.path = (Node(replace(child.data, runtime_id=(12,))), Node(ROW))
@@ -1156,17 +1158,53 @@ def test_display_value_never_requested_without_unique_safe_explorer_cell(case):
     assert backend.item_display_value.call_count == 0
 
 
+@pytest.mark.parametrize("name", ["名称", ROW.name])
+def test_allowed_foreign_explorer_child_never_reads_or_binds(name):
+    child = Node(replace(LABEL, name=name), pid=PID + 5)
+    backend = FakeBackend(Node(ROW, (child,)))
+    backend.is_explorer_window = Mock(return_value=True)
+    backend.item_display_value = Mock(return_value=ROW.name)
+    with Tier0Provider(backend=backend) as provider:
+        snap = provider.snapshot(HWND)
+    assert ("integrity", child.pid) in backend.calls
+    assert snap.candidates == (bound(ROW), bound(child.data, ROW))
+    assert backend.item_display_value.call_count == 0
+
+
+CELL_PROPS = {
+    30002: "CurrentProcessId", 30019: "CurrentIsPassword", 30003: "CurrentControlType",
+    30011: "CurrentAutomationId", 30010: "CurrentIsEnabled", 30022: "CurrentIsOffscreen",
+    30009: "CurrentIsKeyboardFocusable", 30008: "CurrentHasKeyboardFocus", 30046: "readonly",
+    30012: "CurrentClassName", 30024: "CurrentFrameworkId", 30045: "value",
+}
+
+
 def live_cell(readonly=False, **changes):
-    fields = dict(CachedIsPassword=False, CurrentIsPassword=0, CurrentControlType=50004,
+    fields = dict(CachedIsPassword=False, CurrentProcessId=PID, CurrentIsPassword=0, CurrentControlType=50004,
                   CurrentAutomationId="System.ItemNameDisplay", CurrentIsEnabled=True, CurrentIsOffscreen=False,
                   CurrentIsKeyboardFocusable=False, CurrentHasKeyboardFocus=0,
-                  CurrentClassName="UIProperty", CurrentFrameworkId="DirectUI")
-    element = Mock(**(fields | changes))
-    element.GetCurrentPropertyValue.side_effect = [readonly, "Save"]
+                  CurrentClassName="UIProperty", CurrentFrameworkId="DirectUI", readonly=readonly, value="Save")
+    fields.update(changes)
+
+    def get(prop_id, ignore_default):
+        assert ignore_default == 1
+        value = fields[CELL_PROPS[prop_id]]
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    element = Mock(CachedIsPassword=fields["CachedIsPassword"])
+    element.GetCurrentPropertyValueEx.side_effect = get
     return element
 
 
+def assert_no_value_read(element):
+    element.GetCurrentPropertyValue.assert_not_called()
+    assert [c.args[0] for c in element.GetCurrentPropertyValueEx.call_args_list].count(30045) == 0
+
+
 @pytest.mark.parametrize("changes", [
+    {"CurrentProcessId": PID + 5}, {"CurrentProcessId": float(PID)}, {"CurrentProcessId": None},
     {"CachedIsPassword": True}, {"CachedIsPassword": None}, {"CurrentIsPassword": True}, {"CurrentIsPassword": None},
     {"CurrentIsKeyboardFocusable": True}, {"CurrentHasKeyboardFocus": True},
     {"CurrentIsKeyboardFocusable": 0.0}, {"CurrentHasKeyboardFocus": None},
@@ -1179,8 +1217,93 @@ def test_live_cell_denial_never_reads_value(changes):
     adapter = uia._RealUiaComBackend()
     adapter._client = SimpleNamespace()
     element = live_cell(**changes)
-    assert adapter.item_display_value(element, lambda: 80) == ""
-    assert element.GetCurrentPropertyValue.call_args_list.count(call(30045)) == 0
+    assert adapter.item_display_value(element, lambda: 80, expected_pid=PID) == ""
+    assert_no_value_read(element)
+
+
+@pytest.mark.parametrize("expected_pid", [None, False, True, 0, -1, float(PID)])
+def test_invalid_expected_pid_rejected_before_any_live_read(expected_pid):
+    adapter = uia._RealUiaComBackend()
+    adapter._client = SimpleNamespace()
+    element = live_cell()
+    assert adapter.item_display_value(element, lambda: 80, expected_pid=expected_pid) == ""
+    element.GetCurrentPropertyValueEx.assert_not_called()
+    assert_no_value_read(element)
+
+
+@pytest.mark.parametrize("prop_id", list(CELL_PROPS)[:-1])
+@pytest.mark.parametrize("by_check", [True, False])
+def test_unsupported_live_proof_never_reads_value(prop_id, by_check):
+    adapter = uia._RealUiaComBackend()
+    # A false-like sentinel must also defeat the otherwise valid password flag.
+    ns = False if prop_id == 30019 else object()
+    check = Mock(side_effect=lambda value: by_check and value is ns)
+    adapter._client = SimpleNamespace(ReservedNotSupportedValue=object() if by_check else ns,
+                                      CheckNotSupported=check)
+    element = live_cell(**{CELL_PROPS[prop_id]: ns})
+    assert adapter.item_display_value(element, lambda: 80, expected_pid=PID) == ""
+    assert element.GetCurrentPropertyValueEx.call_args == call(prop_id, 1)
+    assert check.call_args.args[0] is ns
+    assert_no_value_read(element)
+
+
+def test_not_supported_check_failure_and_cached_sentinel_fail_closed():
+    adapter = uia._RealUiaComBackend()
+    adapter._client = SimpleNamespace(CheckNotSupported=Mock(side_effect=RuntimeError))
+    element = live_cell()
+    assert adapter._live_prop(element, 30019, lambda: 80) == (False, None)
+    assert adapter.item_display_value(element, lambda: 80, expected_pid=PID) == ""
+    assert_no_value_read(element)
+    adapter._client = SimpleNamespace()
+    adapter._not_supported = False
+    assert adapter._live_prop(live_cell(CurrentIsPassword=False), 30019, lambda: 80) == (False, None)
+
+
+@pytest.mark.parametrize("error", [uia.CancelledError, TimeoutError, PermissionError])
+@pytest.mark.parametrize("stage", ["timeouts", "check_ns", "read"])
+def test_live_proof_propagates_safety_errors_without_reading_value(error, stage):
+    adapter = uia._RealUiaComBackend()
+    element = live_cell(CurrentIsPassword=error() if stage == "read" else False)
+
+    class Client:
+        def __setattr__(self, name, value):
+            if stage == "timeouts":
+                raise error
+            super().__setattr__(name, value)
+
+        def CheckNotSupported(self, value):
+            if stage == "check_ns":
+                raise error
+            return False
+
+    adapter._client = Client()
+    with pytest.raises(error):
+        adapter.item_display_value(element, lambda: 80, expected_pid=PID)
+    assert_no_value_read(element)
+
+
+@pytest.mark.parametrize("value", ["Save", 123, None])
+def test_display_value_requires_supported_string(value):
+    adapter = uia._RealUiaComBackend()
+    adapter._client = SimpleNamespace(CheckNotSupported=lambda v: v == "Save")
+    element = live_cell(value=value)
+    assert adapter.item_display_value(element, lambda: 80, expected_pid=PID) == ""
+    assert element.GetCurrentPropertyValueEx.call_args_list.count(call(30045, 1)) == 1
+
+
+def test_not_supported_pointer_alias_rejected():
+    import ctypes
+
+    adapter = uia._RealUiaComBackend()
+    adapter._client = SimpleNamespace(CheckNotSupported=lambda value: False)
+    adapter._com = SimpleNamespace(IUnknown=ctypes.c_void_p)
+    sentinel = ctypes.c_void_p()
+    adapter._not_supported = ctypes.pointer(sentinel)
+    alias = ctypes.pointer(sentinel)
+    assert alias is not adapter._not_supported
+    assert adapter._live_prop(live_cell(CurrentIsPassword=alias), 30019, lambda: 80) == (False, None)
+    other = ctypes.pointer(ctypes.c_void_p())
+    assert adapter._live_prop(live_cell(CurrentIsPassword=other), 30019, lambda: 80) == (True, other)
 
 
 @pytest.mark.parametrize("readonly", [True, 1, False, 0])
@@ -1190,12 +1313,16 @@ def test_verified_explorer_cell_reads_once_and_binds(readonly):
     element = live_cell(readonly)
     backend = FakeBackend(Node(ROW, (Node(replace(LABEL, name="名称")),)))
     backend.is_explorer_window = Mock(return_value=True)
-    backend.item_display_value = lambda node, check: adapter.item_display_value(element, check)
+    backend.item_display_value = lambda node, check, **kw: adapter.item_display_value(element, check, **kw)
     with Tier0Provider(backend=backend) as provider:
         row, = provider.snapshot(HWND).candidates
     backend.is_explorer_window.assert_called_once_with(HWND, PID)
     assert row.primary_label_runtime_id == LABEL.runtime_id and row.rect == LABEL.rect
-    assert element.GetCurrentPropertyValue.call_args_list == [call(30046), call(30045)]
+    element.GetCurrentPropertyValue.assert_not_called()
+    assert element.GetCurrentPropertyValueEx.call_args_list == [
+        call(prop, 1) for prop in CELL_PROPS if not readonly or prop not in (30012, 30024)
+    ]
+    assert element.GetCurrentPropertyValueEx.call_args_list.count(call(30045, 1)) == 1
 
 
 def test_display_value_rechecks_password_and_reads_only_uncached_value_inside_budget():
@@ -1203,17 +1330,18 @@ def test_display_value_rechecks_password_and_reads_only_uncached_value_inside_bu
     adapter._client = SimpleNamespace()
     check = Mock(return_value=80)
     element = live_cell(CachedIsPassword=True)
-    assert adapter.item_display_value(element, check) == ""
+    assert adapter.item_display_value(element, check, expected_pid=PID) == ""
     element.GetCurrentPropertyValue.assert_not_called()
+    element.GetCurrentPropertyValueEx.assert_not_called()
     element.CachedIsPassword = False
-    assert adapter.item_display_value(element, check) == "Save"
-    assert element.GetCurrentPropertyValue.call_args_list == [call(30046), call(30045)]
+    assert adapter.item_display_value(element, check, expected_pid=PID) == "Save"
+    assert element.GetCurrentPropertyValueEx.call_args_list == [call(prop, 1) for prop in CELL_PROPS]
     assert check.call_count >= 4
     for error in (PermissionError, TimeoutError):
-        for responses in ([error], [True, error]):
-            element.GetCurrentPropertyValue.side_effect = responses
+        for prop in ("readonly", "value"):
+            element = live_cell(**{prop: error()})
             with pytest.raises(error):
-                adapter.item_display_value(element, check)
+                adapter.item_display_value(element, check, expected_pid=PID)
 
 
 @pytest.mark.parametrize("window_class,image,expected", [
@@ -1481,6 +1609,73 @@ def test_benchmark_capture_gate_fails_before_grab(benchmark, monkeypatch, mode, 
     assert cap.grab.call_count == bench._run_winrt_pass.call_count == 0
 
 
+@pytest.mark.parametrize("mode", ["baseline", "tier0"])
+@pytest.mark.parametrize("change,expected", [
+    ("switch", "window_changed"), ("gone", "unknown_integrity"),
+    ("elevated_switch", "window_changed"), ("elevated", "blocked_integrity"),
+])
+def test_benchmark_rechecks_foreground_before_each_grab(benchmark, monkeypatch, mode, change, expected):
+    bench, cap, provider = benchmark
+    rect = (0, 0, 100, 100)
+    initial = (HWND, rect)
+    changed = {"gone": (0, None), "elevated": initial}.get(change, (HWND + 1, rect))
+    foreground = Mock(side_effect=[initial, initial, changed])
+    monkeypatch.setattr(bench, "_foreground_hwnd_and_rect", foreground)
+    if change == "elevated_switch":
+        monkeypatch.setattr(bench, "_window_pid", lambda hwnd: PID if hwnd == HWND else PID + 1)
+        monkeypatch.setattr(bench, "_integrity_status", lambda pid: "allowed" if pid == PID else "blocked_integrity")
+    if change == "elevated":
+        monkeypatch.setattr(bench, "_integrity_status", Mock(side_effect=["allowed", "blocked_integrity"]))
+    provider.snapshot.return_value = SnapshotResult("timeout", HWND, (), 0, True, 1)
+    bench._run_winrt_pass.return_value = [object()]
+    result = bench.run_benchmark(mode, "test", 2)
+    first, second = result["records"]
+    assert first["ocr_boxes"] == 1
+    assert second["status"] == expected and second["hit"] is False
+    assert second["fallback_used"] is False and second["ocr_boxes"] == 0
+    assert cap.grab.call_count == bench._run_winrt_pass.call_count == 1
+    assert foreground.call_count == 3 and result["coord_deltas"] == []
+
+
+def test_benchmark_changed_foreground_blocks_even_later_comparison(benchmark, monkeypatch):
+    bench, cap, provider = benchmark
+    rect = (0, 0, 100, 100)
+    foreground = Mock(side_effect=[(HWND, rect), (HWND + 1, rect)])
+    monkeypatch.setattr(bench, "_foreground_hwnd_and_rect", foreground)
+    provider.snapshot.side_effect = [
+        SnapshotResult("timeout", HWND, (), 0, True, 1), SnapshotResult("ok", HWND, (SAVE,), 1, False, 1),
+    ]
+    result = bench.run_benchmark("tier0", "test", 2)
+    assert result["records"][0]["status"] == "window_changed"
+    assert result["records"][1]["hit"] and not result["coord_deltas"]
+    cap.grab.assert_not_called()
+
+
+@pytest.mark.parametrize("switch", [False, True])
+def test_benchmark_comparison_uses_live_display_and_rect(benchmark, monkeypatch, switch):
+    bench, cap, provider = benchmark
+    initial, moved = (0, 0, 100, 100), (200, 100, 300, 200)
+    other = SimpleNamespace(x=100, y=0, width_pt=2400, height_pt=1200)
+    displays = [*bench.list_displays(), other]
+    monkeypatch.setattr(bench, "list_displays", lambda: displays)
+    monkeypatch.setattr(bench, "_foreground_hwnd_and_rect", Mock(side_effect=[
+        (HWND, initial), (HWND + int(switch), moved),
+    ]))
+    focus = Mock(return_value=(1, 2, 30, 40))
+    monkeypatch.setattr(bench, "image_rect", focus)
+    provider.snapshot.return_value = SnapshotResult("ok", HWND, (SAVE,), 1, False, 1)
+    bench._run_winrt_pass.return_value = [SimpleNamespace(text="Save", bbox=(0, 0, 2, 2))]
+    result = bench.run_benchmark("tier0", "test", 1)
+    assert result["hwnd"] == HWND and result["window_rect"] == list(initial)
+    if switch:
+        cap.grab.assert_not_called()
+        assert not result["coord_deltas"]
+    else:
+        cap.grab.assert_called_once_with(other, 2400)
+        assert focus.call_args_list == [call(moved, other, (2400, 1200)), call(moved, other, (100, 100))]
+        assert result["coord_deltas"][0]["ocr_center"] == [148, 36]
+
+
 def test_benchmark_separates_circuit_and_negative_hits(benchmark):
     bench, cap, provider = benchmark
     provider.snapshot.side_effect = [
@@ -1544,7 +1739,8 @@ def test_display_value_deadline_after_read_discards_entire_scan():
     backend = FakeBackend(Node(ROW, (Node(replace(LABEL, name="名称")),)))
     backend.is_explorer_window = Mock(return_value=True)
 
-    def slow_value(element, check):
+    def slow_value(element, check, *, expected_pid):
+        assert expected_pid == PID
         assert check() > 0
         clock.now = 0.401
         return ROW.name

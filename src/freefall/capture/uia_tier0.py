@@ -169,6 +169,7 @@ class _UiaComBackend(Protocol):
     def identity(self, element: Any) -> tuple[int, int]: ...
     def container(self, element: Any) -> tuple[tuple[int, ...], str]: ...
     def candidate(self, element: Any) -> ControlCandidate | None: ...
+    def item_display_value(self, element: Any, remaining_ms: _RemainingMs, *, expected_pid: int) -> str: ...
 
 
 def _prepare_dpi() -> None:
@@ -226,7 +227,7 @@ class _RealUiaComBackend:
         self._client = self._walker = self._cache = None
 
     def co_uninitialize(self) -> None:
-        self._walker = self._cache = self._client = None
+        self._not_supported = self._walker = self._cache = self._client = None
         self._com.CoUninitialize()
 
     def _connect(self) -> None:
@@ -255,6 +256,7 @@ class _RealUiaComBackend:
         self._walker = client.ControlViewWalker
         if not self._walker:
             raise _UiaUnsupportedError("No UI Automation walker")
+        self._not_supported = client.ReservedNotSupportedValue
         self._cache = cache
         self._client = client
 
@@ -329,6 +331,8 @@ class _RealUiaComBackend:
             self._client.ConnectionTimeout = min(100, max(50, remaining_ms // 2))
             self._client.TransactionTimeout = max(50, remaining_ms)
         except Exception as exc:
+            if isinstance(exc, CancelledError) or _failure(exc) in {"timeout", "blocked_integrity"}:
+                raise
             raise _UiaUnsupportedError("UI Automation timeout configuration failed") from exc
 
     def _cached(self, remaining_ms: _RemainingMs, method: Callable, *args: Any) -> Any:
@@ -392,38 +396,72 @@ class _RealUiaComBackend:
             ),
         )
 
-    def item_display_value(self, element: Any, remaining_ms: _RemainingMs) -> str:
+    def _live_prop(self, element: Any, prop_id: int, remaining_ms: _RemainingMs) -> tuple[bool, Any]:
+        """Reject UIA defaults and both representations of the unsupported sentinel."""
+        try:
+            remaining_ms()
+            value = element.GetCurrentPropertyValueEx(prop_id, 1)
+            check_ns = getattr(self._client, "CheckNotSupported", None)
+            if callable(check_ns) and check_ns(value):
+                return False, None
+            ns = getattr(self, "_not_supported", None)
+            if ns is None:
+                ns = getattr(self._client, "ReservedNotSupportedValue", None)
+            if ns is not None and value is ns:
+                return False, None
+            if ns is not None and hasattr(self, "_com"):
+                unknown = ctypes.POINTER(self._com.IUnknown)
+                if (isinstance(value, unknown) and isinstance(ns, unknown)
+                        and ctypes.cast(value, ctypes.c_void_p).value == ctypes.cast(ns, ctypes.c_void_p).value):
+                    return False, None
+            return True, value
+        except Exception as exc:
+            if isinstance(exc, CancelledError) or _failure(exc) in {"timeout", "blocked_integrity"}:
+                raise
+            return False, None
+
+    def item_display_value(self, element: Any, remaining_ms: _RemainingMs, *, expected_pid: int) -> str:
         """Only the row binder may request this uncached Explorer column value."""
+        if type(expected_pid) is not int or expected_pid <= 0:
+            return ""
+
         def flag(value: Any, expected: bool) -> bool:
             return value is expected or (type(value) is int and value == int(expected))
 
-        remaining_ms()
-        self._timeouts(remaining_ms())
+        def live(prop_id: int) -> Any:
+            supported, value = self._live_prop(element, prop_id, remaining_ms)
+            return value if supported else None
+
         try:
-            if not flag(element.CachedIsPassword, False) or not flag(element.CurrentIsPassword, False):
-                return ""
-            control_type = element.CurrentControlType
-            if (type(control_type) is not int or control_type != 50004 or element.CurrentAutomationId != _ITEM_NAME
-                    or not flag(element.CurrentIsEnabled, True) or not flag(element.CurrentIsOffscreen, False)
-                    or not flag(element.CurrentIsKeyboardFocusable, False)
-                    or not flag(element.CurrentHasKeyboardFocus, False)):
-                return ""
             remaining_ms()
-            readonly = element.GetCurrentPropertyValue(static.UIA_ValueIsReadOnlyPropertyId)
+            self._timeouts(remaining_ms())
+            if not flag(element.CachedIsPassword, False):
+                return ""
+            pid = live(static.UIA_ProcessIdPropertyId)
+            if type(pid) is not int or pid != expected_pid or not flag(live(static.UIA_IsPasswordPropertyId), False):
+                return ""
+            control_type = live(static.UIA_ControlTypePropertyId)
+            if (type(control_type) is not int or control_type != 50004
+                    or live(static.UIA_AutomationIdPropertyId) != _ITEM_NAME
+                    or not flag(live(static.UIA_IsEnabledPropertyId), True)
+                    or not flag(live(static.UIA_IsOffscreenPropertyId), False)
+                    or not flag(live(static.UIA_IsKeyboardFocusablePropertyId), False)
+                    or not flag(live(static.UIA_HasKeyboardFocusPropertyId), False)):
+                return ""
+            readonly = live(static.UIA_ValueIsReadOnlyPropertyId)
             # Explorer's F2-renamable Name cell reports writable even outside rename mode.
             if not flag(readonly, True) and not (
-                flag(readonly, False) and element.CurrentClassName == "UIProperty"
-                and element.CurrentFrameworkId == "DirectUI"
+                flag(readonly, False) and live(static.UIA_ClassNamePropertyId) == "UIProperty"
+                and live(static.UIA_FrameworkIdPropertyId) == "DirectUI"
             ):
                 return ""
+            value = live(static.UIA_ValueValuePropertyId)
             remaining_ms()
-            value = element.GetCurrentPropertyValue(static.UIA_ValueValuePropertyId)
+            return value if isinstance(value, str) else ""
         except Exception as exc:
             if isinstance(exc, CancelledError) or _failure(exc) in {"timeout", "blocked_integrity"}:
                 raise
             return ""
-        remaining_ms()
-        return value if isinstance(value, str) else ""
 
 
 @dataclass(frozen=True)
@@ -567,12 +605,12 @@ class _Level:
     row_bounds: Rect | None = None
     sibling_rids: set[tuple[int, ...]] = field(default_factory=set)
     item_name_display_count: int = 0
-    valid_labels: list[tuple[ControlCandidate, int | None]] = field(default_factory=list)
-    deferred_display_labels: list[tuple[ControlCandidate, Any, int | None]] = field(default_factory=list)
+    valid_labels: list[tuple[ControlCandidate, int, int | None]] = field(default_factory=list)
+    deferred_display_labels: list[tuple[ControlCandidate, Any, int, int | None]] = field(default_factory=list)
     children_known: bool = True
 
     def consider_label(
-        self, child: ControlCandidate, element: Any, candidates: list[ControlCandidate],
+        self, child: ControlCandidate, element: Any, elem_pid: int, candidates: list[ControlCandidate],
     ) -> None:
         if self.row_index is None or self.row_bounds is None:
             return
@@ -587,12 +625,13 @@ class _Level:
             return
         index = len(candidates) if child.name.strip() else None
         if _normalize(child.name) == _normalize(candidates[self.row_index].name):
-            self.valid_labels.append((child, index))
+            self.valid_labels.append((child, elem_pid, index))
         elif display_edit:
-            self.deferred_display_labels.append((child, element, index))
+            self.deferred_display_labels.append((child, element, elem_pid, index))
 
     def finish(
-        self, candidates: list[ControlCandidate], backend: _UiaComBackend, req: _Request, is_explorer: bool,
+        self, candidates: list[ControlCandidate], backend: _UiaComBackend, req: _Request,
+        verified_explorer_pid: int | None,
     ) -> None:
         try:
             if self.row_index is None or not self.children_known or self.item_name_display_count > 1:
@@ -601,14 +640,18 @@ class _Level:
             if self.valid_labels:
                 if len(self.valid_labels) != 1 or self.deferred_display_labels:
                     return
-                label, index = self.valid_labels[0]
-            elif is_explorer and len(self.deferred_display_labels) == 1 and self.item_name_display_count == 1:
+                label, elem_pid, index = self.valid_labels[0]
+                if verified_explorer_pid is not None and elem_pid != verified_explorer_pid:
+                    return
+            elif len(self.deferred_display_labels) == 1 and self.item_name_display_count == 1:
+                label, element, elem_pid, index = self.deferred_display_labels[0]
+                if verified_explorer_pid is None or verified_explorer_pid <= 0 or elem_pid != verified_explorer_pid:
+                    return
                 read = getattr(backend, "item_display_value", None)
                 if not callable(read):
                     return
-                label, element, index = self.deferred_display_labels[0]
                 req.check()
-                value = read(element, req.check)
+                value = read(element, req.check, expected_pid=verified_explorer_pid)
                 req.check()
                 if not isinstance(value, str) or _normalize(value) != _normalize(row.name):
                     return
@@ -626,7 +669,7 @@ class _Level:
 
 
 def _collect(
-    backend: _UiaComBackend, req: _Request, allowed: Callable[[int, int], bool], is_explorer: bool,
+    backend: _UiaComBackend, req: _Request, allowed: Callable[[int, int], bool], verified_explorer_pid: int | None,
 ) -> SnapshotResult:
     """Walk one lazy sibling iterator per level. Never pull past any limit."""
     limits = req.limits
@@ -652,11 +695,12 @@ def _collect(
             element = next(level.children, None)
             req.check()
             if element is None:
-                level.finish(candidates, backend, req, is_explorer)
+                level.finish(candidates, backend, req, verified_explorer_pid)
                 ancestor_rids.discard(stack.pop().parent_id)
                 continue
             req.visited += 1
-            if not allowed(*backend.identity(element)):
+            native_hwnd, elem_pid = backend.identity(element)
+            if not allowed(native_hwnd, elem_pid):
                 for active in stack:
                     active.children_known = False
                 continue
@@ -684,7 +728,7 @@ def _collect(
                 # Even a zero-area child can disprove uniqueness of the Name column.
                 level.item_name_display_count += int(key.partition(":")[2] == _ITEM_NAME)
             else:
-                level.consider_label(cand, element, candidates)
+                level.consider_label(cand, element, elem_pid, candidates)
             if cand is None or not cand.rect.is_valid():
                 req.stats = replace(stats, dropped_zero_rect=stats.dropped_zero_rect + 1)
             elif cand.is_offscreen:
@@ -940,8 +984,9 @@ class Tier0Provider:
             return req.snapshot("empty_tree", cached=True)
         check_explorer = getattr(backend, "is_explorer_window", None)
         is_explorer = bool(check_explorer(req.hwnd, pid)) if callable(check_explorer) else False
+        verified_explorer_pid: int | None = pid if is_explorer and pid > 0 else None
         req.check()
-        return _collect(backend, req, allowed, is_explorer)
+        return _collect(backend, req, allowed, verified_explorer_pid)
 
     def _worker(self, backend: _UiaComBackend | None) -> None:
         if backend is None:

@@ -1,4 +1,5 @@
 """Offline regressions for Explorer and game voice commands."""
+import os
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -254,7 +255,7 @@ def test_local_resume(monkeypatch, explorer, case):
 
 
 def test_same_root_and_timing(click_rig, monkeypatch):
-    info = SimpleNamespace(hwnd=11, root_hwnd=10)
+    info = SimpleNamespace(hwnd=11, root_hwnd=10, pid=os.getpid() + 1)
     monkeypatch.setattr(_win32, "inspect_foreground_window", lambda: info)
     monkeypatch.setattr(_win32, "root_window", lambda hwnd: 10)
     monkeypatch.setattr(_win32, "inspect_window_at", lambda *a: {"hwnd": 10})
