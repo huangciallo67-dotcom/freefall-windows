@@ -14,6 +14,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -72,6 +73,7 @@ def _vendors(vendor: str) -> tuple[str, ...]:
 
 
 FREEFALL_ENVS = {
+    "FREEFALL_UIA_TIER0": "uia_tier0_enabled",
     "FREEFALL_POINTER": "pointer",
     "FREEFALL_DEXTER_URL": "dexter_url",
     "FREEFALL_POINTER_GUARD_BOX": "pointer_guard_box",
@@ -89,7 +91,7 @@ CONFIG_PATHS = [
 # The user config and an explicit --config path keep full trust; environment
 # variables still apply.
 CWD_CONFIG_UNTRUSTED = frozenset({
-    "remote_mode",
+    "remote_mode", "uia_tier0_enabled", "uia_tier0_budget_ms", "uia_tier0_negative_cache_s",
     "base_urls", "keys", "key_envs", "decider", "risk_check", "risk_threshold", "risk_timeout_s",
     "confirmations", "planner_provider", "vision_provider", "chat_provider", "mcp_default_mode",
     "pointer", "dexter_url", "dexter_allow_cleartext", "codex_bin",
@@ -220,9 +222,17 @@ class Config:
     stt_cloud_timeout_sec: float = 4.0
 
     remote_mode: str = "off"
+    uia_tier0_enabled: bool = True
+    uia_tier0_budget_ms: int = 400
+    uia_tier0_negative_cache_s: float = 20.0
 
     def __post_init__(self) -> None:
         self.remote_mode = _checked("remote_mode", None, self.remote_mode)
+        self.uia_tier0_enabled = _checked("uia_tier0_enabled", None, self.uia_tier0_enabled)
+        self.uia_tier0_budget_ms = _checked("uia_tier0_budget_ms", None, self.uia_tier0_budget_ms)
+        self.uia_tier0_negative_cache_s = _checked(
+            "uia_tier0_negative_cache_s", None, self.uia_tier0_negative_cache_s,
+        )
         self.asr_language = _checked("asr_language", None, self.asr_language)
         self.mic_device = _checked("mic_device", None, self.mic_device)
         self.stt_engine = _checked("stt_engine", None, self.stt_engine)
@@ -345,7 +355,15 @@ def _checked(key: str, current: Any, value: Any) -> Any:
         if type(value) not in (int, float):
             return 4.0
         return max(0.5, min(4.0, float(value)))
-    if isinstance(current, bool):
+    if key == "uia_tier0_budget_ms":
+        if type(value) is not int or not 50 <= value <= 400:
+            raise ValueError("uia_tier0_budget_ms must be an integer between 50 and 400")
+        return value
+    if key == "uia_tier0_negative_cache_s":
+        if type(value) not in (int, float) or not 0 <= value <= 300:
+            raise ValueError("uia_tier0_negative_cache_s must be a number between 0 and 300")
+        return float(value)
+    if key == "uia_tier0_enabled" or isinstance(current, bool):
         expected, ok = "a boolean", isinstance(value, bool)
     elif isinstance(current, int):
         expected, ok = "an integer", isinstance(value, int) and not isinstance(value, bool)
@@ -435,6 +453,17 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         raw = os.environ.get(f"FREEFALL_{f.name.upper()}")
         if raw is not None and not isinstance(getattr(cfg, f.name), dict):
             current = getattr(cfg, f.name)
+            if f.name in {"uia_tier0_budget_ms", "uia_tier0_negative_cache_s"}:
+                try:
+                    if f.name == "uia_tier0_budget_ms":
+                        cfg.uia_tier0_budget_ms = max(50, min(400, int(raw)))
+                    else:
+                        ttl = float(raw)
+                        if math.isfinite(ttl):
+                            cfg.uia_tier0_negative_cache_s = max(0.0, min(300.0, ttl))
+                except (ValueError, OverflowError):
+                    pass  # Preserve the validated file value or default.
+                continue
             if f.name == "asr_language":
                 raw = raw.strip().lower()
             if f.name == "stt_cloud_timeout_sec":

@@ -1,4 +1,5 @@
 """Offline regressions for Explorer and game voice commands."""
+import os
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -254,7 +255,7 @@ def test_local_resume(monkeypatch, explorer, case):
 
 
 def test_same_root_and_timing(click_rig, monkeypatch):
-    info = SimpleNamespace(hwnd=11, root_hwnd=10)
+    info = SimpleNamespace(hwnd=11, root_hwnd=10, pid=os.getpid() + 1)
     monkeypatch.setattr(_win32, "inspect_foreground_window", lambda: info)
     monkeypatch.setattr(_win32, "root_window", lambda hwnd: 10)
     monkeypatch.setattr(_win32, "inspect_window_at", lambda *a: {"hwnd": 10})
@@ -367,6 +368,17 @@ def explorer_ocr(monkeypatch, explorer):
     monkeypatch.setattr("freefall.capture.backends.make_backend", lambda _: capture)
     monkeypatch.setattr(ocr, "_OCR_CACHE", ocr.OCRFrameCache())
     monkeypatch.setattr(ocr, "take_prefetched_match", lambda *args: None)
+    # Offline rig uses synthetic hwnd=17; stub Tier 0 as an empty UIA tree instead of probing live Win32.
+    fake_tier0 = SimpleNamespace(
+        generation=0,
+        snapshot=lambda hwnd, *a, **kw: (
+            controller.uia_tier0.SnapshotResult("empty_tree", hwnd, (), 1, False, 0.0) if hwnd == 17
+            else controller.uia_tier0.SnapshotResult("unknown_integrity", hwnd, (), 0, False, 0.0)
+        ),
+        cancel=lambda: 0,
+        close=lambda timeout_s=0: None,
+    )
+    monkeypatch.setattr(controller.uia_tier0, "Tier0Provider", lambda **kw: fake_tier0)
     explorer.title = "此电脑"
     return explorer
 

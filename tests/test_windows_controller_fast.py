@@ -1,6 +1,8 @@
 import asyncio
+import os
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -43,6 +45,9 @@ def test_interruptible_sleep_aborts_within_30ms():
 
 @pytest.fixture
 def screen(monkeypatch):
+    monkeypatch.setattr("freefall._win32.inspect_foreground_window",
+                        lambda: SimpleNamespace(hwnd=17, pid=os.getpid() + 1))
+    monkeypatch.setattr("freefall._win32._check_pid_uipi_blocked", lambda pid: False)
     for key in ("MOVE", "HOLD", "POST"):
         monkeypatch.delenv(f"FREEFALL_CLICK_{key}_MS", raising=False)
     display = DisplayGeometry(1, -1200, 100, 1200, 800, 1.5, True)
@@ -58,17 +63,17 @@ def screen(monkeypatch):
     monkeypatch.setattr(ocr, "_run_rapid_pass", Mock(return_value=[]))
     mouse = Mock()
     monkeypatch.setattr("freefall.act.backend.make_input_backend", lambda live: mouse)
-    return ctrl.TriAgentController(Config()), mouse
+    # Exercise the OCR baseline without starting COM against the real foreground window.
+    return ctrl.TriAgentController(Config(uia_tier0_enabled=False)), mouse
 
 
 @pytest.mark.parametrize("case", ["hit", "switched", "expired", "failure", "moved", "click"])
 def test_prefetch_route(screen, monkeypatch, case):
     controller, mouse = screen
     from freefall.capture.backends import make_backend
-    from types import SimpleNamespace
 
     capture = make_backend("mss")
-    info = SimpleNamespace(hwnd=17)
+    info = SimpleNamespace(hwnd=17, pid=os.getpid() + 1)
     rect = (-1000, 200, -500, 600)
     monkeypatch.setattr("freefall._win32.inspect_foreground_window", lambda: info)
     monkeypatch.setattr(ocr, "_foreground", lambda: (info.hwnd, rect))
@@ -102,12 +107,10 @@ def test_prefetch_route(screen, monkeypatch, case):
 
 @pytest.mark.parametrize("ok", [True, False])
 def test_live_window_action_discards_both_ocr_caches(screen, monkeypatch, ok):
-    from types import SimpleNamespace
     from freefall.capture.backends import make_backend
 
     app, _ = screen
     capture = make_backend("mss")
-    monkeypatch.setattr("freefall._win32.inspect_foreground_window", lambda: SimpleNamespace(hwnd=17))
     monkeypatch.setattr(ocr, "_foreground", lambda: (17, (-1000, 200, -500, 600)))
     execute = Mock(return_value=SimpleNamespace(ok=ok, message="tab", blocked=False, uipi_blocked=False))
     monkeypatch.setattr("freefall._win32.execute_window_action", execute)

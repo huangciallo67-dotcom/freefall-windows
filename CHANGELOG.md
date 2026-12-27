@@ -4,6 +4,12 @@
 
 ---
 
+## [v3.8.0] - 2026-12-27
+
+- Windows UIA Tier 0 静态 COM 零写盘架构，TreeWalker 400ms 有界遍历。
+- Explorer 名称列精准锚定（System.ItemNameDisplay），点击前真实落点复核。
+- Electron 窗口级熔断与负缓存隔离，全链 UIPI/未知完整性 fail-closed 抓帧门禁。
+
 ## [v3.7.0] - 2026-12-24（本地候选）
 
 - 修复迟到的语音预览覆盖最终指令的问题，保留轻尾音和悬空动词的续说窗口，恢复常规短指令的早停时限。

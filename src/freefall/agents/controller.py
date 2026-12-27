@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import difflib
+import inspect
 import json
 import os
 import re
@@ -21,6 +22,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from dataclasses import dataclass, field, is_dataclass, replace
@@ -28,9 +30,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .. import instant
-from ..guide_overlay import GuideAnnotation
 from ..app_index import resolve_app_target
+from ..capture import uia_tier0
+from ..capture.uia_tier0 import is_ocr_fallback_allowed
 from ..config import Config, load_config, split_spec
+from ..guide_overlay import GuideAnnotation
 from ..providers import chatgpt, presets, structured
 from ..providers.base import Message, ProviderError
 from ..redact import redact
@@ -202,6 +206,380 @@ class _ClickGuard:
         return self.cancelled
 
 
+class _InFlightTimeoutError(TimeoutError):
+    """The worker started but its safety decision is still unknown."""
+
+
+async def _screen_lookup(pool, guard, operation, deadline=None):
+    """Include scheduling time. Late safety vetoes still prohibit OCR."""
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError
+    notify = [(asyncio.get_running_loop(), asyncio.Event())]
+    raw_fut = pool.submit(operation)
+
+    def _signal(_f):
+        pair = notify[0]
+        if pair is None:
+            return
+        loop, done = pair
+        try:
+            loop.call_soon_threadsafe(done.set)
+        except RuntimeError:
+            pass  # The dispatch loop may have closed before the worker returned.
+
+    # The loop notification can lag completion. Only the executor knows whether
+    # cancellation prevented execution or a worker already has a verdict.
+    try:
+        raw_fut.add_done_callback(_signal)
+        while not raw_fut.done():
+            if guard.stopped:
+                raw_fut.cancel()
+                return None
+            remaining = 0.015 if deadline is None else deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                await asyncio.wait_for(notify[0][1].wait(), timeout=min(0.015, remaining))
+            except asyncio.TimeoutError:
+                pass
+    except asyncio.CancelledError:
+        if not raw_fut.done():
+            raw_fut.cancel()
+        raise
+    finally:
+        notify[0] = None
+    if guard.stopped:
+        if not raw_fut.done():
+            raw_fut.cancel()
+        elif not raw_fut.cancelled():
+            raw_fut.exception()
+        return None
+    if not raw_fut.done():
+        if raw_fut.cancel():
+            raise TimeoutError
+        if not raw_fut.done():
+            raise _InFlightTimeoutError
+    if raw_fut.cancelled():
+        raise TimeoutError
+    if deadline is not None and time.monotonic() >= deadline:
+        exc = raw_fut.exception()
+        if isinstance(exc, PermissionError):
+            raise exc
+        if exc is None:
+            result = raw_fut.result()
+            if getattr(result, "status", None) in uia_tier0.SAFETY_VETO_STATUSES:
+                return result
+        raise TimeoutError
+    return raw_fut.result()
+
+
+@dataclass(frozen=True)
+class _Tier0Lookup:
+    status: str
+    deadline: float
+    generation: int = 0
+    candidate: uia_tier0.ControlCandidate | None = None
+    bypass_cache: bool = False
+    wall_deadline: float = float("inf")
+    allow_ocr: bool = True
+    outcome_gate: uia_tier0.SnapshotOutcomeGate | None = None
+
+
+def _invalidate_tier0(status: str) -> None:
+    from ..capture.ocr_win import invalidate_cache
+
+    reason = {
+        "empty_tree": "uia_empty_tree",
+        "miss": "uia_complete_miss", "negative_cache_hit": "uia_negative_cache_hit",
+        "disabled": "uia_target_disabled", "ambiguous": "uia_target_ambiguous",
+        "renamed": "uia_target_mismatch", "identity_mismatch": "uia_target_mismatch",
+    }.get(status, "uia_target_changed")
+    invalidate_cache(reason=reason)
+
+
+def _ocr_integrity_veto(info, live_info, *, expected_hwnd=None, expected_pid=None) -> str | None:
+    if live_info is None:
+        return "unknown_integrity"
+    if any(getattr(window, "uipi_blocked", False) for window in (info, live_info)):
+        return "blocked_integrity"
+    if any(getattr(window, "blocked_reason", None) in {"no_foreground_window", "unknown_integrity"}
+           for window in (info, live_info)):
+        return "unknown_integrity"
+    live_hwnd = getattr(live_info, "root_hwnd", None) or getattr(live_info, "hwnd", 0)
+    if type(live_hwnd) is not int or live_hwnd <= 0:
+        return "unknown_integrity"
+    pid = getattr(live_info, "pid", None)
+    if (type(pid) is not int or pid <= 0 or pid == os.getpid()
+            or getattr(live_info, "blocked_reason", None) == "self_process"):
+        return "unknown_integrity"
+    integrity = uia_tier0._integrity_status(pid)
+    if integrity != "allowed":
+        return "blocked_integrity" if integrity == "blocked_integrity" else "unknown_integrity"
+    if expected_hwnd is None:
+        expected_hwnd = getattr(info, "root_hwnd", None) or getattr(info, "hwnd", 0)
+    if expected_pid is None:
+        expected_pid = getattr(info, "pid", None)
+    if (type(expected_hwnd) is not int or expected_hwnd <= 0
+            or type(expected_pid) is not int or expected_pid <= 0 or expected_pid == os.getpid()):
+        return "unknown_integrity"
+    if live_hwnd != expected_hwnd or pid != expected_pid:
+        return "window_changed"
+    return None
+
+
+class _Tier0Router:
+    """Share one lazy provider, including its breaker, across dispatch's shallow copies."""
+
+    def __init__(self, config: Config | None = None) -> None:
+        self._config = config or Config()
+        self._lock = threading.Lock()
+        self._provider: uia_tier0.Tier0Provider | None = None
+
+    def _get_provider(self) -> uia_tier0.Tier0Provider:
+        with self._lock:
+            if self._provider is None:
+                self._provider = uia_tier0.Tier0Provider(
+                    negative_cache_ttl_s=self._config.uia_tier0_negative_cache_s,
+                )
+                self._cleanup = weakref.finalize(self, self._provider.close, timeout_s=0)
+            return self._provider
+
+    def cancel(self) -> None:
+        # The Esc hook must never wait for construction, teardown or native calls.
+        provider = self._provider
+        if provider is not None:
+            provider.cancel()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._provider is not None:
+                self._cleanup()
+                self._provider = None
+
+    @staticmethod
+    async def _call(
+        pool, guard, operation, deadline, *, fail_closed_timeout: bool = True,
+        outcome_gate: uia_tier0.SnapshotOutcomeGate | None = None,
+    ):
+        try:
+            return await _screen_lookup(pool, guard, operation, deadline)
+        except TimeoutError as exc:
+            in_flight = isinstance(exc, _InFlightTimeoutError)
+            if not fail_closed_timeout and outcome_gate is not None:
+                veto = outcome_gate.claim_timeout_fallback()
+                if veto is not None:
+                    return uia_tier0.RevalidateResult(veto, error="VetoPublished")
+            status = "unknown_integrity" if fail_closed_timeout and in_flight else "timeout"
+            return uia_tier0.RevalidateResult(status, error="InFlightTimeout" if in_flight else None)
+        except PermissionError:
+            return uia_tier0.RevalidateResult("blocked_integrity")
+        except Exception as exc:
+            return uia_tier0.RevalidateResult("error", error=type(exc).__name__)
+
+    async def locate(
+        self, label: str, hwnd: int, exclude_rect: tuple[float, float, float, float] | None,
+        pool: ThreadPoolExecutor, guard: _ClickGuard,
+    ) -> _Tier0Lookup:
+        budget_ms = max(50, min(uia_tier0.MAX_BUDGET_MS, int(self._config.uia_tier0_budget_ms)))
+        budget_s = budget_ms / 1000
+        # On Windows Python 3.12 the monotonic clock can tick in ~16 ms steps.
+        # Bound the same interval at high resolution as well, including focus and sleeps.
+        wall_deadline = time.perf_counter() + budget_s
+        deadline = time.monotonic() + budget_s
+        name = uia_tier0._normalize(label)
+        if name == "[password]":
+            return _Tier0Lookup("password", deadline)
+        if not name or instant._RISKY_OCR.search(name.replace(" ", "")):
+            return _Tier0Lookup("unsafe_label", deadline)
+
+        def excluded(cand: uia_tier0.ControlCandidate) -> bool:
+            x, y = cand.rect.center
+            return bool(exclude_rect and exclude_rect[0] <= x <= exclude_rect[2]
+                        and exclude_rect[1] <= y <= exclude_rect[3])
+
+        provider = self._get_provider()
+        generation = provider.generation
+        changed = mismatch = False
+
+        def finish(status: str, *, outcome_gate: uia_tier0.SnapshotOutcomeGate | None = None) -> _Tier0Lookup:
+            # A failed rescan cannot turn affirmative evidence of a rename into an OCR miss.
+            if mismatch and status not in {
+                "blocked_integrity", "unknown_integrity", "cancelled", "disabled", "ambiguous",
+            }:
+                status = "identity_mismatch"
+            return _Tier0Lookup(status, deadline, generation, bypass_cache=changed, outcome_gate=outcome_gate)
+
+        for _ in range(2):
+            gate = uia_tier0.SnapshotOutcomeGate()
+            snap = await self._call(pool, guard, partial(
+                provider.snapshot, hwnd, deadline=deadline, generation=generation, outcome_gate=gate,
+            ), deadline, fail_closed_timeout=False, outcome_gate=gate)
+            if snap is None:
+                return finish("cancelled")
+            if snap.status in uia_tier0.SAFETY_VETO_STATUSES:
+                if snap.status not in {"blocked_integrity", "unknown_integrity"}:
+                    _invalidate_tier0(snap.status)
+                return finish(snap.status)
+            if snap.status != "ok":
+                if snap.status == "timeout":
+                    veto = gate.claim_timeout_fallback()
+                    if veto is not None:
+                        return finish(veto)
+                    _invalidate_tier0("timeout")
+                    changed = True
+                    return finish("timeout", outcome_gate=gate)
+                if snap.status == "empty_tree" and (snap.negative_cache_hit or not snap.truncated):
+                    _invalidate_tier0("negative_cache_hit" if snap.negative_cache_hit else "empty_tree")
+                    changed = True
+                if snap.status in {"drifted", "missing"}:
+                    _invalidate_tier0(snap.status)
+                    changed = True
+                    status = snap.status
+                    continue
+                return finish(snap.status)
+            if snap.hwnd != hwnd:
+                return finish("incomplete")
+            matches = [c for c in snap.candidates if uia_tier0._normalize(c.name) == name]
+            if len(matches) > 1:
+                _invalidate_tier0("ambiguous")
+                return finish("ambiguous")
+            if matches and not matches[0].is_enabled:
+                _invalidate_tier0("disabled")
+                return finish("disabled")
+            if snap.truncated:
+                return finish("incomplete")
+            target = matches[0] if matches else None
+            if (target is None or target.is_password or target.is_offscreen
+                    or not target.rect.is_valid() or excluded(target)):
+                _invalidate_tier0("miss")
+                changed = True
+                return finish("miss")
+            if target.hwnd and target.hwnd != hwnd:
+                _invalidate_tier0("identity_mismatch")
+                return finish("identity_mismatch")
+
+            check = await self._call(pool, guard, partial(
+                provider.revalidate, target, hwnd=hwnd, budget_ms=150,
+                deadline=deadline, generation=generation,
+            ), deadline)
+            if check is None:
+                return finish("cancelled")
+            status = check.status
+            if status == "timeout":
+                return _Tier0Lookup(status, deadline, generation, bypass_cache=changed, allow_ocr=False)
+            if status == "ok":
+                live = check.candidate
+                if (live is None or not live.is_enabled or live.is_offscreen or live.is_password
+                        or not live.rect.is_valid() or uia_tier0._normalize(live.name) != name
+                        or (live.hwnd and live.hwnd != hwnd)
+                        or uia_tier0._match(target, (live,)).status != "ok"):
+                    status = "identity_mismatch"
+                elif excluded(live):
+                    status = "drifted"
+                else:
+                    return _Tier0Lookup("ok", deadline, generation, live, wall_deadline=wall_deadline)
+            if status in {"disabled", "ambiguous"}:
+                _invalidate_tier0(status)
+                return finish(status)
+            if status not in {"drifted", "missing", "renamed", "identity_mismatch"}:
+                return finish(status)
+            _invalidate_tier0(status)
+            changed = True
+            mismatch |= status in {"renamed", "identity_mismatch"}
+        # Both attempts lost the target. Route the miss to a fresh OCR frame.
+        return finish("miss" if status in {"drifted", "missing"} else status)
+
+    async def verify_point(
+        self, cand: uia_tier0.ControlCandidate, x: int, y: int, *, hwnd: int,
+        pool: ThreadPoolExecutor, guard: _ClickGuard, deadline: float, generation: int,
+    ) -> uia_tier0.RevalidateResult:
+        result = await self._call(pool, guard, partial(
+            self._get_provider().verify_point, cand, x, y, hwnd=hwnd,
+            deadline=deadline, generation=generation,
+        ), deadline)
+        return result if result is not None else uia_tier0.RevalidateResult("cancelled")
+
+
+@dataclass
+class _Tier0Press:
+    """Validate after focus, then again immediately before each physical press."""
+    router: _Tier0Router
+    lookup: _Tier0Lookup
+    kernel: WindowsActionKernel
+    guard: _ClickGuard
+    current: Callable[[], bool]
+    pool: ThreadPoolExecutor
+    hwnd: int
+    x: int
+    y: int
+    status: str = ""
+
+    def ready(self) -> bool:
+        if self.guard.stopped:
+            return False
+        if not self.current():
+            self.guard.reason = "session_cancelled"
+            return False
+        if time.monotonic() >= self.lookup.deadline or time.perf_counter() >= self.lookup.wall_deadline:
+            self.guard.reason = self.status = "timeout"
+            return False
+        return True
+
+    def check_window(self) -> bool:
+        if not self.ready():
+            return False
+        point = self.kernel.check_point(self.x, self.y, expected_hwnd=self.hwnd, allow_desktop=False)
+        if point.uipi_blocked or point.info.get("uipi_blocked"):
+            self.guard.reason = "uipi_blocked"
+            self.status = "blocked_integrity"
+            return False
+        if not point.allowed:
+            self.guard.reason = "occluded"
+            self.status = "identity_mismatch"
+            _invalidate_tier0(self.status)
+            return False
+        return self.ready()
+
+    async def __call__(self) -> bool:
+        if not self.check_window():
+            return False
+        target = self.lookup.candidate
+        assert target is not None
+        checked = await self.router.verify_point(
+            target, self.x, self.y, hwnd=self.hwnd, pool=self.pool, guard=self.guard,
+            deadline=self.lookup.deadline, generation=self.lookup.generation,
+        )
+        if self.guard.stopped or not self.current():
+            self.guard.reason = self.guard.reason or "session_cancelled"
+            return False
+        if checked.status != "ok":
+            self.status = checked.status
+            if self.status in {"drifted", "missing", "renamed", "identity_mismatch", "occluded"}:
+                self.status = "identity_mismatch"
+            if self.status in {"identity_mismatch", "disabled", "ambiguous"}:
+                _invalidate_tier0(self.status)
+            self.guard.reason = "uipi_blocked" if self.status == "blocked_integrity" else self.status
+            return False
+        # The window can also change while ElementFromPointBuildCache is in flight.
+        return self.check_window()
+
+
+@dataclass
+class _OutcomeGatePress:
+    """A timed-out snapshot can still veto either press of an OCR click."""
+    gate: uia_tier0.SnapshotOutcomeGate
+    guard: _ClickGuard
+    status: str = ""
+
+    def __call__(self) -> bool:
+        veto = self.gate.veto_status
+        if veto is None:
+            return True
+        self.status = veto
+        self.guard.reason = "uipi_blocked" if veto == "blocked_integrity" else veto
+        return False
+
+
 async def _post_click(executor, guard, x, y, button, count, *, validate_point=None):
     from .._win32 import get_double_click_interval_ms
     from ..act.events import OSEvent
@@ -219,8 +597,18 @@ async def _post_click(executor, guard, x, y, button, count, *, validate_point=No
     # Leave a distinct release interval even with the shortest double-click cadence.
     hold = _delay("CLICK_HOLD", 45 if count > 1 else CLICK_HOLD_MS)
     for index in range(count):
-        if guard.stopped or (validate_point is not None and not validate_point()):
+        if guard.stopped:
             return False
+        if isinstance(validate_point, _OutcomeGatePress):
+            # Keep the gate read after the last potentially blocking foreground probe.
+            if not validate_point():
+                return False
+        elif validate_point is not None:
+            valid = validate_point()
+            if inspect.isawaitable(valid):
+                valid = await valid
+            if not valid or guard.stopped:
+                return False
         executor.held.button = button
         try:
             wb.post(OSEvent(kind="mouse_down", x=x, y=y, button=button, reposition=False))
@@ -972,6 +1360,7 @@ class TriAgentController:
                  memory_ttl_s: float = 60.0, max_steps: int = 3):
         self.config = config or load_config()
         self.kernel = WindowsActionKernel(self.config)
+        self._tier0 = _Tier0Router(self.config)
         self.memory = SessionMemory(memory_ttl_s)
         self.max_steps = max(1, int(max_steps))
         clean_ws = (workspace or "").strip().strip('"').strip("'")
@@ -1375,6 +1764,7 @@ class TriAgentController:
 
         self.memory.clear()
         cancel_prefetch()
+        self._tier0.cancel()
 
     def _annotate(self, on_guide, bbox, label, action="click", meta=None):
         verb = {"click": "点击", "double_click": "双击", "right_click": "右键点击"}[action]
@@ -2107,15 +2497,16 @@ class TriAgentController:
 
                     opening = live and text_only and (bool(find_label) or (intent is not None and intent.kind == "open"))
                     info = guard.initial
-                    behind_hud = (
-                        getattr(info, "blocked_reason", None) == "self_process"
-                        or getattr(info, "pid", None) == os.getpid()
-                    )
+
+                    def is_self_process(window):
+                        return (getattr(window, "blocked_reason", None) == "self_process"
+                                or getattr(window, "pid", None) == os.getpid())
+
+                    behind_hud = is_self_process(info)
                     underlying = find_underlying if find_guard else (inspect_ocr_target() if behind_hud else None)
                     if underlying:
                         u_info, _ = underlying
-                        if (getattr(u_info, "blocked_reason", None) == "self_process"
-                                or getattr(u_info, "pid", None) == os.getpid()):
+                        if is_self_process(u_info):
                             underlying = None
                             info = None
                         else:
@@ -2127,7 +2518,9 @@ class TriAgentController:
                                 and getattr(info, "safe", False) and not info.uipi_blocked)
                     desktop = (opening and info is not None and window_class in {"Progman", "WorkerW"}
                                and not info.uipi_blocked)
-                    target_hwnd = info.root_hwnd if underlying else (0 if behind_hud else guard.initial_hwnd)
+                    target_hwnd = ((getattr(info, "root_hwnd", None) or getattr(info, "hwnd", 0))
+                                   if underlying else (0 if behind_hud else guard.initial_hwnd))
+                    expected_pid = getattr(info, "pid", None)
 
                     can_remember = (opening and info is not None and target_hwnd
                                     and (desktop or getattr(info, "safe", False)) and not info.uipi_blocked)
@@ -2151,8 +2544,37 @@ class TriAgentController:
                     ocr_aborted = partial(aborted, "instant-ocr", "windows-ocr (zh-CN)")
                     # asyncio.run waits for its default pool even after cancellation.
                     timing = None
-                    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="screen-ocr")
+                    # A timed-out snapshot can still occupy its thread when fresh OCR starts.
+                    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="screen-ocr")
                     cap_backend = wgc_frame = None
+                    tier0_outcome_gate: uia_tier0.SnapshotOutcomeGate | None = None
+
+                    class _CaptureIntegrityVeto(Exception):
+                        def __init__(self, status):
+                            super().__init__(status)
+                            self.status = status
+
+                    def gate_veto():
+                        return tier0_outcome_gate.veto_status if tier0_outcome_gate is not None else None
+
+                    def check_gate():
+                        if veto := gate_veto():
+                            raise _CaptureIntegrityVeto(veto)
+
+                    def ocr_veto():
+                        if veto := gate_veto():
+                            return veto
+                        live_target = guard.inspect()
+                        if is_self_process(live_target):
+                            fresh_underlying = inspect_ocr_target()
+                            live_target = fresh_underlying[0] if fresh_underlying else None
+                            if is_self_process(live_target):
+                                live_target = None
+                        live_veto = _ocr_integrity_veto(
+                            info, live_target, expected_hwnd=target_hwnd, expected_pid=expected_pid,
+                        )
+                        # Foreground and integrity probes can outlast the pending MTA call.
+                        return gate_veto() or live_veto
 
                     def capture_ocr_image():
                         nonlocal wgc_frame
@@ -2160,41 +2582,113 @@ class TriAgentController:
                             wgc_frame.close()
                             wgc_frame = None
                         if getattr(cap_backend, "supports_wgc_frame", False) is True:
+                            if veto := ocr_veto():
+                                raise _CaptureIntegrityVeto(veto)
                             wgc_frame = cap_backend.grab_frame(display, native_edge)
+                            if veto := ocr_veto():
+                                if wgc_frame is not None:
+                                    wgc_frame.close()
+                                    wgc_frame = None
+                                raise _CaptureIntegrityVeto(veto)
                             if wgc_frame is not None:
                                 return wgc_frame.attach_to_image(wgc_frame.image)
-                        return cap_backend.grab(display, native_edge)
+                        if veto := ocr_veto():
+                            raise _CaptureIntegrityVeto(veto)
+                        img = cap_backend.grab(display, native_edge)
+                        if veto := ocr_veto():
+                            raise _CaptureIntegrityVeto(veto)
+                        return img
 
                     try:
                         if guard.stopped:
                             return ocr_aborted()
 
-                        display = pick_display(0)
-                        search_start = time.perf_counter()
+                        # The environment off switch also applies to an already constructed Config.
+                        uia_enabled = self.config.uia_tier0_enabled and os.getenv("FREEFALL_UIA_TIER0") != "0"
+                        tier0_hit = None
+                        bypass_ocr_cache = False
+
+                        def tier0_blocked(status):
+                            if status == "unknown_integrity":
+                                return local_result(False, "无法确认目标窗口的安全级别，已停止读取和点击。",
+                                                    status=status, reason=status, blocked=True,
+                                                    tier="uia_tier0", ocr=False)
+                            if status == "blocked_integrity":
+                                return local_result(False, "Windows 安全隔离（UIPI）阻止了读取目标窗口，未点击。",
+                                                    status=status, reason="uipi_blocked", uipi_blocked=True,
+                                                    blocked=True, tier="uia_tier0", ocr=False)
+                            message = {
+                                "disabled": f"目标「{target_label}」当前处于禁用状态，未点击。",
+                                "ambiguous": "找到多个同名目标，请指定位置",
+                                "identity_mismatch": "目标控件已变化，已中止点击。",
+                                "timeout": "验证目标超时，已中止点击。",
+                            }.get(status, "无法确认目标控件，已中止点击。")
+                            return local_result(False, message, status=status, reason=status,
+                                                blocked=True, tier="uia_tier0", ocr=False)
+
+                        foreground_click = (
+                            uia_enabled and live and not step_guide and not find_label and not behind_hud
+                            and intent is not None and intent.kind == "click_text"
+                            and target_hwnd and not instant.extract_drive_letter(target_label)
+                        )
+                        foreground = self.kernel.check_foreground(inspect_fg=lambda: info) if foreground_click else None
+                        if foreground and foreground.uipi_blocked:
+                            return tier0_blocked("blocked_integrity")
+                        if foreground and foreground.allowed and getattr(info, "safe", False):
+                            tier0_start = time.perf_counter()
+                            try:
+                                lookup = await self._tier0.locate(
+                                    target_label, target_hwnd, exclude_rect, pool, guard,
+                                )
+                            except PermissionError:
+                                lookup = _Tier0Lookup("blocked_integrity", 0)
+                            except Exception as exc:
+                                emit(f"UIA Tier 0 异常 [{type(exc).__name__}]")
+                                lookup = _Tier0Lookup("error", 0)
+                            status, tier0_hit = lookup.status, lookup.candidate
+                            tier0_outcome_gate = lookup.outcome_gate
+                            bypass_ocr_cache = lookup.bypass_cache
+                            tier0_ms = (time.perf_counter() - tier0_start) * 1000
+                            emit(f"UIA Tier 0 [{status}] {tier0_ms:.1f}ms")
+                            if status == "password":
+                                return local_result(False, "不能使用密码占位符定位控件，未点击。",
+                                                    status=status, blocked=True, ocr=False)
+                            if guard.stopped:
+                                return aborted("instant-uia", "windows-uia")
+                            if status == "cancelled" or not self.memory.current(epoch):
+                                guard.reason = "session_cancelled"
+                                return aborted("instant-uia", "windows-uia")
+                            if tier0_hit is None and (not lookup.allow_ocr or not is_ocr_fallback_allowed(status)):
+                                return tier0_blocked(status)
+
+                        hit = tier0_hit
                         uia_hit = None
-                        try_desktop_uia = (
-                            sys.platform == "win32"
-                            and not explorer
-                            and (
+                        if hit is None:
+                            display = pick_display(0)
+                            search_start = time.perf_counter()
+                            if uia_enabled and sys.platform == "win32" and not explorer and (
                                 window_class in {"Progman", "WorkerW"}
                                 or (behind_hud and underlying is None)
                                 or step_guide
-                            )
-                        )
-                        if try_desktop_uia:
-                            from ..capture.desktop_uia import find_desktop_icon
+                            ):
+                                from ..capture.desktop_uia import find_desktop_icon
 
-                            uia_hit = find_desktop_icon(labels, exclude_rect=exclude_rect, display=display)
-                        if uia_hit is not None:
-                            hit = uia_hit
-                            width = height = 0
-                            emit(f"⚡ 桌面 UIA 命中「{uia_hit.name}」@ {uia_hit.center} {uia_hit.elapsed_ms:.1f}ms")
-                        else:
+                                uia_hit = find_desktop_icon(labels, exclude_rect=exclude_rect, display=display)
+                                if uia_hit is not None:
+                                    hit = uia_hit
+                                    emit(f"⚡ 桌面 UIA 命中「{uia_hit.name}」@ {uia_hit.center} {uia_hit.elapsed_ms:.1f}ms")
+                        if hit is None:
                             cap_backend = make_backend("auto")
                             # Capture at FULL native display resolution so Chinese game/UI fonts stay razor-sharp for OCR
                             native_edge = max(int(display.width_pt), int(display.height_pt), 1920)
                             timing = {"WinRT": 0.0, "RapidOCR": 0.0}
-                            cached = take_prefetched_match(target_hwnd, display, labels[0], exclude_rect)
+                            cached = None
+                            if not bypass_ocr_cache:
+                                if veto := ocr_veto():
+                                    raise _CaptureIntegrityVeto(veto)
+                                cached = take_prefetched_match(target_hwnd, display, labels[0], exclude_rect)
+                                if cached is not None and (veto := ocr_veto()):
+                                    raise _CaptureIntegrityVeto(veto)
                             if cached and _needs_pinyin_check(labels[0], cached[0]):
                                 cached = None  # Recheck against all candidates on a fresh frame.
                             emit(f"OCR 预热{'命中' if cached else '未命中'} {(time.perf_counter()-search_start)*1000:.1f}ms")
@@ -2237,26 +2731,31 @@ class TriAgentController:
                                     recognize = partial(
                                         search_text, img, label, exclude_rect=img_exclude,
                                         hwnd=target_hwnd, dpi_scale=getattr(display, "scale", sx_scale),
-                                        cancelled=cancelled.is_set,
+                                        cancelled=(
+                                            (lambda: cancelled.is_set() or bool(gate_veto()))
+                                            if tier0_outcome_gate is not None else cancelled.is_set
+                                        ),
                                         timing=timing, timeout_s=remaining,
-                                        focus_rect=img_focus, bypass_cache=attempt > 0,
+                                        focus_rect=img_focus, bypass_cache=bypass_ocr_cache or attempt > 0,
                                         **({"mode": mode} if mode else {}),
                                     )
-                                    future = asyncio.get_running_loop().run_in_executor(pool, recognize)
-                                    while not future.done():
-                                        if guard.stopped:
-                                            future.cancel()
-                                            return ocr_aborted()
-                                        await asyncio.wait([future], timeout=0.015)
-                                    if guard.stopped:
-                                        if not future.cancelled():
-                                            future.exception()  # Discard a late failure as well as a late hit.
-                                        return ocr_aborted()
+
+                                    def run_recognize(recognize=recognize):
+                                        check_gate()
+                                        return recognize()
+
                                     try:
-                                        result = future.result()
+                                        result = await _screen_lookup(pool, guard, run_recognize)
+                                        check_gate()
+                                        if result is None:
+                                            return ocr_aborted()
+                                    except _CaptureIntegrityVeto:
+                                        raise
                                     except TimeoutError:
+                                        check_gate()
                                         return timeout_result()
                                     except Exception as ocr_exc:
+                                        check_gate()
                                         is_codex_vision = split_spec(effective_vision)[0] in ("chatgpt", "codex")
                                         fb_label = "回退 Codex 视觉" if is_codex_vision else f"回退视觉大脑 ({effective_vision})"
                                         emit("本地 OCR 暂不可用" if text_only else f"本地 OCR 暂不可用({ocr_exc})，{fb_label}")
@@ -2286,7 +2785,13 @@ class TriAgentController:
                                         focus=img_focus, exclude=img_exclude, tier=getattr(fuzzy, "tier", None),
                                         readable=target_readable,
                                     )
-                                    hit = await asyncio.get_running_loop().run_in_executor(pool, check)
+
+                                    def run_rerank(check=check):
+                                        check_gate()
+                                        return check()
+
+                                    hit = await asyncio.get_running_loop().run_in_executor(pool, run_rerank)
+                                    check_gate()
                                 if guard.stopped:
                                     return ocr_aborted()
                                 if fuzzy and hit is None:
@@ -2326,8 +2831,18 @@ class TriAgentController:
                                     width, height = img.width, img.height
                         if guard.stopped:
                             return ocr_aborted()
+                        check_gate()
                         if hit is not None:
-                            if uia_hit is not None:
+                            if tier0_hit is not None:
+                                # UIA supplies physical screen coordinates, including negative monitor origins.
+                                sx, sy = tier0_hit.rect.center
+                                matched_name = tier0_hit.name
+                                hit_channel, hit_model = "instant-uia", "windows-uia"
+                                meta = {
+                                    "uia": True, "ocr": False, "x": sx, "y": sy, "matched": matched_name,
+                                    "uia_ms": tier0_ms, "click_ms": 0.0, "tier": "uia_tier0", "cache_hit": False,
+                                }
+                            elif uia_hit is not None:
                                 sx, sy = float(uia_hit.center[0]), float(uia_hit.center[1])
                                 matched_name = uia_hit.name
                                 dx1, dy1 = round(display.x), round(display.y)
@@ -2381,18 +2896,19 @@ class TriAgentController:
                                 return local_result(True, f"已找到「{target_label}」。", status="done", **meta)
                             from .._win32 import focus_window_at
 
-                            point = self.kernel.check_point(sx, sy, expected_hwnd=target_hwnd if explorer else 0,
-                                                            allow_desktop=True)
+                            expected_hwnd = target_hwnd if explorer or tier0_hit is not None else 0
+                            point = self.kernel.check_point(sx, sy, expected_hwnd=expected_hwnd,
+                                                            allow_desktop=tier0_hit is None)
                             win_info = point.info
                             if guard.stopped:
-                                return ocr_aborted()
-                            if win_info.get("uipi_blocked"):
+                                return aborted(hit_channel, hit_model)
+                            if point.uipi_blocked or win_info.get("uipi_blocked"):
                                 emit("点击中止 [uipi_blocked]")
                                 win_title = win_info.get("title") or "目标窗口"
                                 return AgentResult(
                                     target="screen",
                                     ok=False,
-                                    channel="instant-ocr-uipi",
+                                    channel=hit_channel + "-uipi",
                                     model=hit_model,
                                     error=(
                                         f"已找到「{matched_name}」@ ({int(sx)}, {int(sy)})，但「{win_title}」正在以管理员权限运行，"
@@ -2404,7 +2920,7 @@ class TriAgentController:
 
                             if not point.allowed:
                                 guard.reason = "console_window" if point.reason == "console_window" else "occluded"
-                                return ocr_aborted()
+                                return aborted(hit_channel, hit_model)
 
                             # Activate target window (game/launcher) first so the first click isn't eaten by focus activation
                             from .._win32 import decide_click_count_at
@@ -2416,11 +2932,33 @@ class TriAgentController:
                             meta["click_reason"] = decision.reason
                             click_started = time.perf_counter()
                             if guard.stopped:
-                                return ocr_aborted()
+                                return aborted(hit_channel, hit_model)
                             guard.allow_hwnd(win_info.get("hwnd"))
-                            focus_window_at(sx, sy)
-                            if not await _post_click(executor, guard, sx, sy, click_button, click_count):
-                                return ocr_aborted()
+                            # Win32 focus_window_at is synchronous and cannot be preempted mid-call.
+                            # Recheck the deadline on return and again before every physical mouse_down.
+                            check_gate()
+                            focused = focus_window_at(sx, sy)
+                            check_gate()
+                            validate: _Tier0Press | _OutcomeGatePress | None = None
+                            if tier0_hit is not None:
+                                if focused is not True and (not focused or focused != target_hwnd):
+                                    _invalidate_tier0("identity_mismatch")
+                                    return tier0_blocked("identity_mismatch")
+                                validate = _Tier0Press(
+                                    self._tier0, lookup, self.kernel, guard, lambda: self.memory.current(epoch),
+                                    pool, target_hwnd, round(sx), round(sy),
+                                )
+                                if not validate.check_window():
+                                    if validate.status:
+                                        return tier0_blocked(validate.status)
+                                    return aborted(hit_channel, hit_model)
+                            elif tier0_outcome_gate is not None:
+                                validate = _OutcomeGatePress(tier0_outcome_gate, guard)
+                            if not await _post_click(executor, guard, sx, sy, click_button, click_count,
+                                                     validate_point=validate):
+                                if validate and validate.status:
+                                    return tier0_blocked(validate.status)
+                                return aborted(hit_channel, hit_model)
                             meta["click_ms"] = (time.perf_counter() - click_started) * 1000
                             return AgentResult(
                                 target="screen",
@@ -2441,6 +2979,12 @@ class TriAgentController:
                                                 ocr=True, status="miss")
                         if not ocr_failed and not text_only:
                             emit(f"本地 OCR 未在当前画面找到「{target_label}」，回退视觉大脑 ({effective_vision})")
+                    except _CaptureIntegrityVeto as exc:
+                        if exc.status == "window_changed":
+                            guard.reason = "window_changed"
+                            guard.cancelled = True
+                            return ocr_aborted()
+                        return tier0_blocked(exc.status)
                     finally:
                         cancelled.set()
                         pool.shutdown(wait=False, cancel_futures=True)

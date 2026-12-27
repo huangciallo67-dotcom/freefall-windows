@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -170,8 +171,16 @@ def test_antigravity_api_channel_with_mock_server(monkeypatch):
         srv.server_close()
 
 
+@pytest.fixture
+def ocr_foreground(monkeypatch):
+    # The click target's separate UIPI verdict comes from inspect_window_at.
+    info = SimpleNamespace(hwnd=100, pid=os.getpid() + 1)
+    monkeypatch.setattr("freefall._win32.inspect_foreground_window", lambda: info)
+    monkeypatch.setattr("freefall._win32._check_pid_uipi_blocked", lambda pid: False)
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows UIPI detection test")
-def test_ocr_click_reports_uipi_instead_of_silent_success(monkeypatch):
+def test_ocr_click_reports_uipi_instead_of_silent_success(monkeypatch, ocr_foreground):
     from PIL import Image
 
     from freefall.capture.ocr_win import OCRMatch
@@ -203,7 +212,7 @@ def test_ocr_click_reports_uipi_instead_of_silent_success(monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows OCR click focus+timing test")
-def test_ocr_click_focuses_and_double_clicks_when_not_uipi_blocked(monkeypatch):
+def test_ocr_click_focuses_and_double_clicks_when_not_uipi_blocked(monkeypatch, ocr_foreground):
     from PIL import Image
 
     from freefall.capture.ocr_win import OCRMatch
@@ -297,7 +306,7 @@ def test_multistep_chinese_chain_parsing_and_voice_filters():
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows OCR chain execution test")
-def test_windows_multistep_chain_execution(monkeypatch):
+def test_windows_multistep_chain_execution(monkeypatch, ocr_foreground):
     from PIL import Image
 
     from freefall.capture.ocr_win import OCRMatch

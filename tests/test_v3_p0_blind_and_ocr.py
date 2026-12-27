@@ -1,4 +1,5 @@
 """Offline P0 contracts. No desktop, microphone or OCR runtime required."""
+import os
 import sys
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -131,7 +132,8 @@ def rig(monkeypatch):
         monkeypatch.delenv(f"FREEFALL_CLICK_{key}_MS", raising=False)
     monkeypatch.setattr(ctrl, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(ctrl, "_async_interruptible_sleep", h.sleep)
-    monkeypatch.setattr(win, "inspect_foreground_window", lambda: SimpleNamespace(hwnd=h.hwnd))
+    monkeypatch.setattr(win, "inspect_foreground_window", lambda: SimpleNamespace(hwnd=h.hwnd, pid=os.getpid() + 1))
+    monkeypatch.setattr(win, "_check_pid_uipi_blocked", lambda pid: False)
     monkeypatch.setattr(win, "get_active_target_window_rect", lambda: ROI)
     monkeypatch.setattr(win, "get_blind_click_point", lambda: (600, 360))
     monkeypatch.setattr(win, "get_double_click_interval_ms", lambda: 50)

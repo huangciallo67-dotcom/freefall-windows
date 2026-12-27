@@ -197,7 +197,8 @@ def screen(monkeypatch):
         for name in names.split():
             monkeypatch.setattr(obj, name, forbidden, raising=False)
     monkeypatch.setattr(instant, "sys", NS(platform="win32"))
-    info = NS(hwnd=7, root_hwnd=7, safe=True, uipi_blocked=False)
+    info = NS(hwnd=7, root_hwnd=7, pid=os.getpid() + 1, safe=True, uipi_blocked=False)
+    monkeypatch.setattr(_win32, "_check_pid_uipi_blocked", lambda pid: False)
     monkeypatch.setattr(_win32, "inspect_foreground_window", lambda: info)
     monkeypatch.setattr(_win32, "get_active_target_window_rect", lambda: (-950, 100, -100, 600))
     display = DisplayGeometry(1, -1000, 80, 1000, 600, 1.5, True)
@@ -388,14 +389,17 @@ def test_guide_skips_own_tk_foreground_and_clamps_roi(screen, monkeypatch, has_u
     monkeypatch.setattr(ocr_win, "search_text", search)
     callback = Mock()
     result = screen.dispatch("screen", "只给我看看明日", guide=True, live=True, on_guide=callback)
-    assert result.ok and callback.called and not result.meta["acted"]
-    kwargs = search.call_args.kwargs
     if has_underlying:
+        assert result.ok and callback.called and not result.meta["acted"]
+        kwargs = search.call_args.kwargs
         assert kwargs["hwnd"] == 202
         assert kwargs["focus_rect"] == (0.0, 0.0, 1200.0, 1600.0)
     else:
-        assert kwargs["hwnd"] == 0
-        assert kwargs["focus_rect"] is None
+        assert not result.ok and result.meta["status"] == "unknown_integrity"
+        assert result.meta["blocked"] is True and result.meta["ocr"] is False
+        capture.grab.assert_not_called()
+        search.assert_not_called()
+        callback.assert_not_called()
 
 
 def test_active_target_window_skips_own_pid_tk_and_falls_back(monkeypatch):

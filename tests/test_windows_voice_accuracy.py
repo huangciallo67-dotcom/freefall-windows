@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import io
 import logging
+import os
 import sys
 import threading
 import tomllib
@@ -555,7 +556,9 @@ def test_ocr_click_path(monkeypatch, query, labels, expected):
     image = Image.new("RGB", (800, 600))
     display = DisplayGeometry(1, 0, 0, 800, 600, 1, True)
     capture = SimpleNamespace(grab=lambda *_: image)
-    monkeypatch.setattr("freefall._win32.inspect_foreground_window", lambda: SimpleNamespace(hwnd=42))
+    monkeypatch.setattr("freefall._win32.inspect_foreground_window",
+                        lambda: SimpleNamespace(hwnd=42, pid=os.getpid() + 1))
+    monkeypatch.setattr("freefall._win32._check_pid_uipi_blocked", lambda pid: False)
     monkeypatch.setattr("freefall.capture.displays.pick_display", lambda _: display)
     monkeypatch.setattr("freefall.capture.backends.make_backend", lambda _: capture)
     monkeypatch.setattr("freefall.act.backend.make_input_backend", lambda **kw: Mock())
