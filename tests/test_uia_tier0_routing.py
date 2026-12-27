@@ -15,13 +15,14 @@ from PIL import Image
 from freefall import _win32, config, instant
 from freefall.agents import controller
 from freefall.capture import desktop_uia, ocr_win as ocr, uia_tier0 as uia
+from freefall.capture.uia_tier0 import Tier0Provider
 from freefall.safety import KillSwitch
 from freefall.types import DisplayGeometry
 
 
 HWND = 42
 WINDOW = _win32.ForegroundWindowInfo(43, HWND, "Edit", "App", os.getpid() + 1, "App", False, None)
-TARGET = uia.ControlCandidate((1,), "save", "Save", "Button", uia.Rect(-80, 10, -40, 30), True, False)
+TARGET = uia.ControlCandidate((1,), "save", "Save", "Button", uia.Rect(-80, 10, -40, 30), True, False, hwnd=HWND)
 UPDATED = replace(TARGET, rect=uia.Rect(-70, 20, -30, 40))
 OCR_POINT = (220, 160)
 
@@ -39,8 +40,10 @@ def screen(monkeypatch):
     monkeypatch.delenv("FREEFALL_UIA_TIER0", raising=False)
     monkeypatch.delenv("FREEFALL_UIA_TIER0_ENABLED", raising=False)
     provider = Mock(spec=uia.Tier0Provider)
+    provider.generation = 7
     provider.snapshot.return_value = snapshot(TARGET)
     provider.revalidate.return_value = uia.RevalidateResult("ok", UPDATED)
+    provider.verify_point.return_value = uia.RevalidateResult("ok", UPDATED)
     factory = Mock(return_value=provider)
     monkeypatch.setattr(uia, "Tier0Provider", factory)
     monkeypatch.setattr(desktop_uia, "find_desktop_icon", Mock(return_value=None))
@@ -90,15 +93,22 @@ def assert_ocr_click(screen, result):
     assert screen.presses() == [(*OCR_POINT, "left")]
 
 
+def lookup_calls(deadline, target, checked=None, count=1):
+    common = {"generation": 7, "deadline": deadline}
+    calls = [call.snapshot(HWND, **common), call.revalidate(target, hwnd=HWND, budget_ms=150, **common)]
+    if checked:
+        calls.extend([call.verify_point(checked, *checked.rect.center, hwnd=HWND, **common)] * count)
+    return calls
+
+
 @pytest.mark.parametrize("verb,button,count", [("点击", "left", 1), ("双击", "left", 2), ("右击", "right", 1)])
 def test_uses_revalidated_physical_center(screen, verb, button, count):
     screen.factory.assert_not_called()
     result = screen.run(verb + "ＳＡＶＥ")
     assert result.ok and result.meta["tier"] == "uia_tier0" and not result.meta["ocr"]
     assert (result.meta["x"], result.meta["y"]) == UPDATED.rect.center
-    assert screen.provider.method_calls == [
-        call.snapshot(HWND), call.revalidate(TARGET, hwnd=HWND, budget_ms=150),
-    ]
+    deadline = screen.provider.snapshot.call_args.kwargs["deadline"]
+    assert screen.provider.method_calls == lookup_calls(deadline, TARGET, UPDATED, count)
     _win32.focus_window_at.assert_called_once_with(*UPDATED.rect.center)
     assert screen.presses() == [(*UPDATED.rect.center, button)] * count
     assert_no_ocr(screen)
@@ -146,7 +156,8 @@ def test_config_strict_boolean_and_trust_boundary(screen, tmp_path, monkeypatch)
     assert config.load_config(config.CWD_CONFIG).uia_tier0_enabled is True
 
 
-@pytest.mark.parametrize("status", ["empty_tree", "timeout", "circuit_open", "unavailable", "error"])
+@pytest.mark.parametrize("status", ["empty_tree", "timeout", "circuit_open", "unavailable", "error",
+                                    "busy", "unsupported", "incomplete", "com_error", "miss"])
 @pytest.mark.parametrize("stage", ["snapshot", "revalidate"])
 def test_unavailable_falls_through_once(screen, status, stage):
     if stage == "snapshot":
@@ -192,7 +203,7 @@ def test_integrity_denial_is_terminal_and_visible(screen, stage):
     screen.mouse.post.assert_not_called()
 
 
-@pytest.mark.parametrize("status", ["drifted", "missing", "renamed", "disabled"])
+@pytest.mark.parametrize("status", ["drifted", "missing", "renamed", "identity_mismatch"])
 @pytest.mark.parametrize("recovers", [False, True])
 def test_one_rescan_then_only_fresh_checked_or_ocr_coordinates(screen, status, recovers):
     fresh = replace(TARGET, runtime_id=(2,), rect=uia.Rect(50, 40, 90, 60))
@@ -202,13 +213,17 @@ def test_one_rescan_then_only_fresh_checked_or_ocr_coordinates(screen, status, r
         uia.RevalidateResult(status, TARGET), uia.RevalidateResult("ok" if recovers else status, checked),
     ]
     result = screen.run()
-    assert screen.provider.method_calls == [
-        call.snapshot(HWND), call.revalidate(TARGET, hwnd=HWND, budget_ms=150),
-        call.snapshot(HWND), call.revalidate(fresh, hwnd=HWND, budget_ms=150),
-    ]
+    deadline = screen.provider.snapshot.call_args.kwargs["deadline"]
+    assert screen.provider.method_calls == (
+        lookup_calls(deadline, TARGET) + lookup_calls(deadline, fresh, checked if recovers else None)
+    )
     if recovers:
         assert result.ok and screen.presses() == [(*checked.rect.center, "left")]
         assert_no_ocr(screen)
+    elif status in {"renamed", "identity_mismatch"}:
+        assert not result.ok and result.meta["status"] == "identity_mismatch"
+        assert_no_ocr(screen)
+        screen.mouse.post.assert_not_called()
     else:
         assert_ocr_click(screen, result)
 
@@ -230,17 +245,14 @@ def test_stale_revalidation_discards_older_ocr_prefetch_even_if_rescan_is_empty(
 
 
 @pytest.mark.parametrize("snap", [
-    snapshot(TARGET, replace(UPDATED, name="  ＳＡＶＥ  ", runtime_id=(2,))),
     snapshot(TARGET, truncated=True),
     snapshot(TARGET, hwnd=HWND + 1),
     snapshot(replace(TARGET, name="Save as")),
     snapshot(replace(TARGET, is_password=True)),
     snapshot(replace(TARGET, name="[PASSWORD]")),
-    snapshot(replace(TARGET, is_enabled=False)),
     snapshot(replace(TARGET, is_offscreen=True)),
-    snapshot(replace(TARGET, rect=uia.Rect(3, 5, 3, 9))),
-], ids=["duplicate", "partial", "wrong-window", "substring", "password", "masked", "disabled",
-        "offscreen", "invalid-rect"])
+    snapshot(replace(TARGET, rect=SimpleNamespace(is_valid=lambda: False))),
+], ids=["partial", "wrong-window", "substring", "password", "masked", "offscreen", "invalid-rect"])
 def test_no_unique_safe_exact_candidate(screen, snap):
     screen.provider.snapshot.return_value = snap
     assert_ocr_click(screen, screen.run())
@@ -250,16 +262,21 @@ def test_no_unique_safe_exact_candidate(screen, snap):
 @pytest.mark.parametrize("candidate", [
     None, replace(UPDATED, is_password=True), replace(UPDATED, name="[PASSWORD]"),
     replace(UPDATED, is_enabled=False), replace(UPDATED, is_offscreen=True), replace(UPDATED, name="Send"),
+    replace(UPDATED, runtime_id=(999,)), replace(UPDATED, hwnd=HWND + 1),
 ])
 def test_ok_requires_a_safe_revalidated_candidate(screen, candidate):
     screen.provider.revalidate.return_value = uia.RevalidateResult("ok", candidate)
-    assert_ocr_click(screen, screen.run())
-    screen.provider.snapshot.assert_called_once()
+    result = screen.run()
+    assert not result.ok and result.meta["status"] == "identity_mismatch"
+    assert screen.provider.snapshot.call_count == screen.provider.revalidate.call_count == 2
+    assert_no_ocr(screen)
+    screen.mouse.post.assert_not_called()
 
 
 def test_revalidated_center_moved_into_exclusion(screen):
     result = screen.run(exclude_rect=(-55, 25, -45, 35))
-    screen.provider.revalidate.assert_called_once()
+    assert screen.provider.snapshot.call_count == screen.provider.revalidate.call_count == 2
+    ocr.take_prefetched_match.assert_not_called()
     assert_ocr_click(screen, result)
 
 
@@ -354,7 +371,8 @@ def test_session_cancelled_during_revalidation_discards_late_hit(screen):
     screen.provider.revalidate.side_effect = cancelled
     result = screen.run()
     assert not result.ok and result.meta["reason"] == "session_cancelled"
-    screen.provider.close.assert_called_once()
+    screen.provider.cancel.assert_called_once()
+    screen.provider.close.assert_not_called()
     screen.mouse.post.assert_not_called()
     assert_no_ocr(screen)
 
@@ -389,7 +407,18 @@ def test_esc_twice_interrupts_native_wait_without_falling_through(screen, stage)
     screen.mouse.post.assert_not_called()
 
 
-def test_each_chain_step_gets_its_own_lookup_and_revalidation(screen):
+def test_each_chain_step_gets_its_own_lookup_and_revalidation(screen, monkeypatch):
+    # Make the two entry times distinct even on a coarse Windows system clock.
+    now = [100.0]
+    monkeypatch.setattr(controller, "time", SimpleNamespace(
+        monotonic=lambda: now[0], perf_counter=time.perf_counter, sleep=time.sleep,
+    ))
+
+    def post(event):
+        if event.kind == "mouse_up":
+            now[0] += 0.1
+
+    screen.mouse.post.side_effect = post
     second = replace(TARGET, name="Next", runtime_id=(2,), rect=uia.Rect(60, 80, 90, 100))
     screen.provider.snapshot.side_effect = [snapshot(TARGET), snapshot(second)]
     screen.provider.revalidate.side_effect = [
@@ -397,13 +426,341 @@ def test_each_chain_step_gets_its_own_lookup_and_revalidation(screen):
     ]
     result = screen.run("点击Save，然后右击Next", provider_spec="fake:test")
     assert result.ok and result.meta["steps"] == 2
-    assert screen.provider.method_calls == [
-        call.snapshot(HWND), call.revalidate(TARGET, hwnd=HWND, budget_ms=150),
-        call.snapshot(HWND), call.revalidate(second, hwnd=HWND, budget_ms=150),
-    ]
+    first_deadline, second_deadline = [c.kwargs["deadline"] for c in screen.provider.snapshot.call_args_list]
+    assert first_deadline < second_deadline
+    assert screen.provider.method_calls == (
+        lookup_calls(first_deadline, TARGET, UPDATED) + lookup_calls(second_deadline, second, second)
+    )
     assert screen.presses() == [(*UPDATED.rect.center, "left"), (*second.rect.center, "right")]
     assert_no_ocr(screen)
     screen.factory.assert_called_once()
     screen.app.cancel_session()
     screen.app.cancel_session()
-    screen.provider.close.assert_called_once()
+    assert screen.provider.cancel.call_count == 2
+    screen.provider.close.assert_not_called()
+    assert screen.app._tier0._get_provider() is screen.provider
+    screen.app._tier0.close()
+    screen.provider.close.assert_called_once_with(timeout_s=0)
+
+
+def seed_stale_ocr(monkeypatch):
+    from freefall.capture.displays import pick_display
+
+    rect = (-100, 0, 500, 400)
+    monkeypatch.setattr(ocr, "_foreground", lambda: (HWND, rect))
+    stale = ocr.OCRBox("Save", (20, 10, 60, 30), tier="winrt_full")
+    ocr._prefetched = ocr._Prefetch(HWND, time.monotonic(), 5, pick_display(0), rect, (600, 400),
+                                    (0, 0, 600, 400), (stale,))
+    ocr._OCR_CACHE.put("old", "winrt_full", "stale", [stale])
+    assert ocr._OCR_CACHE.get("old", "winrt_full", "stale") == [stale]
+    invalidations = Mock(wraps=ocr.invalidate_cache)
+    monkeypatch.setattr(ocr, "invalidate_cache", invalidations)
+    return invalidations
+
+
+@pytest.mark.parametrize("case,status,reason", [
+    ("disabled", "disabled", "uia_target_disabled"),
+    ("duplicate", "ambiguous", "uia_target_ambiguous"),
+    ("recheck-disabled", "disabled", "uia_target_disabled"),
+    ("recheck-duplicate", "ambiguous", "uia_target_ambiguous"),
+    ("renamed", "identity_mismatch", "uia_target_mismatch"),
+    ("renamed-timeout", "identity_mismatch", "uia_target_mismatch"),
+    ("renamed-error", "identity_mismatch", "uia_target_mismatch"),
+    ("unsafe-ok", "identity_mismatch", "uia_target_mismatch"),
+    ("point", "identity_mismatch", "uia_target_mismatch"),
+    ("rescan-disabled", "disabled", "uia_target_disabled"),
+    ("rescan-duplicate", "ambiguous", "uia_target_ambiguous"),
+])
+def test_negation_blocks_ocr_and_erases_prefetch_and_frame_cache(screen, monkeypatch, case, status, reason):
+    invalidations = seed_stale_ocr(monkeypatch)
+    disabled = snapshot(replace(TARGET, is_enabled=False))
+    duplicate = snapshot(TARGET, replace(UPDATED, name="  ＳＡＶＥ  ", runtime_id=(2,)))
+    if case in {"disabled", "duplicate"}:
+        screen.provider.snapshot.return_value = disabled if case == "disabled" else duplicate
+    elif case.startswith("recheck"):
+        screen.provider.revalidate.return_value = uia.RevalidateResult(status)
+    elif case.startswith("rescan"):
+        screen.provider.snapshot.side_effect = [snapshot(TARGET), disabled if case.endswith("disabled") else duplicate]
+        screen.provider.revalidate.return_value = uia.RevalidateResult("missing")
+    elif case.startswith("renamed"):
+        screen.provider.revalidate.return_value = uia.RevalidateResult("renamed")
+        second = {"renamed": snapshot(status="empty_tree"), "renamed-timeout": snapshot(status="timeout"),
+                  "renamed-error": RuntimeError()}[case]
+        screen.provider.snapshot.side_effect = [snapshot(TARGET), second]
+    elif case == "point":
+        screen.provider.verify_point.return_value = uia.RevalidateResult("missing")
+    else:
+        screen.provider.revalidate.return_value = uia.RevalidateResult("ok", replace(UPDATED, name="Send"))
+    result = screen.run()
+    assert not result.ok and result.meta["status"] == status and result.meta["blocked"]
+    assert not result.meta["ocr"] and result.meta["tier"] == "uia_tier0"
+    if case in {"disabled", "duplicate"}:
+        screen.provider.revalidate.assert_not_called()
+        assert result.error == ("目标「Save」当前处于禁用状态，未点击。" if case == "disabled"
+                                else "找到多个同名目标，请指定位置")
+    invalidations.assert_any_call(reason=reason)
+    assert ocr._prefetched is None and ocr._OCR_CACHE.get("old", "winrt_full", "stale") is None
+    assert not screen.presses()
+    assert_no_ocr(screen)
+
+
+@pytest.mark.parametrize("status", ["missing", "drifted"])
+def test_changed_target_forces_first_ocr_pass_to_bypass_both_caches(screen, monkeypatch, status):
+    invalidations = seed_stale_ocr(monkeypatch)
+    screen.provider.snapshot.side_effect = [snapshot(TARGET), snapshot(status="empty_tree")]
+    screen.provider.revalidate.return_value = uia.RevalidateResult(status)
+    search = Mock(wraps=ocr.search_text)
+    monkeypatch.setattr(ocr, "search_text", search)
+    monkeypatch.setattr(ocr._OCR_CACHE, "get", Mock(side_effect=AssertionError("stale frame read")))
+    assert_ocr_click(screen, screen.run())
+    invalidations.assert_any_call(reason="uia_target_changed")
+    ocr.take_prefetched_match.assert_not_called()
+    ocr._OCR_CACHE.get.assert_not_called()
+    assert search.call_args_list[0].kwargs["bypass_cache"] is True
+
+
+@pytest.mark.parametrize("focused", [None, 0, False, HWND + 1])
+def test_invalid_focus_result_blocks_all_input(screen, focused):
+    _win32.focus_window_at.return_value = focused
+    result = screen.run()
+    assert not result.ok and result.meta["status"] == "identity_mismatch"
+    screen.provider.verify_point.assert_not_called()
+    screen.mouse.post.assert_not_called()
+    assert_no_ocr(screen)
+
+
+@pytest.mark.parametrize("failure", ["missing", "disabled", "timeout", "blocked_integrity", "unsupported"])
+@pytest.mark.parametrize("press", [1, 2])
+def test_double_click_hit_test_before_each_down_rejects_failed_press(screen, failure, press):
+    _win32.focus_window_at.return_value = True
+    order = Mock()
+    order.attach_mock(_win32.focus_window_at, "focus")
+    order.attach_mock(screen.provider.verify_point, "point")
+    order.attach_mock(screen.mouse.post, "post")
+    screen.provider.verify_point.side_effect = (
+        [uia.RevalidateResult("ok", UPDATED)] * (press - 1) + [uia.RevalidateResult(failure)]
+    )
+    result = screen.run("双击Save")
+    assert not result.ok and result.meta["blocked"] and not result.meta["ocr"]
+    if failure == "blocked_integrity":
+        assert result.meta["uipi_blocked"] and "UIPI" in result.error
+    sequence = [c.args[0].kind if c[0] == "post" else c[0] for c in order.method_calls]
+    assert sequence == ["focus", "mouse_move"] + ["point", "mouse_down", "mouse_up"] * (press - 1) + ["point"]
+    assert screen.presses() == [(*UPDATED.rect.center, "left")] * (press - 1)
+    assert_no_ocr(screen)
+
+
+@pytest.mark.parametrize("stage", ["focus", "move", "verify", "release"])
+@pytest.mark.parametrize("reason", ["uipi_blocked", "occluded", "session_cancelled"])
+def test_window_and_epoch_checks_after_focus_and_on_both_presses(screen, stage, reason):
+    def change():
+        if reason == "session_cancelled":
+            screen.app.cancel_session()
+        else:
+            _win32.inspect_window_at.return_value = (
+                {"hwnd": HWND, "uipi_blocked": True} if reason == "uipi_blocked" else {"hwnd": HWND + 1}
+            )
+
+    def focus(*args):
+        if stage == "focus":
+            change()
+        return HWND
+
+    def post(event):
+        if (stage, event.kind) in {("move", "mouse_move"), ("release", "mouse_up")}:
+            change()
+
+    def verify(*args, **kwargs):
+        if stage == "verify":
+            change()
+        return uia.RevalidateResult("ok", UPDATED)
+
+    _win32.focus_window_at.side_effect = focus
+    screen.mouse.post.side_effect = post
+    screen.provider.verify_point.side_effect = verify
+    result = screen.run("双击Save")
+    assert not result.ok
+    assert screen.presses() == [(*UPDATED.rect.center, "left")] * (stage == "release")
+    assert screen.provider.verify_point.call_count == int(stage in {"verify", "release"})
+    if stage == "focus":
+        screen.mouse.post.assert_not_called()
+    if reason == "uipi_blocked":
+        assert result.meta["uipi_blocked"]
+    assert_no_ocr(screen)
+
+
+def test_escape_during_async_point_verification_is_responsive(screen):
+    switch = KillSwitch()
+    started, release = threading.Event(), threading.Event()
+
+    def slow(*args, **kwargs):
+        started.set()
+        release.wait(3)
+        return uia.RevalidateResult("ok", UPDATED)
+
+    screen.provider.verify_point.side_effect = slow
+
+    async def run():
+        pending = asyncio.create_task(screen.app.run_screen_task("点击Save", live=True, killswitch=switch))
+        try:
+            async with asyncio.timeout(2):
+                while not started.is_set():
+                    await asyncio.sleep(0.005)
+            assert not switch.on_escape(1.0)
+            assert switch.on_escape(1.1)
+            return await asyncio.wait_for(pending, 0.3)
+        finally:
+            release.set()
+
+    result = asyncio.run(run())
+    assert not result.ok and result.meta["reason"] == "emergency_stop"
+    assert not screen.presses()
+    assert_no_ocr(screen)
+
+
+@pytest.mark.parametrize("hit_button", [False, True])
+def test_explorer_primary_label_anchor_routes_as_parent_row(screen, hit_button):
+    _win32.inspect_foreground_window.return_value = replace(WINDOW, root_class_name="CabinetWClass")
+    row = replace(TARGET, control_type="ListItem", rect=uia.Rect(300, 100, 1200, 140))
+    label = replace(row, control_type="Edit", rect=uia.Rect(320, 105, 440, 135), runtime_id=(7,),
+                    automation_id="System.ItemNameDisplay")
+    button = replace(label, name="More", control_type="Button", runtime_id=(8,), automation_id="more")
+    root = object()
+    backend = Mock()
+    backend.window_info.return_value = (HWND, os.getpid() + 1)
+    backend.integrity_status.return_value = "allowed"
+    backend.identity.return_value = (HWND, os.getpid() + 1)
+    backend.container.return_value = ((10,), "Window:explorer")
+    backend.root.return_value = root
+    backend.children.side_effect = lambda elem, check: iter({root: (row,), row: (label, button)}.get(elem, ()))
+    backend.candidate.side_effect = lambda element: element
+    backend.element_from_point.return_value = button if hit_button else label
+    backend.parent.return_value = row
+    with Tier0Provider(backend=backend) as provider:
+        screen.factory.return_value = provider
+        result = screen.run()
+        assert backend.root.call_count == 2
+        assert backend.element_from_point.call_args.args[:2] == (380, 120)
+        if hit_button:
+            assert not result.ok and result.meta["status"] == "identity_mismatch"
+            assert not screen.presses()
+            backend.parent.assert_not_called()
+        else:
+            assert result.ok and screen.presses() == [(380, 120, "left")]
+            assert result.meta["x"] != row.rect.center[0]
+            backend.parent.assert_called_once()
+    assert_no_ocr(screen)
+
+
+@pytest.mark.parametrize("field,invalid", [
+    ("uia_tier0_budget_ms", [True, 20.0, 19, 2001, "400"]),
+    ("uia_tier0_negative_cache_s", [False, -0.1, 300.01, float("nan"), float("inf"), "1"]),
+])
+def test_tier0_config_rejects_invalid_values(field, invalid):
+    for value in invalid:
+        with pytest.raises(ValueError, match=field):
+            config.Config(**{field: value})
+
+
+@pytest.mark.parametrize("raw_ms,raw_ttl,expected", [
+    ("20", "0", (20, 0.0)), ("50", "1.25", (50, 1.25)),
+    ("2001", "999", (2000, 300.0)), ("0", "-1", (20, 0.0)),
+    ("broken", "nan", (400, 20.0)), ("3.14", "inf", (400, 20.0)),
+])
+def test_tier0_cwd_untrusted_and_env_safely_parsed(monkeypatch, tmp_path, raw_ms, raw_ttl, expected):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config, "CONFIG_PATHS", [config.CWD_CONFIG])
+    config.CWD_CONFIG.write_text("uia-tier0-budget-ms = 500\nuia_tier0_negative_cache_s = 12", encoding="utf-8")
+    monkeypatch.delenv("FREEFALL_UIA_TIER0_BUDGET_MS", raising=False)
+    monkeypatch.delenv("FREEFALL_UIA_TIER0_NEGATIVE_CACHE_S", raising=False)
+    defaults = config.load_config()
+    assert (defaults.uia_tier0_budget_ms, defaults.uia_tier0_negative_cache_s) == (400, 20.0)
+    trusted = config.load_config(config.CWD_CONFIG)
+    assert (trusted.uia_tier0_budget_ms, trusted.uia_tier0_negative_cache_s) == (500, 12.0)
+    monkeypatch.setenv("FREEFALL_UIA_TIER0_BUDGET_MS", raw_ms)
+    monkeypatch.setenv("FREEFALL_UIA_TIER0_NEGATIVE_CACHE_S", raw_ttl)
+    cfg = config.load_config()
+    assert (cfg.uia_tier0_budget_ms, cfg.uia_tier0_negative_cache_s) == expected
+
+
+def test_single_deadline_includes_rescan_focus_and_second_press(screen, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(controller, "time", SimpleNamespace(
+        monotonic=lambda: now[0], perf_counter=time.perf_counter, sleep=time.sleep,
+    ))
+    screen.app.config.uia_tier0_budget_ms = 320
+    screen.app.config.uia_tier0_negative_cache_s = 1.5
+    screen.provider.snapshot.side_effect = [snapshot(TARGET), snapshot(TARGET)]
+    screen.provider.revalidate.side_effect = [
+        uia.RevalidateResult("missing"), uia.RevalidateResult("ok", UPDATED),
+    ]
+
+    def verify(*args, **kwargs):
+        now[0] += 0.18
+        return uia.RevalidateResult("ok", UPDATED)
+
+    # Advance the simulated clock during the interruptible inter-press gap too.
+    async def sleep(seconds, guard):
+        now[0] += seconds
+        return guard.stopped
+
+    monkeypatch.setattr(controller, "_async_interruptible_sleep", sleep)
+    screen.provider.verify_point.side_effect = verify
+    result = screen.run("双击Save")
+    assert not result.ok and result.meta["status"] == "timeout"
+    screen.factory.assert_called_once_with(negative_cache_ttl_s=1.5)
+    assert screen.provider.method_calls == lookup_calls(100.32, TARGET) + lookup_calls(100.32, TARGET, UPDATED, 2)
+    assert screen.presses() == [(*UPDATED.rect.center, "left")]
+    assert_no_ocr(screen)
+
+
+def test_expired_deadline_after_focus_never_dispatches_point(screen, monkeypatch):
+    elapsed = [0.0]
+    monkeypatch.setattr(controller, "time", SimpleNamespace(
+        monotonic=lambda: 100.0, perf_counter=lambda: elapsed[0],
+    ))
+    screen.app.config.uia_tier0_budget_ms = 50
+
+    def focus(*args):
+        elapsed[0] += 0.06
+        return HWND
+
+    _win32.focus_window_at.side_effect = focus
+    result = screen.run()
+    assert not result.ok and result.meta["status"] == "timeout"
+    screen.provider.verify_point.assert_not_called()
+    assert not screen.presses()
+    assert_no_ocr(screen)
+
+
+def test_deadline_includes_executor_scheduling_and_cancels_queued_work():
+    from concurrent.futures import ThreadPoolExecutor
+
+    started, release = threading.Event(), threading.Event()
+    operation = Mock()
+
+    def block():
+        started.set()
+        release.wait(2)
+
+    async def run(pool):
+        with pytest.raises(TimeoutError):
+            await controller._screen_lookup(pool, SimpleNamespace(stopped=False), operation,
+                                            deadline=time.monotonic() + 0.025)
+
+    with ThreadPoolExecutor(1) as pool:
+        pool.submit(block)
+        try:
+            assert started.wait(1)
+            asyncio.run(run(pool))
+        finally:
+            release.set()
+    operation.assert_not_called()
+
+
+def test_unknown_revalidation_decision_fails_closed(screen):
+    screen.provider.revalidate.return_value = uia.RevalidateResult("occluded")
+    result = screen.run()
+    assert not result.ok and result.meta["blocked"]
+    assert_no_ocr(screen)
+    screen.mouse.post.assert_not_called()

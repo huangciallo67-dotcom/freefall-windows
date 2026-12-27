@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import difflib
+import inspect
 import json
 import os
 import re
@@ -204,35 +205,79 @@ class _ClickGuard:
         return self.cancelled
 
 
-async def _screen_lookup(pool, guard, operation):
-    """Keep checking Esc and the foreground while a native lookup is in flight."""
+async def _screen_lookup(pool, guard, operation, deadline=None):
+    """Include scheduling time and discard completions that arrive after the deadline."""
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError
     future = asyncio.get_running_loop().run_in_executor(pool, operation)
     while not future.done():
         if guard.stopped:
             future.cancel()
             return None
-        await asyncio.wait([future], timeout=0.015)
+        remaining = 0.015 if deadline is None else deadline - time.monotonic()
+        if remaining <= 0:
+            future.cancel()
+            raise TimeoutError
+        await asyncio.wait([future], timeout=min(0.015, remaining))
     if guard.stopped:
         if not future.cancelled():
-            future.exception()  # Discard a late failure as well as a late hit.
+            future.exception()
         return None
+    if deadline is not None and time.monotonic() >= deadline:
+        if not future.cancelled():
+            future.exception()
+        raise TimeoutError
     return future.result()
+
+
+@dataclass(frozen=True)
+class _Tier0Lookup:
+    status: str
+    deadline: float
+    generation: int = 0
+    candidate: uia_tier0.ControlCandidate | None = None
+    bypass_cache: bool = False
+    wall_deadline: float = float("inf")
+
+
+def _invalidate_tier0(status: str) -> None:
+    from ..capture.ocr_win import invalidate_cache
+
+    reason = {
+        "disabled": "uia_target_disabled", "ambiguous": "uia_target_ambiguous",
+        "renamed": "uia_target_mismatch", "identity_mismatch": "uia_target_mismatch",
+    }.get(status, "uia_target_changed")
+    invalidate_cache(reason=reason)
+
+
+_TIER0_OCR_FALLBACK = {
+    "empty_tree", "timeout", "busy", "circuit_open", "com_error", "error", "unsupported",
+    "unavailable", "incomplete", "miss", "unsafe_label",
+}
 
 
 class _Tier0Router:
     """Share one lazy provider, including its breaker, across dispatch's shallow copies."""
 
-    def __init__(self) -> None:
+    def __init__(self, config: Config | None = None) -> None:
+        self._config = config or Config()
         self._lock = threading.Lock()
         self._provider: uia_tier0.Tier0Provider | None = None
 
     def _get_provider(self) -> uia_tier0.Tier0Provider:
         with self._lock:
             if self._provider is None:
-                self._provider = uia_tier0.Tier0Provider()
-                # Session cancellation can run on the Esc hook. Never wait for COM there.
+                self._provider = uia_tier0.Tier0Provider(
+                    negative_cache_ttl_s=self._config.uia_tier0_negative_cache_s,
+                )
                 self._cleanup = weakref.finalize(self, self._provider.close, timeout_s=0)
             return self._provider
+
+    def cancel(self) -> None:
+        # The Esc hook must never wait for construction, teardown or native calls.
+        provider = self._provider
+        if provider is not None:
+            provider.cancel()
 
     def close(self) -> None:
         with self._lock:
@@ -240,53 +285,183 @@ class _Tier0Router:
                 self._cleanup()
                 self._provider = None
 
+    @staticmethod
+    async def _call(pool, guard, operation, deadline):
+        try:
+            return await _screen_lookup(pool, guard, operation, deadline)
+        except TimeoutError:
+            return uia_tier0.RevalidateResult("timeout")
+        except PermissionError:
+            return uia_tier0.RevalidateResult("blocked_integrity")
+        except Exception as exc:
+            return uia_tier0.RevalidateResult("error", error=type(exc).__name__)
+
     async def locate(
         self, label: str, hwnd: int, exclude_rect: tuple[float, float, float, float] | None,
         pool: ThreadPoolExecutor, guard: _ClickGuard,
-    ) -> tuple[str, uia_tier0.ControlCandidate | None]:
-        from ..capture.ocr_win import invalidate_cache
-
+    ) -> _Tier0Lookup:
+        budget_s = self._config.uia_tier0_budget_ms / 1000
+        # On Windows Python 3.12 the monotonic clock can tick in ~16 ms steps.
+        # Bound the same interval at high resolution as well, including focus and sleeps.
+        wall_deadline = time.perf_counter() + budget_s
+        deadline = time.monotonic() + budget_s
         name = uia_tier0._normalize(label)
         if name == "[password]":
-            return "password", None
+            return _Tier0Lookup("password", deadline)
         if not name or instant._RISKY_OCR.search(name.replace(" ", "")):
-            return "unsafe_label", None
+            return _Tier0Lookup("unsafe_label", deadline)
 
-        def usable(cand: uia_tier0.ControlCandidate | None) -> bool:
-            if (cand is None or not cand.is_enabled or cand.is_offscreen or cand.is_password
-                    or not cand.rect.is_valid() or uia_tier0._normalize(cand.name) != name):
-                return False
+        def excluded(cand: uia_tier0.ControlCandidate) -> bool:
             x, y = cand.rect.center
-            return not (exclude_rect and exclude_rect[0] <= x <= exclude_rect[2]
+            return bool(exclude_rect and exclude_rect[0] <= x <= exclude_rect[2]
                         and exclude_rect[1] <= y <= exclude_rect[3])
 
         provider = self._get_provider()
+        generation = provider.generation
+        changed = mismatch = False
+
+        def finish(status: str) -> _Tier0Lookup:
+            # A failed rescan cannot turn affirmative evidence of a rename into an OCR miss.
+            if mismatch and status not in {"blocked_integrity", "cancelled", "disabled", "ambiguous"}:
+                status = "identity_mismatch"
+            return _Tier0Lookup(status, deadline, generation, bypass_cache=changed)
+
         for _ in range(2):
-            snap = await _screen_lookup(pool, guard, partial(provider.snapshot, hwnd))
+            snap = await self._call(pool, guard, partial(
+                provider.snapshot, hwnd, deadline=deadline, generation=generation,
+            ), deadline)
             if snap is None:
-                return "cancelled", None
+                return finish("cancelled")
             if snap.status != "ok":
-                return snap.status, None
-            # A partial tree cannot establish uniqueness, even with one exact name.
-            if snap.truncated or snap.hwnd != hwnd:
-                return "incomplete", None
+                if snap.status in {"disabled", "ambiguous", "identity_mismatch", "renamed"}:
+                    _invalidate_tier0(snap.status)
+                if snap.status in {"drifted", "missing"}:
+                    _invalidate_tier0(snap.status)
+                    changed = True
+                    status = snap.status
+                    continue
+                return finish(snap.status)
+            if snap.hwnd != hwnd:
+                return finish("incomplete")
             matches = [c for c in snap.candidates if uia_tier0._normalize(c.name) == name]
-            if len(matches) != 1 or not usable(matches[0]):
-                return "ambiguous" if len(matches) > 1 else "miss", None
-            check = await _screen_lookup(
-                pool, guard, partial(provider.revalidate, matches[0], hwnd=hwnd, budget_ms=150),
-            )
+            if len(matches) > 1:
+                _invalidate_tier0("ambiguous")
+                return finish("ambiguous")
+            if matches and not matches[0].is_enabled:
+                _invalidate_tier0("disabled")
+                return finish("disabled")
+            if snap.truncated:
+                return finish("incomplete")
+            if not matches:
+                return finish("miss")
+            target = matches[0]
+            if target.is_password or target.is_offscreen or not target.rect.is_valid() or excluded(target):
+                return finish("miss")
+            if target.hwnd and target.hwnd != hwnd:
+                _invalidate_tier0("identity_mismatch")
+                return finish("identity_mismatch")
+
+            check = await self._call(pool, guard, partial(
+                provider.revalidate, target, hwnd=hwnd, budget_ms=150,
+                deadline=deadline, generation=generation,
+            ), deadline)
             if check is None:
-                return "cancelled", None
-            if check.status == "ok" and usable(check.candidate):
-                return "ok", check.candidate
-            if check.status not in {"ok", "drifted", "missing", "renamed", "disabled"}:
-                return check.status, None
-            # A prefetched OCR winner can predate the change, even with the same HWND and ROI.
-            invalidate_cache(reason="uia_target_changed")
-            if check.status == "ok":
-                return "invalid", None
-        return check.status, None
+                return finish("cancelled")
+            status = check.status
+            if status == "ok":
+                live = check.candidate
+                if (live is None or not live.is_enabled or live.is_offscreen or live.is_password
+                        or not live.rect.is_valid() or uia_tier0._normalize(live.name) != name
+                        or (live.hwnd and live.hwnd != hwnd)
+                        or uia_tier0._match(target, (live,)).status != "ok"):
+                    status = "identity_mismatch"
+                elif excluded(live):
+                    status = "drifted"
+                else:
+                    return _Tier0Lookup("ok", deadline, generation, live, wall_deadline=wall_deadline)
+            if status in {"disabled", "ambiguous"}:
+                _invalidate_tier0(status)
+                return finish(status)
+            if status not in {"drifted", "missing", "renamed", "identity_mismatch"}:
+                return finish(status)
+            _invalidate_tier0(status)
+            changed = True
+            mismatch |= status in {"renamed", "identity_mismatch"}
+        return finish(status)
+
+    async def verify_point(
+        self, cand: uia_tier0.ControlCandidate, x: int, y: int, *, hwnd: int,
+        pool: ThreadPoolExecutor, guard: _ClickGuard, deadline: float, generation: int,
+    ) -> uia_tier0.RevalidateResult:
+        result = await self._call(pool, guard, partial(
+            self._get_provider().verify_point, cand, x, y, hwnd=hwnd,
+            deadline=deadline, generation=generation,
+        ), deadline)
+        return result if result is not None else uia_tier0.RevalidateResult("cancelled")
+
+
+@dataclass
+class _Tier0Press:
+    """Validate after focus, then again immediately before each physical press."""
+    router: _Tier0Router
+    lookup: _Tier0Lookup
+    kernel: WindowsActionKernel
+    guard: _ClickGuard
+    current: Callable[[], bool]
+    pool: ThreadPoolExecutor
+    hwnd: int
+    x: int
+    y: int
+    status: str = ""
+
+    def ready(self) -> bool:
+        if self.guard.stopped:
+            return False
+        if not self.current():
+            self.guard.reason = "session_cancelled"
+            return False
+        if time.monotonic() >= self.lookup.deadline or time.perf_counter() >= self.lookup.wall_deadline:
+            self.guard.reason = self.status = "timeout"
+            return False
+        return True
+
+    def check_window(self) -> bool:
+        if not self.ready():
+            return False
+        point = self.kernel.check_point(self.x, self.y, expected_hwnd=self.hwnd, allow_desktop=False)
+        if point.uipi_blocked or point.info.get("uipi_blocked"):
+            self.guard.reason = "uipi_blocked"
+            self.status = "blocked_integrity"
+            return False
+        if not point.allowed:
+            self.guard.reason = "occluded"
+            self.status = "identity_mismatch"
+            _invalidate_tier0(self.status)
+            return False
+        return self.ready()
+
+    async def __call__(self) -> bool:
+        if not self.check_window():
+            return False
+        target = self.lookup.candidate
+        assert target is not None
+        checked = await self.router.verify_point(
+            target, self.x, self.y, hwnd=self.hwnd, pool=self.pool, guard=self.guard,
+            deadline=self.lookup.deadline, generation=self.lookup.generation,
+        )
+        if self.guard.stopped or not self.current():
+            self.guard.reason = self.guard.reason or "session_cancelled"
+            return False
+        if checked.status != "ok":
+            self.status = checked.status
+            if self.status in {"drifted", "missing", "renamed", "identity_mismatch", "occluded"}:
+                self.status = "identity_mismatch"
+            if self.status in {"identity_mismatch", "disabled", "ambiguous"}:
+                _invalidate_tier0(self.status)
+            self.guard.reason = "uipi_blocked" if self.status == "blocked_integrity" else self.status
+            return False
+        # The window can also change while ElementFromPointBuildCache is in flight.
+        return self.check_window()
 
 
 async def _post_click(executor, guard, x, y, button, count, *, validate_point=None):
@@ -306,8 +481,14 @@ async def _post_click(executor, guard, x, y, button, count, *, validate_point=No
     # Leave a distinct release interval even with the shortest double-click cadence.
     hold = _delay("CLICK_HOLD", 45 if count > 1 else CLICK_HOLD_MS)
     for index in range(count):
-        if guard.stopped or (validate_point is not None and not validate_point()):
+        if guard.stopped:
             return False
+        if validate_point is not None:
+            valid = validate_point()
+            if inspect.isawaitable(valid):
+                valid = await valid
+            if not valid or guard.stopped:
+                return False
         executor.held.button = button
         try:
             wb.post(OSEvent(kind="mouse_down", x=x, y=y, button=button, reposition=False))
@@ -1059,7 +1240,7 @@ class TriAgentController:
                  memory_ttl_s: float = 60.0, max_steps: int = 3):
         self.config = config or load_config()
         self.kernel = WindowsActionKernel(self.config)
-        self._tier0 = _Tier0Router()
+        self._tier0 = _Tier0Router(self.config)
         self.memory = SessionMemory(memory_ttl_s)
         self.max_steps = max(1, int(max_steps))
         clean_ws = (workspace or "").strip().strip('"').strip("'")
@@ -1463,7 +1644,7 @@ class TriAgentController:
 
         self.memory.clear()
         cancel_prefetch()
-        self._tier0.close()
+        self._tier0.cancel()
 
     def _annotate(self, on_guide, bbox, label, action="click", meta=None):
         verb = {"click": "点击", "double_click": "双击", "right_click": "右键点击"}[action]
@@ -2261,6 +2442,22 @@ class TriAgentController:
                         # The environment off switch also applies to an already constructed Config.
                         uia_enabled = self.config.uia_tier0_enabled and os.getenv("FREEFALL_UIA_TIER0") != "0"
                         tier0_hit = None
+                        bypass_ocr_cache = False
+
+                        def tier0_blocked(status):
+                            if status == "blocked_integrity":
+                                return local_result(False, "Windows 安全隔离（UIPI）阻止了读取目标窗口，未点击。",
+                                                    status=status, reason="uipi_blocked", uipi_blocked=True,
+                                                    blocked=True, tier="uia_tier0", ocr=False)
+                            message = {
+                                "disabled": f"目标「{target_label}」当前处于禁用状态，未点击。",
+                                "ambiguous": "找到多个同名目标，请指定位置",
+                                "identity_mismatch": "目标控件已变化，已中止点击。",
+                                "timeout": "验证目标超时，已中止点击。",
+                            }.get(status, "无法确认目标控件，已中止点击。")
+                            return local_result(False, message, status=status, reason=status,
+                                                blocked=True, tier="uia_tier0", ocr=False)
+
                         foreground_click = (
                             uia_enabled and live and not step_guide and not find_label and not behind_hud
                             and intent is not None and intent.kind == "click_text"
@@ -2273,9 +2470,11 @@ class TriAgentController:
                         if foreground and foreground.allowed and getattr(info, "safe", False):
                             tier0_start = time.perf_counter()
                             try:
-                                status, tier0_hit = await self._tier0.locate(
+                                lookup = await self._tier0.locate(
                                     target_label, target_hwnd, exclude_rect, pool, guard,
                                 )
+                                status, tier0_hit = lookup.status, lookup.candidate
+                                bypass_ocr_cache = lookup.bypass_cache
                             except PermissionError:
                                 status = "blocked_integrity"
                             except Exception as exc:
@@ -2283,18 +2482,17 @@ class TriAgentController:
                                 status = "error"
                             tier0_ms = (time.perf_counter() - tier0_start) * 1000
                             emit(f"UIA Tier 0 [{status}] {tier0_ms:.1f}ms")
-                            if status == "blocked_integrity":
-                                return local_result(False, "Windows 安全隔离（UIPI）阻止了读取目标窗口，未点击。",
-                                                    status=status, reason="uipi_blocked", uipi_blocked=True,
-                                                    blocked=True, tier="uia_tier0", ocr=False)
                             if status == "password":
                                 return local_result(False, "不能使用密码占位符定位控件，未点击。",
                                                     status=status, blocked=True, ocr=False)
                             if guard.stopped:
                                 return aborted("instant-uia", "windows-uia")
-                            if not self.memory.current(epoch):
+                            if status == "cancelled" or not self.memory.current(epoch):
                                 guard.reason = "session_cancelled"
                                 return aborted("instant-uia", "windows-uia")
+                            if tier0_hit is None and status not in _TIER0_OCR_FALLBACK:
+                                if status not in {"drifted", "missing"} or not bypass_ocr_cache:
+                                    return tier0_blocked(status)
 
                         hit = tier0_hit
                         uia_hit = None
@@ -2317,7 +2515,9 @@ class TriAgentController:
                             # Capture at FULL native display resolution so Chinese game/UI fonts stay razor-sharp for OCR
                             native_edge = max(int(display.width_pt), int(display.height_pt), 1920)
                             timing = {"WinRT": 0.0, "RapidOCR": 0.0}
-                            cached = take_prefetched_match(target_hwnd, display, labels[0], exclude_rect)
+                            cached = None if bypass_ocr_cache else take_prefetched_match(
+                                target_hwnd, display, labels[0], exclude_rect,
+                            )
                             if cached and _needs_pinyin_check(labels[0], cached[0]):
                                 cached = None  # Recheck against all candidates on a fresh frame.
                             emit(f"OCR 预热{'命中' if cached else '未命中'} {(time.perf_counter()-search_start)*1000:.1f}ms")
@@ -2362,7 +2562,7 @@ class TriAgentController:
                                         hwnd=target_hwnd, dpi_scale=getattr(display, "scale", sx_scale),
                                         cancelled=cancelled.is_set,
                                         timing=timing, timeout_s=remaining,
-                                        focus_rect=img_focus, bypass_cache=attempt > 0,
+                                        focus_rect=img_focus, bypass_cache=bypass_ocr_cache or attempt > 0,
                                         **({"mode": mode} if mode else {}),
                                     )
                                     try:
@@ -2543,8 +2743,24 @@ class TriAgentController:
                             if guard.stopped:
                                 return aborted(hit_channel, hit_model)
                             guard.allow_hwnd(win_info.get("hwnd"))
-                            focus_window_at(sx, sy)
-                            if not await _post_click(executor, guard, sx, sy, click_button, click_count):
+                            focused = focus_window_at(sx, sy)
+                            validate = None
+                            if tier0_hit is not None:
+                                if focused is not True and (not focused or focused != target_hwnd):
+                                    _invalidate_tier0("identity_mismatch")
+                                    return tier0_blocked("identity_mismatch")
+                                validate = _Tier0Press(
+                                    self._tier0, lookup, self.kernel, guard, lambda: self.memory.current(epoch),
+                                    pool, target_hwnd, round(sx), round(sy),
+                                )
+                                if not validate.check_window():
+                                    if validate.status:
+                                        return tier0_blocked(validate.status)
+                                    return aborted(hit_channel, hit_model)
+                            if not await _post_click(executor, guard, sx, sy, click_button, click_count,
+                                                     validate_point=validate):
+                                if validate and validate.status:
+                                    return tier0_blocked(validate.status)
                                 return aborted(hit_channel, hit_model)
                             meta["click_ms"] = (time.perf_counter() - click_started) * 1000
                             return AgentResult(
