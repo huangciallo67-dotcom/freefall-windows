@@ -1070,6 +1070,140 @@ def test_late_snapshot_veto_after_timeout_claim_blocks_capture(screen, monkeypat
     screen.mouse.post.assert_not_called()
 
 
+@pytest.fixture(params=["blocked_integrity", "unknown_integrity"])
+def late_veto(screen, monkeypatch, request):
+    screen.provider.snapshot.return_value = snapshot(status="timeout")
+    monkeypatch.setattr(uia, "_integrity_status", lambda pid: "allowed")
+
+    def publish():
+        screen.capture.grab.assert_called_once()
+        gate = screen.provider.snapshot.call_args.kwargs["outcome_gate"]
+        assert gate.veto_status is None
+        gate.publish_veto(request.param)
+
+    return request.param, publish
+
+
+def assert_late_veto(result, status):
+    assert not result.ok and result.meta["blocked"] and result.meta["status"] == status
+    assert result.meta["tier"] == "uia_tier0" and result.meta["ocr"] is False
+    assert result.meta["reason"] == ("uipi_blocked" if status == "blocked_integrity" else status)
+
+
+@pytest.mark.parametrize("stage", ["search", "rerank"])
+def test_late_veto_skips_queued_ocr_worker(screen, monkeypatch, late_veto, stage):
+    status, publish = late_veto
+    search = Mock(wraps=ocr.search_text)
+    rerank = Mock(return_value=None)
+    monkeypatch.setattr(ocr, "search_text", search)
+    monkeypatch.setattr(controller, "_rerank_ocr_frame", rerank)
+    if stage == "rerank":
+        search.return_value = ocr.OCRResult("empty")
+
+    # Occupy the only worker until the operation is actually in its queue.
+    pool = controller.ThreadPoolExecutor(max_workers=1)
+    submit = pool.submit
+    queued = threading.Event()
+
+    def publish_when_queued():
+        assert queued.wait(3)
+        publish()
+
+    def schedule(operation, *args):
+        if queued.is_set() or not screen.capture.grab.called or (stage == "rerank" and not search.called):
+            return submit(operation, *args)
+        publisher = submit(publish_when_queued)
+        pending = submit(operation, *args)
+        assert not pending.running() and not pending.done()
+        queued.set()
+        publisher.result(timeout=3)
+        return pending
+
+    monkeypatch.setattr(pool, "submit", schedule)
+    monkeypatch.setattr(controller, "ThreadPoolExecutor", Mock(return_value=pool))
+    with pool:
+        result = screen.run("点击保存" if stage == "rerank" else "点击Save")
+    assert queued.is_set()
+    assert search.call_count == (1 if stage == "rerank" else 0)
+    rerank.assert_not_called()
+    screen.winrt.assert_not_called()
+    screen.rapid.assert_not_called()
+    _win32.focus_window_at.assert_not_called()
+    screen.mouse.post.assert_not_called()
+    assert_late_veto(result, status)
+
+
+@pytest.mark.parametrize("stage", ["search", "rerank"])
+def test_late_veto_discards_running_ocr_match(screen, monkeypatch, late_veto, stage):
+    status, publish = late_veto
+    search = ocr.search_text
+    observations = []
+
+    def winrt(*args, **kwargs):
+        publish()
+        return screen.winrt.return_value
+
+    def recognize(*args, **kwargs):
+        result = search(*args, **kwargs)
+        observations.append((result.match, kwargs["cancelled"]()))
+        return result
+
+    def rerank(*args, **kwargs):
+        publish()
+        return SimpleNamespace(x=320, y=160, matched_text="保存")
+
+    if stage == "search":
+        screen.winrt.side_effect = winrt
+        monkeypatch.setattr(ocr, "search_text", recognize)
+    else:
+        monkeypatch.setattr(ocr, "search_text", Mock(return_value=ocr.OCRResult("empty")))
+        monkeypatch.setattr(controller, "_rerank_ocr_frame", rerank)
+    result = screen.run("点击保存" if stage == "rerank" else "点击Save")
+    if stage == "search":
+        screen.winrt.assert_called_once()
+        (match, cancelled), = observations
+        assert match is not None and cancelled is True
+    _win32.focus_window_at.assert_not_called()
+    screen.mouse.post.assert_not_called()
+    assert_late_veto(result, status)
+
+
+@pytest.mark.parametrize("stage", ["before_focus", "focus", "mouse_move", "mouse_up"])
+def test_late_veto_stops_ocr_click_before_next_press(screen, monkeypatch, late_veto, stage):
+    status, publish = late_veto
+    decide = _win32.decide_click_count_at
+
+    def before_focus(*args, **kwargs):
+        decision = decide(*args, **kwargs)
+        publish()
+        return decision
+
+    def focus(x, y):
+        publish()
+        return HWND
+
+    def post(event):
+        if event.kind == stage and len(screen.presses()) <= 1:
+            publish()
+
+    if stage == "before_focus":
+        monkeypatch.setattr(_win32, "decide_click_count_at", before_focus)
+    elif stage == "focus":
+        _win32.focus_window_at.side_effect = focus
+    else:
+        screen.mouse.post.side_effect = post
+    result = screen.run("双击Save" if stage == "mouse_up" else "点击Save")
+    screen.winrt.assert_called_once()
+    assert _win32.focus_window_at.call_count == int(stage != "before_focus")
+    if stage == "mouse_up":
+        assert screen.presses() == [(*OCR_POINT, "left")]
+        assert [e.kind for (e,), _ in screen.mouse.post.call_args_list] == ["mouse_move", "mouse_down", "mouse_up"]
+    else:
+        assert screen.presses() == []
+        assert screen.mouse.post.call_count == int(stage == "mouse_move")
+    assert_late_veto(result, status)
+
+
 def test_real_electron_traversal_timeout_advances_breaker_and_allows_fresh_ocr(screen, monkeypatch):
     invalidations = seed_stale_ocr(monkeypatch)
     search = Mock(wraps=ocr.search_text)

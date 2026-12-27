@@ -564,6 +564,22 @@ class _Tier0Press:
         return self.check_window()
 
 
+@dataclass
+class _OutcomeGatePress:
+    """A timed-out snapshot can still veto either press of an OCR click."""
+    gate: uia_tier0.SnapshotOutcomeGate
+    guard: _ClickGuard
+    status: str = ""
+
+    def __call__(self) -> bool:
+        veto = self.gate.veto_status
+        if veto is None:
+            return True
+        self.status = veto
+        self.guard.reason = "uipi_blocked" if veto == "blocked_integrity" else veto
+        return False
+
+
 async def _post_click(executor, guard, x, y, button, count, *, validate_point=None):
     from .._win32 import get_double_click_interval_ms
     from ..act.events import OSEvent
@@ -583,7 +599,11 @@ async def _post_click(executor, guard, x, y, button, count, *, validate_point=No
     for index in range(count):
         if guard.stopped:
             return False
-        if validate_point is not None:
+        if isinstance(validate_point, _OutcomeGatePress):
+            # Keep the gate read after the last potentially blocking foreground probe.
+            if not validate_point():
+                return False
+        elif validate_point is not None:
             valid = validate_point()
             if inspect.isawaitable(valid):
                 valid = await valid
@@ -2534,9 +2554,16 @@ class TriAgentController:
                             super().__init__(status)
                             self.status = status
 
+                    def gate_veto():
+                        return tier0_outcome_gate.veto_status if tier0_outcome_gate is not None else None
+
+                    def check_gate():
+                        if veto := gate_veto():
+                            raise _CaptureIntegrityVeto(veto)
+
                     def ocr_veto():
-                        if tier0_outcome_gate is not None and (gate_veto := tier0_outcome_gate.veto_status):
-                            return gate_veto
+                        if veto := gate_veto():
+                            return veto
                         live_target = guard.inspect()
                         if is_self_process(live_target):
                             fresh_underlying = inspect_ocr_target()
@@ -2547,9 +2574,7 @@ class TriAgentController:
                             info, live_target, expected_hwnd=target_hwnd, expected_pid=expected_pid,
                         )
                         # Foreground and integrity probes can outlast the pending MTA call.
-                        if tier0_outcome_gate is not None:
-                            return tier0_outcome_gate.veto_status or live_veto
-                        return live_veto
+                        return gate_veto() or live_veto
 
                     def capture_ocr_image():
                         nonlocal wgc_frame
@@ -2706,18 +2731,31 @@ class TriAgentController:
                                     recognize = partial(
                                         search_text, img, label, exclude_rect=img_exclude,
                                         hwnd=target_hwnd, dpi_scale=getattr(display, "scale", sx_scale),
-                                        cancelled=cancelled.is_set,
+                                        cancelled=(
+                                            (lambda: cancelled.is_set() or bool(gate_veto()))
+                                            if tier0_outcome_gate is not None else cancelled.is_set
+                                        ),
                                         timing=timing, timeout_s=remaining,
                                         focus_rect=img_focus, bypass_cache=bypass_ocr_cache or attempt > 0,
                                         **({"mode": mode} if mode else {}),
                                     )
+
+                                    def run_recognize(recognize=recognize):
+                                        check_gate()
+                                        return recognize()
+
                                     try:
-                                        result = await _screen_lookup(pool, guard, recognize)
+                                        result = await _screen_lookup(pool, guard, run_recognize)
+                                        check_gate()
                                         if result is None:
                                             return ocr_aborted()
+                                    except _CaptureIntegrityVeto:
+                                        raise
                                     except TimeoutError:
+                                        check_gate()
                                         return timeout_result()
                                     except Exception as ocr_exc:
+                                        check_gate()
                                         is_codex_vision = split_spec(effective_vision)[0] in ("chatgpt", "codex")
                                         fb_label = "回退 Codex 视觉" if is_codex_vision else f"回退视觉大脑 ({effective_vision})"
                                         emit("本地 OCR 暂不可用" if text_only else f"本地 OCR 暂不可用({ocr_exc})，{fb_label}")
@@ -2747,7 +2785,13 @@ class TriAgentController:
                                         focus=img_focus, exclude=img_exclude, tier=getattr(fuzzy, "tier", None),
                                         readable=target_readable,
                                     )
-                                    hit = await asyncio.get_running_loop().run_in_executor(pool, check)
+
+                                    def run_rerank(check=check):
+                                        check_gate()
+                                        return check()
+
+                                    hit = await asyncio.get_running_loop().run_in_executor(pool, run_rerank)
+                                    check_gate()
                                 if guard.stopped:
                                     return ocr_aborted()
                                 if fuzzy and hit is None:
@@ -2787,6 +2831,7 @@ class TriAgentController:
                                     width, height = img.width, img.height
                         if guard.stopped:
                             return ocr_aborted()
+                        check_gate()
                         if hit is not None:
                             if tier0_hit is not None:
                                 # UIA supplies physical screen coordinates, including negative monitor origins.
@@ -2891,8 +2936,10 @@ class TriAgentController:
                             guard.allow_hwnd(win_info.get("hwnd"))
                             # Win32 focus_window_at is synchronous and cannot be preempted mid-call.
                             # Recheck the deadline on return and again before every physical mouse_down.
+                            check_gate()
                             focused = focus_window_at(sx, sy)
-                            validate = None
+                            check_gate()
+                            validate: _Tier0Press | _OutcomeGatePress | None = None
                             if tier0_hit is not None:
                                 if focused is not True and (not focused or focused != target_hwnd):
                                     _invalidate_tier0("identity_mismatch")
@@ -2905,6 +2952,8 @@ class TriAgentController:
                                     if validate.status:
                                         return tier0_blocked(validate.status)
                                     return aborted(hit_channel, hit_model)
+                            elif tier0_outcome_gate is not None:
+                                validate = _OutcomeGatePress(tier0_outcome_gate, guard)
                             if not await _post_click(executor, guard, sx, sy, click_button, click_count,
                                                      validate_point=validate):
                                 if validate and validate.status:
